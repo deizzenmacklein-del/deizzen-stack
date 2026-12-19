@@ -486,6 +486,41 @@ def install_menu_launcher():
     dst.symlink_to(src)
     ok(f"/usr/local/bin/menu → {src}")
 
+def write_expiry_units():
+    """Install systemd service + timer for the expiry worker."""
+    svc = Path("/etc/systemd/system/deizzen-stack-expiry.service")
+    tmr = Path("/etc/systemd/system/deizzen-stack-expiry.timer")
+    svc.write_text("""[Unit]
+Description=Deizzen Stack expiry worker
+After=network.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/bin/python3 /opt/deizzen-stack/lib/stack/expiry_worker.py
+StandardOutput=journal
+StandardError=journal
+""")
+    tmr.write_text("""[Unit]
+Description=Deizzen Stack expiry timer (every 15 min)
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target
+""")
+    run(["systemctl", "daemon-reload"])
+    run(["systemctl", "enable", "--now", "deizzen-stack-expiry.timer"])
+    rc, out, _ = run(["systemctl", "is-active", "deizzen-stack-expiry.timer"])
+    if out.strip() == "active":
+        ok("expiry timer active (every 15 min)")
+    else:
+        warn(f"expiry timer not active: {out.strip()}")
+
+
 def verify_deployment(args):
     info("VERIFICATION")
     checks = []
@@ -643,8 +678,9 @@ def main():
     write_ssh_http_unit(args)
     start_ssh_http_and_verify(args)
     print()
-    info("STEP 12: renewal hooks")
+    info("STEP 12: renewal hooks + expiry timer")
     write_renewal_hooks()
+    write_expiry_units()
     print()
     info("STEP 13: ufw")
     configure_ufw_safely()

@@ -120,6 +120,21 @@ def main():
     elif cmd in ("vless", "vmess", "trojan"):
         from stack.cli_xray import dispatch as xray_dispatch
         return xray_dispatch(args)
+    elif cmd == "expiry":
+        sub = args[1] if len(args) >= 2 else "run"
+        if sub == "run":
+            from stack import expiry_worker
+            return expiry_worker.main()
+        elif sub == "status":
+            import subprocess as sp
+            for unit in ("deizzen-stack-expiry.timer", "deizzen-stack-expiry.service"):
+                r = sp.run(["systemctl", "is-active", unit],
+                           capture_output=True, text=True)
+                print(f"  {unit}: {r.stdout.strip() or 'inactive'}")
+            return 0
+        else:
+            print("usage: menu expiry {run|status}")
+            return 1
     else:
         show_help()
     return 0

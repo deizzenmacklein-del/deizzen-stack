@@ -1,0 +1,10 @@
+[Unit]
+Description=Deizzen Stack expiry timer (every 15 min)
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target
