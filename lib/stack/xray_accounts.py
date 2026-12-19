@@ -1,0 +1,273 @@
+"""Deizzen Stack Xray account manager — VLESS, VMess, Trojan."""
+import json
+import os
+import secrets
+import subprocess
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+DEFAULT_XRAY_CONFIG = Path("/usr/local/etc/xray/config.json")
+XRAY_BIN = Path("/usr/local/bin/xray")
+PROTOCOLS = ("vless", "vmess", "trojan")
+CRED_KIND = {"vless": "uuid", "vmess": "uuid", "trojan": "password"}
+
+def _now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def xray_config_path():
+    env = os.environ.get("DEIZZEN_XRAY_CONFIG")
+    if env:
+        return Path(env)
+    return DEFAULT_XRAY_CONFIG
+
+def _run(cmd, timeout=10):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
+    except FileNotFoundError:
+        return 127, "", f"command not found: {cmd[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout"
+    except Exception as e:
+        return 1, "", str(e)
+
+def _load_config(path=None):
+    p = path or xray_config_path()
+    if not p.exists():
+        raise RuntimeError(f"xray config not found: {p}")
+    return json.loads(p.read_text())
+
+def _save_config(cfg, path=None):
+    p = path or xray_config_path()
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2) + "\n")
+    os.replace(tmp, p)
+
+def _validate_config(path=None):
+    p = path or xray_config_path()
+    if not XRAY_BIN.exists():
+        return True, "xray binary not present — validation skipped"
+    rc, out, err = _run([str(XRAY_BIN), "-test", "-config", str(p)])
+    lines = (err or out or "").splitlines()
+    msg = lines[-1] if lines else ""
+    return rc == 0, msg
+
+def _find_inbound(cfg, protocol):
+    for inb in cfg.get("inbounds", []):
+        if inb.get("protocol") == protocol:
+            return inb
+    return None
+
+def _make_email(name, protocol):
+    return f"{name}@{protocol}"
+
+def _make_credential(protocol):
+    if CRED_KIND[protocol] == "uuid":
+        return str(uuid.uuid4())
+    return secrets.token_hex(16)
+
+def _validate_name(name):
+    if not name or not name[0].isalpha():
+        raise ValueError("name must start with a letter")
+    if not (3 <= len(name) <= 32):
+        raise ValueError("name must be 3-32 chars")
+    if not all(c.isalnum() or c in "_-" for c in name):
+        raise ValueError("name may only contain letters, digits, - and _")
+    return True
+
+def _client_entry(protocol, name, credential):
+    email = _make_email(name, protocol)
+    if protocol == "trojan":
+        return {"password": credential, "email": email}
+    return {"id": credential, "email": email}
+
+def create_xray_account(db, protocol, name, days=30, notes=""):
+    if protocol not in PROTOCOLS:
+        raise ValueError(f"unsupported protocol: {protocol}")
+    _validate_name(name)
+    if days is None or days < 1:
+        raise ValueError("days must be >= 1")
+
+    existing = db.conn.execute(
+        "SELECT id FROM accounts WHERE username=?", (name,)).fetchone()
+    if existing:
+        raise ValueError(f"username '{name}' already exists in DB")
+
+    cfg_path = xray_config_path()
+    cfg = _load_config(cfg_path)
+    inbound = _find_inbound(cfg, protocol)
+    if not inbound:
+        raise RuntimeError(f"no {protocol} inbound in xray config at {cfg_path}")
+
+    clients = inbound.setdefault("settings", {}).setdefault("clients", [])
+    email = _make_email(name, protocol)
+    for c in clients:
+        if c.get("email") == email:
+            raise ValueError(f"xray client '{email}' already exists in config")
+
+    credential = _make_credential(protocol)
+    clients.append(_client_entry(protocol, name, credential))
+    _save_config(cfg, cfg_path)
+
+    ok, msg = _validate_config(cfg_path)
+    if not ok:
+        clients.pop()
+        _save_config(cfg, cfg_path)
+        raise RuntimeError(f"xray config validation failed: {msg}")
+
+    expires_dt = datetime.now(timezone.utc) + timedelta(days=days)
+    expires_at = expires_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    db.conn.execute(
+        "INSERT INTO accounts (username, protocol, status, created_at, expires_at, notes) "
+        "VALUES (?, ?, 'active', ?, ?, ?)",
+        (name, protocol, _now(), expires_at, notes or None))
+    aid = db.conn.execute("SELECT id FROM accounts WHERE username=?", (name,)).fetchone()[0]
+    db.conn.execute(
+        "INSERT INTO protocol_credentials (account_id, protocol, credential, active) "
+        "VALUES (?, ?, ?, 1)", (aid, protocol, credential))
+    db.conn.commit()
+    db.log_operation("cli", f"{protocol}.create", name, "ok",
+                     f"days={days} expires_at={expires_at}")
+
+    return {
+        "username": name, "protocol": protocol,
+        "credential": credential, "email": email,
+        "expires_at": expires_at,
+    }
+
+def list_xray_accounts(db, protocol=None, status=None):
+    base = ("SELECT a.id, a.username, a.protocol, a.status, a.created_at, "
+            "a.expires_at, a.notes, pc.credential "
+            "FROM accounts a LEFT JOIN protocol_credentials pc ON a.id = pc.account_id "
+            "WHERE a.protocol IN ('vless','vmess','trojan')")
+    params = []
+    if protocol:
+        base = base.replace("IN ('vless','vmess','trojan')", "= ?")
+        params.append(protocol)
+    if status:
+        base += " AND a.status = ?"
+        params.append(status)
+    base += " ORDER BY a.created_at DESC"
+    return [dict(r) for r in db.conn.execute(base, params).fetchall()]
+
+def account_info(db, protocol, name):
+    row = db.conn.execute(
+        "SELECT a.*, pc.credential FROM accounts a "
+        "LEFT JOIN protocol_credentials pc ON a.id = pc.account_id "
+        "WHERE a.username=? AND a.protocol=?",
+        (name, protocol)).fetchone()
+    if not row:
+        return None
+    info = dict(row)
+    try:
+        cfg = _load_config()
+        inb = _find_inbound(cfg, protocol)
+        email = _make_email(name, protocol)
+        if inb:
+            clients = inb.get("settings", {}).get("clients", [])
+            info["in_xray_config"] = any(c.get("email") == email for c in clients)
+    except Exception:
+        info["in_xray_config"] = None
+    return info
+
+def renew_xray_account(db, protocol, name, days=30):
+    row = db.conn.execute(
+        "SELECT a.*, pc.credential FROM accounts a "
+        "LEFT JOIN protocol_credentials pc ON a.id = pc.account_id "
+        "WHERE a.username=? AND a.protocol=?",
+        (name, protocol)).fetchone()
+    if not row:
+        raise ValueError(f"account '{name}' not found for {protocol}")
+    if row["status"] == "deleted":
+        raise ValueError(f"cannot renew deleted account '{name}'")
+    credential = row["credential"]
+    if not credential:
+        raise ValueError(f"account '{name}' has no stored credential")
+
+    cfg_path = xray_config_path()
+    cfg = _load_config(cfg_path)
+    inbound = _find_inbound(cfg, protocol)
+    if inbound:
+        email = _make_email(name, protocol)
+        clients = inbound.setdefault("settings", {}).setdefault("clients", [])
+        if not any(c.get("email") == email for c in clients):
+            clients.append(_client_entry(protocol, name, credential))
+            _save_config(cfg, cfg_path)
+            ok, msg = _validate_config(cfg_path)
+            if not ok:
+                raise RuntimeError(f"xray config validation failed: {msg}")
+
+    expires_dt = datetime.now(timezone.utc) + timedelta(days=days)
+    expires_at = expires_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    db.conn.execute(
+        "UPDATE accounts SET expires_at=?, status='active' WHERE id=?",
+        (expires_at, row["id"]))
+    db.conn.execute(
+        "UPDATE protocol_credentials SET active=1 WHERE account_id=?",
+        (row["id"],))
+    db.conn.commit()
+    db.log_operation("cli", f"{protocol}.renew", name, "ok",
+                     f"days={days} expires_at={expires_at}")
+    return {"username": name, "protocol": protocol, "expires_at": expires_at}
+
+def delete_xray_account(db, protocol, name):
+    row = db.conn.execute(
+        "SELECT * FROM accounts WHERE username=? AND protocol=?",
+        (name, protocol)).fetchone()
+    if not row:
+        raise ValueError(f"account '{name}' not found for {protocol}")
+
+    cfg_path = xray_config_path()
+    cfg = _load_config(cfg_path)
+    inbound = _find_inbound(cfg, protocol)
+    if inbound:
+        email = _make_email(name, protocol)
+        clients = inbound.get("settings", {}).get("clients", [])
+        before = len(clients)
+        inbound["settings"]["clients"] = [c for c in clients if c.get("email") != email]
+        if len(inbound["settings"]["clients"]) != before:
+            _save_config(cfg, cfg_path)
+            ok, msg = _validate_config(cfg_path)
+            if not ok:
+                raise RuntimeError(f"xray config validation failed: {msg}")
+
+    db.conn.execute("UPDATE accounts SET status='deleted' WHERE id=?", (row["id"],))
+    db.conn.execute(
+        "UPDATE protocol_credentials SET active=0 WHERE account_id=?",
+        (row["id"],))
+    db.conn.commit()
+    db.log_operation("cli", f"{protocol}.delete", name, "ok")
+    return {"username": name, "protocol": protocol, "deleted": True}
+
+def expire_due_accounts_xray(db):
+    now = _now()
+    due = db.conn.execute(
+        "SELECT id, username, protocol FROM accounts "
+        "WHERE protocol IN ('vless','vmess','trojan') AND status='active' "
+        "AND expires_at IS NOT NULL AND expires_at <= ?", (now,)).fetchall()
+    results = []
+    for row in due:
+        name = row["username"]; protocol = row["protocol"]
+        try:
+            cfg_path = xray_config_path()
+            cfg = _load_config(cfg_path)
+            inbound = _find_inbound(cfg, protocol)
+            if inbound:
+                email = _make_email(name, protocol)
+                clients = inbound.get("settings", {}).get("clients", [])
+                inbound["settings"]["clients"] = [
+                    c for c in clients if c.get("email") != email]
+                _save_config(cfg, cfg_path)
+            db.conn.execute("UPDATE accounts SET status='expired' WHERE id=?", (row["id"],))
+            db.conn.execute(
+                "UPDATE protocol_credentials SET active=0 WHERE account_id=?",
+                (row["id"],))
+            db.conn.commit()
+            db.log_operation("worker", f"{protocol}.expire", name, "ok")
+            results.append({"username": name, "protocol": protocol, "ok": True})
+        except Exception as e:
+            results.append({"username": name, "protocol": protocol,
+                            "ok": False, "detail": str(e)})
+    return results

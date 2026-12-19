@@ -607,3 +607,66 @@ def act_directory(w):
     return lines
 
 ACTIONS["actions"] = act_directory
+
+def _act_xray_proto(protocol, emoji, label, w):
+    lines = ui.section(f"{emoji} {label} MANAGEMENT", w)
+    try:
+        from .db import DB
+        from . import xray_accounts as xray
+        db = DB()
+        accts = xray.list_xray_accounts(db, protocol=protocol)
+        active = sum(1 for a in accts if a["status"] == "active")
+        expired = sum(1 for a in accts if a["status"] == "expired")
+        deleted = sum(1 for a in accts if a["status"] == "deleted")
+        lines.append(ui.kv("📊", "Total accounts", str(len(accts)), w, 15, ui.C))
+        lines.append(ui.kv("🟢", "Active", str(active), w, 15, ui.G))
+        lines.append(ui.kv("🔴", "Expired", str(expired), w, 15, ui.L))
+        lines.append(ui.kv("⚪", "Deleted", str(deleted), w, 15, ui.L))
+        lines.append(ui.row("", w))
+        if accts:
+            lines.append(ui.row(f"{ui.L}Recent accounts:{ui.R}", w))
+            for a in accts[:10]:
+                dot = ("🟢" if a["status"] == "active"
+                       else ("🔴" if a["status"] == "expired" else "⚪"))
+                exp = (a.get("expires_at") or "—")[:10]
+                lines.append(ui.row(
+                    f"  {dot} {ui.V}{a['username']:<20}{ui.R} {ui.C}{exp}{ui.R}", w))
+            if len(accts) > 10:
+                lines.append(ui.row(f"  {ui.L}… and {len(accts)-10} more{ui.R}", w))
+        else:
+            lines.append(ui.row(f"{ui.L}No {protocol} accounts yet.{ui.R}", w))
+        lines.append(ui.row("", w))
+        lines.append(ui.row(f"{ui.H}CLI commands:{ui.R}", w))
+        lines.append(ui.row(f"  {ui.C}menu {protocol} create <user> --days 30{ui.R}", w))
+        lines.append(ui.row(f"  {ui.C}menu {protocol} list{ui.R}", w))
+        lines.append(ui.row(f"  {ui.C}menu {protocol} info <user>{ui.R}", w))
+        lines.append(ui.row(f"  {ui.C}menu {protocol} renew <user> --days 60{ui.R}", w))
+        lines.append(ui.row(f"  {ui.C}menu {protocol} delete <user>{ui.R}", w))
+        db.close()
+    except Exception as e:
+        lines.append(ui.row(f"{ui.L}{protocol} action error: {e}{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+def act_vless(w):  return _act_xray_proto("vless",  "🚀", "VLESS",  w)
+def act_vmess(w):  return _act_xray_proto("vmess",  "💎", "VMESS",  w)
+def act_trojan(w): return _act_xray_proto("trojan", "🔷", "TROJAN", w)
+
+ACTIONS["vless"]  = act_vless
+ACTIONS["vmess"]  = act_vmess
+ACTIONS["trojan"] = act_trojan
+
+PHASE2_KEYS = {"bandwidth"}
+
+def act_directory(w):
+    lines = ui.section("📋 ACTION DIRECTORY", w)
+    for num, full, short, key in ui.MAIN_MENU + ui.MORE_MENU:
+        if key in ("exit", "back"):
+            continue
+        status = "⏳ phase 2" if key in PHASE2_KEYS else "✅ live"
+        lines.append(ui.row(
+            f"{ui.K}{num}{ui.R} {ui.V}{short:<18}{ui.R} {ui.C}{status}{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+ACTIONS["actions"] = act_directory

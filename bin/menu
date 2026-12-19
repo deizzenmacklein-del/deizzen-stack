@@ -113,6 +113,9 @@ def main():
     elif cmd == "ssh":
         from stack.cli_ssh import dispatch as ssh_dispatch
         return ssh_dispatch(args[1:])
+    elif cmd in ("vless", "vmess", "trojan"):
+        from stack.cli_xray import dispatch as xray_dispatch
+        return xray_dispatch(args)
     else:
         show_help()
     return 0
