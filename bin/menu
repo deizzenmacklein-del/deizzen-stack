@@ -44,6 +44,8 @@ Usage:
   menu status           print dashboard once
   menu more             print dashboard with MORE ACTIONS
   menu run <key>        run one action (e.g. menu run diagnostics)
+  menu ssh <subcmd>     SSH account management
+                        (create/list/info/renew/delete/expire)
   menu version          print version
   menu --help           this help
 
@@ -71,7 +73,12 @@ def interactive():
             if c == "12": break
             num = c.zfill(2)
             if num.isdigit() and 1 <= int(num) <= 11:
-                run_action(ui.MAIN_MENU[int(num) - 1][3])
+                key = ui.MAIN_MENU[int(num) - 1][3]
+                if key == "ssh":
+                    from stack.submenu_ssh import interactive_ssh
+                    interactive_ssh()
+                    continue
+                run_action(key)
                 continue
         else:
             if c in ("20", "b", "back", "l"):
@@ -103,20 +110,12 @@ def main():
         snap = sysinfo.collect()
         for line in ui.render_header(snap, w): print(line)
         for line in actions.run(key, w): print(line)
+    elif cmd == "ssh":
+        from stack.cli_ssh import dispatch as ssh_dispatch
+        return ssh_dispatch(args[1:])
     else:
         show_help()
     return 0
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
-# --- ssh subcommand (Phase 2a) — appended: reads argv before main() runs ---
-_orig_main = main
-
-def main():  # noqa: F811  (last definition wins)
-    import sys as _sys
-    args = _sys.argv[1:]
-    if args and args[0] == "ssh":
-        from stack.cli_ssh import dispatch as ssh_dispatch
-        return ssh_dispatch(args[1:])
-    return _orig_main()
