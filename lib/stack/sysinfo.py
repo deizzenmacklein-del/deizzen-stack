@@ -243,3 +243,23 @@ def protocols():
                         "accounts": pin[key]["accounts"],
                         "port": pin[key]["port"], "online": 0})
     return out
+
+def protocols():
+    pin = _proto_inbounds()
+    ssh_on = _run(["systemctl", "is-active", "ssh"]) == "active"
+    relay_on = any(
+        _run(["systemctl", "is-active", u]) == "active"
+        for u in ("deizzen-ssh-http", "neverbandits-ssh-http")
+    )
+    out = [
+        {"name": "SSH", "status": "ACTIVE" if ssh_on else "DOWN",
+         "accounts": "—", "port": ssh_port(), "online": 0},
+        {"name": "SSH-WS", "status": "ACTIVE" if relay_on else "DOWN",
+         "accounts": "—", "port": relay_port(), "online": 0},
+    ]
+    for key, label in [("trojan", "Trojan"), ("vless", "VLESS"), ("vmess", "VMess")]:
+        if key in pin:
+            out.append({"name": label, "status": "ACTIVE",
+                        "accounts": pin[key]["accounts"],
+                        "port": pin[key]["port"], "online": 0})
+    return out

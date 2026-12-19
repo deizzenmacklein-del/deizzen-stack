@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deizzen Stack SSH-over-HTTP relay."""
+"""Deizzen Stack Deizzen SSH-HTTP service."""
 import argparse, asyncio, logging
 
 SWITCH = (b"HTTP/1.1 101 Switching Protocols\r\n"
@@ -10,7 +10,7 @@ VERBS = (b"CONNECT ", b"GET ", b"POST ", b"HEAD ", b"PUT ",
          b"DELETE ", b"OPTIONS ", b"PATCH ", b"TRACE ")
 CAP = 16384
 
-log = logging.getLogger("relay")
+log = logging.getLogger("deizzen.ssh_http")
 
 def _is_http(b):
     u = b[:CAP].upper()
@@ -104,7 +104,7 @@ async def _serve(host, port, th, tp):
         await srv.serve_forever()
 
 def main():
-    p = argparse.ArgumentParser(description="Deizzen Stack SSH-over-HTTP relay")
+    p = argparse.ArgumentParser(description="Deizzen Stack Deizzen SSH-HTTP service")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=80)
     p.add_argument("--target-host", default="127.0.0.1")

@@ -4,7 +4,7 @@ One-command installer for a clean Ubuntu / Debian VPS. Sets up:
 
 - **Nginx** on port 443 with a Let's Encrypt TLS certificate
 - **Xray** serving VLESS, VMess and Trojan over WebSocket (`/vless`, `/vmess`, `/trojan-ws`)
-- **SSH-over-HTTP relay** on port 80 for the `CONNECT host:port` payload
+- **Deizzen SSH-HTTP service** on port 80 for the `CONNECT host:port` payload
 - **Certbot auto-renewal** with bridge pause hooks
 - **`dstack` CLI** to manage users and print share links
 

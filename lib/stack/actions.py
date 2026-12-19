@@ -476,3 +476,78 @@ def act_diagnostics(w):
     return lines
 
 ACTIONS["diagnostics"] = act_diagnostics
+
+def act_http_custom(w):
+    lines = ui.section("📡 HTTP CUSTOM / SSH-WEBSOCKET", w)
+    conf = state.load()
+    ws_port = conf.get("SSH_WS_PORT", "80")
+    host = conf.get("DOMAIN") or "<your-host>"
+
+    active_unit = None
+    for unit in ("deizzen-ssh-http", "neverbandits-ssh-http"):
+        rc, out, _ = _run(["systemctl", "is-active", unit])
+        if out.strip() == "active":
+            active_unit = unit
+            break
+    st = "active" if active_unit else "inactive"
+    dot = "🟢" if active_unit else "🔴"
+    col = ui.G if active_unit else ui.L
+    label = active_unit or "deizzen-ssh-http"
+    lines.append(ui.row(f"{dot} {ui.L}Deizzen SSH-HTTP{ui.R} : {col}{st}{ui.R}", w))
+    lines.append(ui.row(f"  {ui.L}unit{ui.R} : {ui.C}{label}{ui.R}", w))
+
+    rc, out, _ = _run(["ss", "-tlnp"])
+    on_ws = bool(re.search(r":%s\s" % re.escape(ws_port), out))
+    lines.append(ui.row(f"{'🟢' if on_ws else '🔴'} {ui.L}port {ws_port}{ui.R}    : {ui.C}{'listening' if on_ws else 'not listening'}{ui.R}", w))
+    lines.append(ui.row(f"{ui.L}endpoint{ui.R} : {ui.C}{host}:{ws_port}{ui.R}", w))
+
+    lines.append(ui.row(f"{ui.H}Payload template (host is user-configurable){ui.R}", w))
+    lines.append(ui.row(f"{ui.C}CONNECT [host]:GET HTTP/1.1{ui.R}", w))
+    lines.append(ui.row(f"{ui.C}[crlf][Host]: [host_port][crlf][crlf]{ui.R}", w))
+    lines.append(ui.row(f"{ui.L}Examples (all equivalent):{ui.R}", w))
+    lines.append(ui.row(f"  {ui.L}• CONNECT :GET HTTP/1.1{ui.R}", w))
+    lines.append(ui.row(f"  {ui.L}• CONNECT any.host:GET HTTP/1.1{ui.R}", w))
+    lines.append(ui.row(f"  {ui.L}• CONNECT ispledger.com:GET HTTP/1.1{ui.R}", w))
+    lines.append(ui.row(f"{ui.L}The Deizzen service ignores the CONNECT target{ui.R}", w))
+    lines.append(ui.row(f"{ui.L}and always forwards to local sshd. Any host works.{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+ACTIONS["http_custom"] = act_http_custom
+
+def act_services(w):
+    lines = ui.section("⚙️ SYSTEM SERVICES", w)
+    for unit, label in [("ssh","OpenSSH"),("nginx","Nginx"),("xray","Xray"),
+                        ("deizzen-ssh-http","Deizzen SSH-HTTP"),("certbot.timer","Certbot renew")]:
+        rc, out, _ = _run(["systemctl", "is-active", unit])
+        st = out.strip() or "inactive"
+        dot = "🟢" if st == "active" else "🔴"
+        col = ui.G if st == "active" else ui.L
+        lines.append(ui.row(f"{dot} {ui.L}{label:<20}{ui.R} {col}{st}{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+ACTIONS["services"] = act_services
+
+def act_diagnostics(w):
+    lines = ui.section("🔧 SERVER DIAGNOSTICS", w)
+    for label, unit in [("SSH","ssh"),("Nginx","nginx"),("Xray","xray"),
+                        ("Deizzen SSH-HTTP","deizzen-ssh-http"),("Certbot","certbot.timer")]:
+        rc, out, _ = _run(["systemctl", "is-active", unit])
+        st = out.strip() or "inactive"
+        dot = "🟢" if st == "active" else "🔴"
+        col = ui.G if st == "active" else ui.L
+        lines.append(ui.row(f"{dot} {ui.L}{label:<18}{ui.R} {col}{st}{ui.R}", w))
+    conf = state.load()
+    dom = conf.get("DOMAIN")
+    if dom:
+        rc, out, _ = _run(["getent", "hosts", dom])
+        if out:
+            ip = out.split()[0]
+            expected = sysinfo.public_ipv4()
+            dot = "🟢" if ip == expected else "🔴"
+            lines.append(ui.row(f"{dot} {ui.L}DNS {dom}{ui.R} → {ui.C}{ip}{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+ACTIONS["diagnostics"] = act_diagnostics
