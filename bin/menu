@@ -109,3 +109,14 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+# --- ssh subcommand (Phase 2a) — appended: reads argv before main() runs ---
+_orig_main = main
+
+def main():  # noqa: F811  (last definition wins)
+    import sys as _sys
+    args = _sys.argv[1:]
+    if args and args[0] == "ssh":
+        from stack.cli_ssh import dispatch as ssh_dispatch
+        return ssh_dispatch(args[1:])
+    return _orig_main()

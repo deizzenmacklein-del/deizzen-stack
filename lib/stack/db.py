@@ -1,0 +1,124 @@
+"""Deizzen Stack SQLite database layer."""
+import os
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+MIGRATIONS = []
+
+def _now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def _migration(version, description):
+    def deco(fn):
+        MIGRATIONS.append((version, description, fn))
+        return fn
+    return deco
+
+def _default_db_path():
+    env = os.environ.get("DEIZZEN_DB_PATH")
+    if env:
+        return env
+    canonical = Path("/var/lib/deizzen-stack/deizzen.db")
+    try:
+        canonical.parent.mkdir(parents=True, exist_ok=True)
+        test = canonical.parent / ".write-test"
+        test.touch()
+        test.unlink()
+        return str(canonical)
+    except (PermissionError, OSError):
+        fallback = Path.home() / ".local" / "share" / "deizzen-stack" / "deizzen.db"
+        fallback.parent.mkdir(parents=True, exist_ok=True)
+        return str(fallback)
+
+@_migration(1, "initial schema")
+def _m001(conn):
+    conn.executescript("""
+        CREATE TABLE accounts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            protocol TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active',
+            created_at TEXT NOT NULL,
+            expires_at TEXT,
+            quota_bytes INTEGER NOT NULL DEFAULT 0,
+            used_bytes INTEGER NOT NULL DEFAULT 0,
+            notes TEXT,
+            CHECK (status IN ('active','suspended','expired','deleted')),
+            CHECK (protocol IN ('ssh','vless','vmess','trojan'))
+        );
+        CREATE INDEX idx_accounts_protocol ON accounts(protocol);
+        CREATE INDEX idx_accounts_status ON accounts(status);
+        CREATE INDEX idx_accounts_expires ON accounts(expires_at);
+
+        CREATE TABLE ssh_account_map (
+            account_id INTEGER PRIMARY KEY,
+            linux_username TEXT NOT NULL,
+            uid INTEGER NOT NULL,
+            shell TEXT NOT NULL DEFAULT '/bin/bash',
+            FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE protocol_credentials (
+            account_id INTEGER NOT NULL,
+            protocol TEXT NOT NULL,
+            credential TEXT NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY(account_id, protocol),
+            FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE operations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            action TEXT NOT NULL,
+            target TEXT,
+            status TEXT NOT NULL DEFAULT 'ok',
+            detail TEXT
+        );
+        CREATE INDEX idx_operations_ts ON operations(ts);
+        CREATE INDEX idx_operations_action ON operations(action);
+    """)
+
+class DB:
+    def __init__(self, path=None):
+        self.path = path or _default_db_path()
+        self.conn = sqlite3.connect(self.path)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = ON")
+        self._migrate()
+
+    def _migrate(self):
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                description TEXT NOT NULL,
+                applied_at TEXT NOT NULL
+            )
+        """)
+        self.conn.commit()
+        applied = {r[0] for r in self.conn.execute("SELECT version FROM schema_migrations")}
+        for version, description, fn in sorted(MIGRATIONS):
+            if version in applied:
+                continue
+            try:
+                fn(self.conn)
+                self.conn.execute(
+                    "INSERT INTO schema_migrations (version, description, applied_at) VALUES (?,?,?)",
+                    (version, description, _now()),
+                )
+                self.conn.commit()
+            except Exception as e:
+                self.conn.rollback()
+                raise RuntimeError(f"migration {version} ({description}) failed: {e}") from e
+
+    def close(self):
+        self.conn.close()
+
+    def log_operation(self, actor, action, target=None, status="ok", detail=None):
+        self.conn.execute(
+            "INSERT INTO operations (ts, actor, action, target, status, detail) VALUES (?,?,?,?,?,?)",
+            (_now(), actor, action, target, status, detail),
+        )
+        self.conn.commit()

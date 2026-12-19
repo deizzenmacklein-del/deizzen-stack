@@ -551,3 +551,59 @@ def act_diagnostics(w):
     return lines
 
 ACTIONS["diagnostics"] = act_diagnostics
+
+PHASE2_KEYS = {"trojan", "vless", "vmess", "bandwidth"}
+
+def act_ssh(w):
+    lines = ui.section("🔐 SSH ACCOUNT MANAGEMENT", w)
+    try:
+        from .db import DB
+        from . import ssh_accounts as ssh
+        db = DB()
+        accts = ssh.list_accounts(db, protocol="ssh")
+        active = sum(1 for a in accts if a["status"] == "active")
+        expired = sum(1 for a in accts if a["status"] == "expired")
+        deleted = sum(1 for a in accts if a["status"] == "deleted")
+        lines.append(ui.kv("📊", "Total accounts", str(len(accts)), w, 15, ui.C))
+        lines.append(ui.kv("🟢", "Active", str(active), w, 15, ui.G))
+        lines.append(ui.kv("🔴", "Expired", str(expired), w, 15, ui.L))
+        lines.append(ui.kv("⚪", "Deleted", str(deleted), w, 15, ui.L))
+        lines.append(ui.row("", w))
+        if accts:
+            lines.append(ui.row(f"{ui.L}Recent accounts:{ui.R}", w))
+            for a in accts[:10]:
+                dot = "🟢" if a["status"] == "active" else ("🔴" if a["status"] == "expired" else "⚪")
+                exp = (a.get("expires_at") or "—")[:10]
+                lines.append(ui.row(
+                    f"  {dot} {ui.V}{a['username']:<20}{ui.R} {ui.C}{exp}{ui.R}", w))
+            if len(accts) > 10:
+                lines.append(ui.row(f"  {ui.L}… and {len(accts)-10} more{ui.R}", w))
+        else:
+            lines.append(ui.row(f"{ui.L}No SSH accounts yet.{ui.R}", w))
+        lines.append(ui.row("", w))
+        lines.append(ui.row(f"{ui.H}CLI commands:{ui.R}", w))
+        lines.append(ui.row(f"  {ui.C}menu ssh create <user> --days 30{ui.R}", w))
+        lines.append(ui.row(f"  {ui.C}menu ssh list [--status active]{ui.R}", w))
+        lines.append(ui.row(f"  {ui.C}menu ssh info <user>{ui.R}", w))
+        lines.append(ui.row(f"  {ui.C}menu ssh renew <user> --days 60{ui.R}", w))
+        lines.append(ui.row(f"  {ui.C}menu ssh delete <user>{ui.R}", w))
+        lines.append(ui.row(f"  {ui.C}menu ssh expire{ui.R}", w))
+        db.close()
+    except Exception as e:
+        lines.append(ui.row(f"{ui.L}SSH action error: {e}{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+ACTIONS["ssh"] = act_ssh
+
+def act_directory(w):
+    lines = ui.section("📋 ACTION DIRECTORY", w)
+    for num, full, short, key in ui.MAIN_MENU + ui.MORE_MENU:
+        if key in ("exit", "back"):
+            continue
+        status = "⏳ phase 2" if key in PHASE2_KEYS else "✅ live"
+        lines.append(ui.row(f"{ui.K}{num}{ui.R} {ui.V}{short:<18}{ui.R} {ui.C}{status}{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+ACTIONS["actions"] = act_directory
