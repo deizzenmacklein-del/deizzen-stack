@@ -271,3 +271,69 @@ def expire_due_accounts_xray(db):
             results.append({"username": name, "protocol": protocol,
                             "ok": False, "detail": str(e)})
     return results
+
+# --- Phase 2c.1: protocol-aware create with reuse of deleted rows ---
+
+def create_xray_account(db, protocol, name, days=30, notes=""):
+    if protocol not in PROTOCOLS:
+        raise ValueError(f"unsupported protocol: {protocol}")
+    _validate_name(name)
+    if days is None or days < 1:
+        raise ValueError("days must be >= 1")
+
+    existing = db.conn.execute(
+        "SELECT id, status FROM accounts WHERE username=? AND protocol=?",
+        (name, protocol)).fetchone()
+    if existing and existing["status"] != "deleted":
+        raise ValueError(f"account '{name}' already exists for {protocol}")
+
+    cfg_path = xray_config_path()
+    cfg = _load_config(cfg_path)
+    inbound = _find_inbound(cfg, protocol)
+    if not inbound:
+        raise RuntimeError(f"no {protocol} inbound in xray config at {cfg_path}")
+
+    settings = inbound.setdefault("settings", {})
+    clients = settings.setdefault("clients", [])
+    email = _make_email(name, protocol)
+    # remove any stale entry with the same email (from a previous partial cleanup)
+    settings["clients"] = [c for c in clients if c.get("email") != email]
+    clients = settings["clients"]
+
+    credential = _make_credential(protocol)
+    clients.append(_client_entry(protocol, name, credential))
+    _save_config(cfg, cfg_path)
+
+    ok, msg = _validate_config(cfg_path)
+    if not ok:
+        clients.pop()
+        _save_config(cfg, cfg_path)
+        raise RuntimeError(f"xray config validation failed: {msg}")
+
+    expires_dt = datetime.now(timezone.utc) + timedelta(days=days)
+    expires_at = expires_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    if existing:
+        account_id = existing["id"]
+        db.conn.execute(
+            "UPDATE accounts SET status='active', created_at=?, expires_at=?, notes=? WHERE id=?",
+            (_now(), expires_at, notes or None, account_id))
+        db.conn.execute(
+            "UPDATE protocol_credentials SET credential=?, active=1 WHERE account_id=? AND protocol=?",
+            (credential, account_id, protocol))
+    else:
+        db.conn.execute(
+            "INSERT INTO accounts (username, protocol, status, created_at, expires_at, notes) "
+            "VALUES (?, ?, 'active', ?, ?, ?)",
+            (name, protocol, _now(), expires_at, notes or None))
+        account_id = db.conn.execute(
+            "SELECT id FROM accounts WHERE username=? AND protocol=?",
+            (name, protocol)).fetchone()[0]
+        db.conn.execute(
+            "INSERT INTO protocol_credentials (account_id, protocol, credential, active) "
+            "VALUES (?, ?, ?, 1)", (account_id, protocol, credential))
+    db.conn.commit()
+    db.log_operation("cli", f"{protocol}.create", name, "ok",
+                     f"days={days} expires_at={expires_at}")
+    return {"username": name, "protocol": protocol,
+            "credential": credential, "email": email, "expires_at": expires_at}

@@ -122,3 +122,34 @@ class DB:
             (_now(), actor, action, target, status, detail),
         )
         self.conn.commit()
+
+@_migration(2, "relax username uniqueness to (username, protocol)")
+def _m002(conn):
+    conn.execute("PRAGMA foreign_keys = OFF")
+    conn.executescript("""
+        BEGIN;
+        CREATE TABLE accounts_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL,
+            protocol TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active',
+            created_at TEXT NOT NULL,
+            expires_at TEXT,
+            quota_bytes INTEGER NOT NULL DEFAULT 0,
+            used_bytes INTEGER NOT NULL DEFAULT 0,
+            notes TEXT,
+            UNIQUE(username, protocol),
+            CHECK (status IN ('active','suspended','expired','deleted')),
+            CHECK (protocol IN ('ssh','vless','vmess','trojan'))
+        );
+        INSERT INTO accounts_new (id, username, protocol, status, created_at, expires_at, quota_bytes, used_bytes, notes)
+            SELECT id, username, protocol, status, created_at, expires_at, quota_bytes, used_bytes, notes
+            FROM accounts;
+        DROP TABLE accounts;
+        ALTER TABLE accounts_new RENAME TO accounts;
+        CREATE INDEX idx_accounts_protocol ON accounts(protocol);
+        CREATE INDEX idx_accounts_status ON accounts(status);
+        CREATE INDEX idx_accounts_expires ON accounts(expires_at);
+        COMMIT;
+    """)
+    conn.execute("PRAGMA foreign_keys = ON")

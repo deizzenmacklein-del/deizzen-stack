@@ -216,3 +216,152 @@ def expire_due_accounts(db):
         db.log_operation("worker", "ssh.expire", username, "ok")
         results.append({"username": username, "ok": True})
     return results
+
+# --- Phase 2c.1: protocol-aware functions + reuse of deleted rows ---
+
+def account_info(db, username):
+    row = db.conn.execute(
+        "SELECT a.*, m.linux_username, m.uid, m.shell "
+        "FROM accounts a LEFT JOIN ssh_account_map m ON a.id = m.account_id "
+        "WHERE a.username = ? AND a.protocol = 'ssh'", (username,)).fetchone()
+    if not row:
+        return None
+    info = dict(row)
+    try:
+        pw = pwd.getpwnam(username)
+        info["os_exists"] = True
+        info["os_uid"] = pw.pw_uid
+        info["os_shell"] = pw.pw_shell
+        info["os_home"] = pw.pw_dir
+    except KeyError:
+        info["os_exists"] = False
+    rc, out, _ = _run(_sudo(["chage", "-l", username]))
+    if rc == 0:
+        for line in out.splitlines():
+            if "Account expires" in line:
+                info["chage_expires"] = line.split(":", 1)[1].strip()
+                break
+    return info
+
+def create_ssh_account(db, username, days=30, password=None, notes=""):
+    _validate_username(username)
+    if days is None or days < 1:
+        raise ValueError("days must be >= 1")
+
+    existing = db.conn.execute(
+        "SELECT id, status FROM accounts WHERE username=? AND protocol='ssh'",
+        (username,)).fetchone()
+    if existing and existing["status"] != "deleted":
+        raise ValueError(f"SSH account '{username}' already exists in DB")
+
+    expires_dt = datetime.now(timezone.utc) + timedelta(days=days)
+    expires_at = expires_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    expires_date = expires_dt.strftime("%Y-%m-%d")
+
+    if password is None:
+        password = _generate_password()
+    if len(password) < 6:
+        raise ValueError("password must be at least 6 chars")
+
+    rc, out, err = _run(_sudo(["useradd", "-m", "-s", "/bin/bash", username]))
+    if rc != 0:
+        raise RuntimeError(f"useradd failed: {err or out}")
+
+    rc, out, err = _run(_sudo(["chpasswd"]), input_text=f"{username}:{password}\n")
+    if rc != 0:
+        _run(_sudo(["userdel", "-r", username]))
+        raise RuntimeError(f"chpasswd failed: {err or out}")
+
+    rc, out, err = _run(_sudo(["chage", "-E", expires_date, username]))
+    if rc != 0:
+        _run(_sudo(["userdel", "-r", username]))
+        raise RuntimeError(f"chage failed: {err or out}")
+
+    group = _detect_sshd_group()
+    if group:
+        _run(_sudo(["usermod", "-aG", group, username]))
+
+    try:
+        uid = pwd.getpwnam(username).pw_uid
+    except KeyError:
+        _run(_sudo(["userdel", "-r", username]))
+        raise RuntimeError(f"user {username} created but pwd lookup failed")
+
+    if existing:
+        account_id = existing["id"]
+        db.conn.execute(
+            "UPDATE accounts SET status='active', created_at=?, expires_at=?, notes=? WHERE id=?",
+            (_now(), expires_at, notes or None, account_id))
+        db.conn.execute(
+            "UPDATE ssh_account_map SET uid=? WHERE account_id=?",
+            (uid, account_id))
+    else:
+        db.conn.execute(
+            "INSERT INTO accounts (username, protocol, status, created_at, expires_at, notes) "
+            "VALUES (?, 'ssh', 'active', ?, ?, ?)",
+            (username, _now(), expires_at, notes or None))
+        aid = db.conn.execute(
+            "SELECT id FROM accounts WHERE username=? AND protocol='ssh'",
+            (username,)).fetchone()[0]
+        db.conn.execute(
+            "INSERT INTO ssh_account_map (account_id, linux_username, uid) VALUES (?,?,?)",
+            (aid, username, uid))
+    db.conn.commit()
+    db.log_operation("cli", "ssh.create", username, "ok",
+                     f"days={days} expires_at={expires_at}")
+    return {"username": username, "password": password,
+            "expires_at": expires_at, "expires_date": expires_date, "uid": uid}
+
+def delete_ssh_account(db, username, keep_home=False):
+    info = account_info(db, username)
+    if not info:
+        raise ValueError(f"SSH account '{username}' not found in DB")
+    args = ["userdel"] + ([] if keep_home else ["-r"]) + [username]
+    rc, out, err = _run(_sudo(args))
+    if rc not in (0, 6):
+        raise RuntimeError(f"userdel failed: {err or out}")
+    db.conn.execute(
+        "UPDATE accounts SET status='deleted' WHERE username=? AND protocol='ssh'",
+        (username,))
+    db.conn.commit()
+    db.log_operation("cli", "ssh.delete", username, "ok", f"keep_home={keep_home}")
+    return {"username": username, "deleted": True}
+
+def renew_ssh_account(db, username, days=30):
+    info = account_info(db, username)
+    if not info:
+        raise ValueError(f"SSH account '{username}' not found in DB")
+    if info["status"] == "deleted":
+        raise ValueError(f"cannot renew deleted account '{username}'")
+    expires_dt = datetime.now(timezone.utc) + timedelta(days=days)
+    expires_at = expires_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    expires_date = expires_dt.strftime("%Y-%m-%d")
+    rc, out, err = _run(_sudo(["chage", "-E", expires_date, username]))
+    if rc != 0:
+        raise RuntimeError(f"chage failed: {err or out}")
+    db.conn.execute(
+        "UPDATE accounts SET expires_at=?, status='active' WHERE username=? AND protocol='ssh'",
+        (expires_at, username))
+    db.conn.commit()
+    db.log_operation("cli", "ssh.renew", username, "ok",
+                     f"days={days} expires_at={expires_at}")
+    return {"username": username, "expires_at": expires_at, "expires_date": expires_date}
+
+def expire_due_accounts(db):
+    now = _now()
+    due = db.conn.execute(
+        "SELECT id, username FROM accounts "
+        "WHERE protocol='ssh' AND status='active' AND expires_at IS NOT NULL "
+        "AND expires_at <= ?", (now,)).fetchall()
+    results = []
+    for row in due:
+        username = row["username"]; aid = row["id"]
+        rc, out, err = _run(_sudo(["usermod", "-L", username]))
+        if rc not in (0, 6):
+            results.append({"username": username, "ok": False, "detail": err or out})
+            continue
+        db.conn.execute("UPDATE accounts SET status='expired' WHERE id=?", (aid,))
+        db.conn.commit()
+        db.log_operation("worker", "ssh.expire", username, "ok")
+        results.append({"username": username, "ok": True})
+    return results
