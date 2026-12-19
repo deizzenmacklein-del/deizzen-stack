@@ -86,6 +86,10 @@ def interactive():
                     from stack.backup_ui import interactive_backup
                     interactive_backup()
                     continue
+                if key == "settings":
+                    from stack.config_ui import interactive_config
+                    interactive_config()
+                    continue
                 run_action(key)
                 continue
         else:
@@ -127,6 +131,9 @@ def main():
     elif cmd == "backup":
         from stack.backup_ui import dispatch_cli as backup_dispatch
         return backup_dispatch(args[1:])
+    elif cmd == "config":
+        from stack.config_ui import dispatch_cli as cfg_dispatch
+        return cfg_dispatch(args[1:])
     elif cmd == "expiry":
         sub = args[1] if len(args) >= 2 else "run"
         if sub == "run":

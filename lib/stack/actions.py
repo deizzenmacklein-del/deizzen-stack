@@ -692,3 +692,23 @@ def act_backup(w):
     return lines
 
 ACTIONS["backup"] = act_backup
+
+
+def act_settings(w):
+    from . import state
+    lines = ui.section("🔒 SETTINGS", w)
+    data = state.load()
+    if not data:
+        lines.append(ui.row(f"{ui.L}No stack.conf found at {state.conf_path()}{ui.R}", w))
+        lines.append(ui.row(f"{ui.L}Run the installer to create it.{ui.R}", w))
+    else:
+        lines.append(ui.row(f"{ui.L}File: {ui.C}{state.conf_path()}{ui.R}", w))
+        lines.append(ui.divider(w))
+        for k in sorted(data.keys()):
+            lines.append(ui.kv("•", k, str(data[k]), w, 16, ui.V))
+        lines.append(ui.row("", w))
+        lines.append(ui.row(f"{ui.L}CLI: {ui.C}menu config set DOMAIN example.com{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+ACTIONS["settings"] = act_settings
