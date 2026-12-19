@@ -82,6 +82,10 @@ def interactive():
                     from stack.submenu_xray import interactive_xray
                     interactive_xray(key)
                     continue
+                if key == "backup":
+                    from stack.backup_ui import interactive_backup
+                    interactive_backup()
+                    continue
                 run_action(key)
                 continue
         else:
@@ -120,6 +124,9 @@ def main():
     elif cmd in ("vless", "vmess", "trojan"):
         from stack.cli_xray import dispatch as xray_dispatch
         return xray_dispatch(args)
+    elif cmd == "backup":
+        from stack.backup_ui import dispatch_cli as backup_dispatch
+        return backup_dispatch(args[1:])
     elif cmd == "expiry":
         sub = args[1] if len(args) >= 2 else "run"
         if sub == "run":

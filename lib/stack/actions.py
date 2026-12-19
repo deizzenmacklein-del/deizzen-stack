@@ -670,3 +670,25 @@ def act_directory(w):
     return lines
 
 ACTIONS["actions"] = act_directory
+
+
+def act_backup(w):
+    lines = ui.section("📦 BACKUP & RESTORE", w)
+    try:
+        from . import backup_manager as bm
+        r = bm.create_backup(notes="quick backup via menu run backup")
+        lines.append(ui.kv("✅", "Created", r["filename"], w, 12, ui.G))
+        lines.append(ui.kv("📊", "Size", f"{r['size_bytes']} bytes", w, 12, ui.C))
+        lines.append(ui.kv("📁", "Path", r["path"], w, 12, ui.C))
+        lines.append(ui.row("", w))
+        rows = bm.list_backups()
+        lines.append(ui.kv("📦", "Total backups", str(len(rows)), w, 12, ui.C))
+        for rr in rows[:5]:
+            prefix = "♻️" if rr["filename"].startswith("pre-restore-") else "📦"
+            lines.append(ui.row(f"  {prefix} {ui.V}{rr['filename']}{ui.R}", w))
+    except Exception as e:
+        lines.append(ui.row(f"{ui.L}Backup error: {e}{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+ACTIONS["backup"] = act_backup
