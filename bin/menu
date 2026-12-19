@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Deizzen Stack menu — dashboard and interactive manager."""
+import sys, os
+
+for p in (
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"),
+    "/opt/deizzen-stack/lib",
+    "/root/deizzen-stack/lib",
+):
+    if os.path.isdir(p) and p not in sys.path:
+        sys.path.insert(0, p)
+        break
+
+from stack import sysinfo, ui, actions, __version__
+
+CLEAR = "\033[2J\033[H"
+
+def clear_screen():
+    sys.stdout.write(CLEAR); sys.stdout.flush()
+
+def render(screen="main"):
+    snap = sysinfo.collect()
+    for line in ui.render_dashboard(snap, screen=screen):
+        print(line)
+
+def run_action(key):
+    clear_screen()
+    w = ui.box_w()
+    snap = sysinfo.collect()
+    for line in ui.render_header(snap, w):
+        print(line)
+    for line in actions.run(key, w):
+        print(line)
+    try:
+        input(f"\n  {ui.C}Press Enter to return...{ui.R}")
+    except (KeyboardInterrupt, EOFError):
+        print()
+
+def show_help():
+    print(f"""Deizzen Stack {__version__}
+
+Usage:
+  menu                  interactive dashboard
+  menu status           print dashboard once
+  menu more             print dashboard with MORE ACTIONS
+  menu run <key>        run one action (e.g. menu run diagnostics)
+  menu version          print version
+  menu --help           this help
+
+Interactive keys:
+  MAIN:   01-11 action, 12 exit, L → MORE ACTIONS
+  MORE:   13-19 action, 20 back to MAIN, Q quit
+""")
+
+def interactive():
+    screen = "main"
+    while True:
+        clear_screen()
+        render(screen)
+        try:
+            raw = input(f"\n  {ui.C}Select option (L = more, 12 = exit): {ui.R}")
+        except (KeyboardInterrupt, EOFError):
+            print(); break
+        c = raw.strip().lower()
+        if not c: continue
+        if c in ("q", "quit", "exit"): break
+
+        if screen == "main":
+            if c == "l":
+                screen = "more"; continue
+            if c == "12": break
+            num = c.zfill(2)
+            if num.isdigit() and 1 <= int(num) <= 11:
+                run_action(ui.MAIN_MENU[int(num) - 1][3])
+                continue
+        else:
+            if c in ("20", "b", "back", "l"):
+                screen = "main"; continue
+            num = c.zfill(2)
+            if num.isdigit() and 13 <= int(num) <= 19:
+                run_action(ui.MORE_MENU[int(num) - 13][3])
+                continue
+        sys.stdout.write(f"\n  {ui.L}ℹ Unknown option.{ui.R}\n")
+        try: input(f"  {ui.C}Press Enter...{ui.R}")
+        except (KeyboardInterrupt, EOFError): print(); break
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        interactive(); return 0
+    cmd = args[0]
+    if cmd in ("-h","--help","help"):
+        show_help()
+    elif cmd == "version":
+        print(f"deizzen-stack {__version__}")
+    elif cmd == "status":
+        render("main")
+    elif cmd == "more":
+        render("more")
+    elif cmd == "run" and len(args) >= 2:
+        key = args[1]
+        w = ui.box_w()
+        snap = sysinfo.collect()
+        for line in ui.render_header(snap, w): print(line)
+        for line in actions.run(key, w): print(line)
+    else:
+        show_help()
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())

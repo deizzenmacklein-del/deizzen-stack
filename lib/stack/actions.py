@@ -1,0 +1,306 @@
+"""Deizzen Stack action handlers for menu items."""
+import json, re, socket, subprocess, tarfile
+from datetime import datetime
+from pathlib import Path
+from . import ui, state, sysinfo
+
+def _run(cmd, timeout=5):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
+    except Exception as e:
+        return 1, "", str(e)
+
+def _phase2(title, w, note):
+    lines = ui.section(title, w)
+    lines.append(ui.row(f"{ui.L}This feature is planned for Phase 2.{ui.R}", w))
+    lines.append(ui.row(f"{ui.L}{note}{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+def _ssh_users():
+    try:
+        for line in Path("/etc/passwd").read_text().splitlines():
+            parts = line.split(":")
+            if len(parts) < 7: continue
+            uid = int(parts[2]) if parts[2].isdigit() else 0
+            shell = parts[6]
+            if 1000 <= uid < 65534 and "nologin" not in shell and "false" not in shell:
+                yield parts[0]
+    except Exception:
+        pass
+
+def act_ssh(w):    return _phase2("🔐 SSH ACCOUNT MANAGEMENT", w, "Linux useradd + password + chage expiry")
+def act_trojan(w): return _phase2("🔷 TROJAN MANAGEMENT", w, "Xray trojan inbound user CRUD")
+def act_vless(w):  return _phase2("🚀 VLESS MANAGEMENT", w, "Xray vless inbound user CRUD")
+def act_vmess(w):  return _phase2("💎 VMESS MANAGEMENT", w, "Xray vmess inbound user CRUD")
+def act_bandwidth(w): return _phase2("📊 BANDWIDTH MANAGEMENT", w, "Xray stats collector + per-user aggregation")
+
+def act_summary(w):
+    lines = ui.section("📈 ACCOUNT ENGAGEMENT SUMMARY", w)
+    try:
+        cfg = json.loads(Path("/usr/local/etc/xray/config.json").read_text())
+        for inb in cfg.get("inbounds", []):
+            proto = inb.get("protocol")
+            if proto not in ("vless", "vmess", "trojan"): continue
+            clients = inb.get("settings", {}).get("clients", [])
+            port = inb.get("port", "—")
+            path = inb.get("streamSettings", {}).get("wsSettings", {}).get("path", "—")
+            lines.append(ui.kv("📦", proto.upper(),
+                f"{len(clients)} user(s)  port {port}  path {path}", w, 10, ui.C))
+            for c in clients[:5]:
+                lines.append(ui.row(f"     {ui.L}• {c.get('email','—')}{ui.R}", w))
+            if len(clients) > 5:
+                lines.append(ui.row(f"     {ui.L}… and {len(clients)-5} more{ui.R}", w))
+    except Exception as e:
+        lines.append(ui.row(f"{ui.L}Could not read xray config: {e}{ui.R}", w))
+    users = list(_ssh_users())
+    lines.append(ui.kv("🔐", "SSH accounts", f"{len(users)} user(s)", w, 10, ui.C))
+    for u in users[:5]:
+        lines.append(ui.row(f"     {ui.L}• {u}{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+def act_server(w):
+    lines = ui.section("🌐 SERVER MANAGEMENT", w)
+    conf = state.load()
+    lines.append(ui.kv("🖥️", "Hostname", socket.gethostname(), w, 12, ui.V))
+    lines.append(ui.kv("🌍", "Domain", conf.get("DOMAIN", "—"), w, 12, ui.C))
+    lines.append(ui.kv("🔐", "SSH port", sysinfo.ssh_port(), w, 12, ui.C))
+    lines.append(ui.kv("🌐", "SSH-WS port", conf.get("SSH_WS_PORT", "80"), w, 12, ui.C))
+    lines.append(ui.kv("🕒", "Timezone", sysinfo.tz(), w, 12, ui.V))
+    lines.append(ui.kv("📅", "Time", datetime.now().strftime("%Y-%m-%d %H:%M:%S"), w, 12, ui.V))
+    lines.append(ui.kv("📍", "IPv4", sysinfo.public_ipv4(), w, 12, ui.C))
+    lines.append(ui.kv("📍", "IPv6", sysinfo.public_ipv6(), w, 12, ui.C))
+    lines.append(ui.box_bot(w))
+    return lines
+
+def act_online(w):
+    lines = ui.section("👥 ONLINE DEVICES / CONNECTIONS", w)
+    rc, out, _ = _run(["who"])
+    sessions = [l for l in out.splitlines() if l.strip()]
+    if sessions:
+        lines.append(ui.row(f"{ui.L}{len(sessions)} active login(s):{ui.R}", w))
+        for s in sessions[:8]:
+            lines.append(ui.row(f"  {ui.C}{s}{ui.R}", w))
+    else:
+        lines.append(ui.row(f"{ui.L}No active SSH logins.{ui.R}", w))
+    rc, out, _ = _run(["ss", "-tn", "state", "established"])
+    conns = [l for l in out.splitlines()[1:] if l.strip()]
+    lines.append(ui.row(f"{ui.L}Established TCP: {ui.C}{len(conns)}{ui.R}", w))
+    for c in conns[:8]:
+        parts = c.split()
+        if len(parts) >= 5:
+            lines.append(ui.row(f"  {ui.C}{parts[3]} → {parts[4]}{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+def act_diagnostics(w):
+    lines = ui.section("🔧 SERVER DIAGNOSTICS", w)
+    for label, unit in [("SSH","ssh"),("Nginx","nginx"),("Xray","xray"),
+                        ("Bridge","deizzen-stack-bridge"),("Certbot","certbot.timer")]:
+        rc, out, _ = _run(["systemctl", "is-active", unit])
+        st = out.strip() or "inactive"
+        dot = "🟢" if st == "active" else "🔴"
+        col = ui.G if st == "active" else ui.L
+        lines.append(ui.row(f"{dot} {ui.L}{label:<14}{ui.R} {col}{st}{ui.R}", w))
+    conf = state.load()
+    dom = conf.get("DOMAIN")
+    if dom:
+        rc, out, _ = _run(["getent", "hosts", dom])
+        if out:
+            ip = out.split()[0]
+            expected = sysinfo.public_ipv4()
+            dot = "🟢" if ip == expected else "🔴"
+            lines.append(ui.row(f"{dot} {ui.L}DNS {dom}{ui.R} → {ui.C}{ip}{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+def act_backup(w):
+    lines = ui.section("📦 BACKUP & RESTORE", w)
+    bdir = Path("/var/lib/deizzen-stack/backups")
+    bdir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    target = bdir / f"backup-{ts}.tar.gz"
+    sources = [p for p in [
+        "/usr/local/etc/xray/config.json",
+        "/etc/nginx/sites-available/deizzen-xray.conf",
+        "/etc/nginx/sites-available/deizzen-stack.conf",
+        "/etc/deizzen-stack",
+        "/etc/letsencrypt/renewal",
+    ] if Path(p).exists()]
+    if not sources:
+        lines.append(ui.row(f"{ui.L}No config files found.{ui.R}", w))
+        lines.append(ui.box_bot(w))
+        return lines
+    try:
+        with tarfile.open(target, "w:gz") as tf:
+            for s in sources:
+                tf.add(s, arcname=s.lstrip("/"))
+        lines.append(ui.kv("✅", "Created", target.name, w, 10, ui.G))
+        lines.append(ui.kv("📊", "Size", f"{target.stat().st_size} bytes", w, 10, ui.C))
+        lines.append(ui.kv("📁", "Location", str(bdir), w, 10, ui.C))
+        lines.append(ui.row(f"{ui.L}Contains: {', '.join(Path(s).name for s in sources)}{ui.R}", w))
+    except Exception as e:
+        lines.append(ui.row(f"{ui.L}Backup failed: {e}{ui.R}", w))
+    recent = sorted(bdir.glob("backup-*.tar.gz"), reverse=True)[:5]
+    if recent:
+        lines.append(ui.row(f"{ui.L}Recent backups:{ui.R}", w))
+        for b in recent:
+            lines.append(ui.row(f"  {ui.C}{b.name}  {b.stat().st_size} bytes{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+def act_settings(w):
+    lines = ui.section("🔒 SETTINGS", w)
+    conf = state.load()
+    if not conf:
+        lines.append(ui.row(f"{ui.L}No stack.conf at /etc/deizzen-stack/stack.conf{ui.R}", w))
+        lines.append(ui.row(f"{ui.L}Run the installer to create it.{ui.R}", w))
+    else:
+        for k, v in sorted(conf.items()):
+            lines.append(ui.kv("⚙️", k, v, w, 12, ui.C))
+    lines.append(ui.box_bot(w))
+    return lines
+
+def act_http_custom(w):
+    lines = ui.section("📡 HTTP CUSTOM / SSH-WEBSOCKET", w)
+    rc, out, _ = _run(["systemctl", "is-active", "deizzen-stack-bridge"])
+    st = out.strip() or "inactive"
+    dot = "🟢" if st == "active" else "🔴"
+    col = ui.G if st == "active" else ui.L
+    lines.append(ui.row(f"{dot} {ui.L}bridge service{ui.R} : {col}{st}{ui.R}", w))
+    rc, out, _ = _run(["ss", "-tlnp"])
+    on80 = bool(re.search(r":80\s", out))
+    lines.append(ui.row(f"{'🟢' if on80 else '🔴'} {ui.L}port 80{ui.R}     : {ui.C}{'listening' if on80 else 'not listening'}{ui.R}", w))
+    lines.append(ui.row(f"{ui.H}Payload (HTTP Custom){ui.R}", w))
+    lines.append(ui.row(f"{ui.C}CONNECT login.skytrix.co.ke:GET HTTP/1.1[crlf][crlf]{ui.R}", w))
+    lines.append(ui.row(f"{ui.L}or WebSocket:{ui.R}", w))
+    lines.append(ui.row(f"{ui.C}GET / HTTP/1.1[crlf]Host: [host][crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+def act_tls(w):
+    lines = ui.section("🔒 DOMAIN & TLS CERTIFICATES", w)
+    dom = state.load().get("DOMAIN")
+    if not dom:
+        lines.append(ui.row(f"{ui.L}No domain configured.{ui.R}", w))
+    else:
+        cert = Path(f"/etc/letsencrypt/live/{dom}/fullchain.pem")
+        lines.append(ui.kv("🌍", "Domain", dom, w, 10, ui.C))
+        if cert.exists():
+            rc, out, _ = _run(["openssl", "x509", "-in", str(cert), "-noout", "-enddate", "-issuer"])
+            for line in out.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    lines.append(ui.kv("📜", k, v.strip(), w, 10, ui.C))
+            rc, _, _ = _run(["openssl", "x509", "-in", str(cert), "-noout", "-checkend", "0"])
+            lines.append(ui.row(f"{'🟢' if rc==0 else '🔴'} {ui.L}validity{ui.R} : {ui.C}{'valid' if rc==0 else 'EXPIRED'}{ui.R}", w))
+        else:
+            lines.append(ui.row(f"{ui.L}No cert at {cert}{ui.R}", w))
+    rc, out, _ = _run(["systemctl", "is-active", "certbot.timer"])
+    lines.append(ui.row(f"{'🟢' if out.strip()=='active' else '🔴'} {ui.L}certbot timer{ui.R} : {ui.C}{out.strip() or 'inactive'}{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+def act_nginx(w):
+    lines = ui.section("🌐 NGINX MANAGEMENT", w)
+    sd = Path("/etc/nginx/sites-enabled")
+    if sd.exists():
+        sites = sorted(p.name for p in sd.iterdir())
+        lines.append(ui.kv("📁", "Enabled sites", f"{len(sites)}", w, 14, ui.C))
+        for s in sites:
+            lines.append(ui.row(f"     {ui.L}• {s}{ui.R}", w))
+    rc, out, err = _run(["nginx", "-t"], timeout=5)
+    msg = ((err or out).splitlines() or ["(no output)"])[-1]
+    lines.append(ui.row(f"{'🟢' if rc==0 else '🔴'} {ui.L}nginx -t{ui.R} : {ui.C}{msg}{ui.R}", w))
+    rc, out, _ = _run(["systemctl", "is-active", "nginx"])
+    lines.append(ui.kv("⚙️", "service", out.strip() or "inactive", w, 14, ui.C))
+    lines.append(ui.box_bot(w))
+    return lines
+
+def act_xray(w):
+    lines = ui.section("⚡ XRAY MANAGEMENT", w)
+    conf = Path("/usr/local/etc/xray/config.json")
+    lines.append(ui.kv("📁", "Config", str(conf), w, 10, ui.C))
+    if conf.exists():
+        try:
+            cfg = json.loads(conf.read_text())
+            inbounds = cfg.get("inbounds", [])
+            lines.append(ui.kv("📊", "Inbounds", str(len(inbounds)), w, 10, ui.C))
+            for inb in inbounds:
+                lines.append(ui.row(f"     {ui.L}• {inb.get('protocol','—')} :{inb.get('port','—')}{ui.R}", w))
+        except Exception as e:
+            lines.append(ui.row(f"{ui.L}parse: {e}{ui.R}", w))
+    rc, out, err = _run(["xray", "-test", "-config", str(conf)], timeout=5)
+    msg = ((err or out).splitlines() or ["(no output)"])[-1]
+    lines.append(ui.row(f"{'🟢' if rc==0 else '🔴'} {ui.L}xray -test{ui.R} : {ui.C}{msg}{ui.R}", w))
+    rc, out, _ = _run(["systemctl", "is-active", "xray"])
+    lines.append(ui.kv("⚙️", "service", out.strip() or "inactive", w, 10, ui.C))
+    lines.append(ui.box_bot(w))
+    return lines
+
+def act_services(w):
+    lines = ui.section("⚙️ SYSTEM SERVICES", w)
+    for unit, label in [("ssh","OpenSSH"),("nginx","Nginx"),("xray","Xray"),
+                        ("deizzen-stack-bridge","SSH-HTTP bridge"),("certbot.timer","Certbot renew")]:
+        rc, out, _ = _run(["systemctl", "is-active", unit])
+        st = out.strip() or "inactive"
+        dot = "🟢" if st == "active" else "🔴"
+        col = ui.G if st == "active" else ui.L
+        lines.append(ui.row(f"{dot} {ui.L}{label:<20}{ui.R} {col}{st}{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+def act_security(w):
+    lines = ui.section("🛡️ SECURITY & ADMINISTRATION", w)
+    for path, expected in [("/usr/local/etc/xray/config.json", 0o640),
+                           ("/etc/deizzen-stack/stack.conf", 0o600)]:
+        p = Path(path)
+        if not p.exists():
+            lines.append(ui.row(f"⚪ {ui.L}{Path(path).name}{ui.R} — not present", w))
+            continue
+        mode = oct(p.stat().st_mode)[-3:]
+        ok = int(mode, 8) <= expected
+        lines.append(ui.row(f"{'🟢' if ok else '🟡'} {ui.L}{p.name:<24}{ui.R} {ui.C}{mode}{ui.R}", w))
+    users = list(_ssh_users())
+    lines.append(ui.kv("👥", "non-system users", str(len(users)), w, 18, ui.C))
+    for u in users[:5]:
+        lines.append(ui.row(f"     {ui.L}• {u}{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+ACTIONS = {
+    "ssh": act_ssh, "trojan": act_trojan, "vless": act_vless, "vmess": act_vmess,
+    "summary": act_summary, "server": act_server, "bandwidth": act_bandwidth,
+    "online": act_online, "diagnostics": act_diagnostics, "backup": act_backup,
+    "settings": act_settings, "http_custom": act_http_custom, "tls": act_tls,
+    "nginx": act_nginx, "xray": act_xray, "services": act_services, "security": act_security,
+}
+
+def act_directory(w):
+    lines = ui.section("📋 ACTION DIRECTORY", w)
+    for num, full, short, key in ui.MAIN_MENU + ui.MORE_MENU:
+        if key in ("exit", "back"): continue
+        fn = ACTIONS.get(key)
+        status = "✅ live" if fn else "⏳ phase 2"
+        lines.append(ui.row(f"{ui.K}{num}{ui.R} {ui.V}{short:<18}{ui.R} {ui.C}{status}{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+ACTIONS["actions"] = act_directory
+
+def run(key, w):
+    fn = ACTIONS.get(key)
+    if fn is None:
+        lines = ui.section("❓ Unknown action", w)
+        lines.append(ui.row(f"{ui.L}key={key}{ui.R}", w))
+        lines.append(ui.box_bot(w))
+        return lines
+    try:
+        return fn(w)
+    except Exception as e:
+        lines = ui.section("⚠️ Action error", w)
+        lines.append(ui.row(f"{ui.L}{e}{ui.R}", w))
+        lines.append(ui.box_bot(w))
+        return lines
