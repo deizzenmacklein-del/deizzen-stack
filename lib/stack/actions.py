@@ -304,3 +304,40 @@ def run(key, w):
         lines.append(ui.row(f"{ui.L}{e}{ui.R}", w))
         lines.append(ui.box_bot(w))
         return lines
+
+PHASE2_KEYS = {"ssh", "trojan", "vless", "vmess", "bandwidth"}
+
+def act_directory(w):
+    lines = ui.section("📋 ACTION DIRECTORY", w)
+    for num, full, short, key in ui.MAIN_MENU + ui.MORE_MENU:
+        if key in ("exit", "back"): continue
+        status = "⏳ phase 2" if key in PHASE2_KEYS else "✅ live"
+        lines.append(ui.row(f"{ui.K}{num}{ui.R} {ui.V}{short:<18}{ui.R} {ui.C}{status}{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+ACTIONS["actions"] = act_directory
+
+def _ssh_users():
+    locked = set()
+    try:
+        for line in Path("/etc/shadow").read_text().splitlines():
+            parts = line.split(":")
+            if len(parts) >= 2:
+                user, pw = parts[0], parts[1]
+                if not pw or pw.startswith("!") or pw.startswith("*"):
+                    locked.add(user)
+    except Exception:
+        pass
+    try:
+        for line in Path("/etc/passwd").read_text().splitlines():
+            parts = line.split(":")
+            if len(parts) < 7: continue
+            uid = int(parts[2]) if parts[2].isdigit() else 0
+            shell = parts[6]; user = parts[0]
+            if not (1000 <= uid < 65534): continue
+            if "nologin" in shell or "false" in shell: continue
+            if user in locked: continue
+            yield user
+    except Exception:
+        pass
