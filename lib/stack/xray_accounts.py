@@ -337,3 +337,40 @@ def create_xray_account(db, protocol, name, days=30, notes=""):
                      f"days={days} expires_at={expires_at}")
     return {"username": name, "protocol": protocol,
             "credential": credential, "email": email, "expires_at": expires_at}
+
+# --- Phase 2d.1: share link generator ---
+
+def share_link(protocol, username, credential, host=None, port=443):
+    """Build a client share link (vless:// | vmess:// | trojan://)."""
+    import base64
+    from urllib.parse import quote
+    if protocol not in PROTOCOLS:
+        raise ValueError(f"unsupported protocol: {protocol}")
+    if host is None:
+        try:
+            from .state import load
+            host = load().get("DOMAIN") or "your.domain"
+        except Exception:
+            host = "your.domain"
+    try:
+        cfg = _load_config()
+        inb = _find_inbound(cfg, protocol)
+        ws = (inb or {}).get("streamSettings", {}).get("wsSettings", {}) or {}
+        path = ws.get("path", f"/{protocol}")
+    except Exception:
+        path = f"/{protocol}"
+    tag = f"{username}-{protocol}"
+    if protocol == "vless":
+        return (f"vless://{credential}@{host}:{port}"
+                f"?encryption=none&security=tls&sni={host}"
+                f"&type=ws&host={host}&path={quote(path, safe='')}#{tag}")
+    if protocol == "trojan":
+        return (f"trojan://{credential}@{host}:{port}"
+                f"?security=tls&sni={host}&type=ws&host={host}"
+                f"&path={quote(path, safe='')}#{tag}")
+    payload = {"v": "2", "ps": tag, "add": host, "port": str(port),
+               "id": credential, "aid": "0", "scy": "auto", "net": "ws",
+               "type": "none", "host": host, "path": path, "tls": "tls",
+               "sni": host}
+    b64 = base64.b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode()
+    return f"vmess://{b64}"

@@ -131,3 +131,47 @@ def dispatch(argv):
         return _do_expire()
     print(f"❌ unknown subcommand: {subcmd}")
     return 1
+
+# --- Phase 2d.1: share-link-aware overrides ---
+
+def _do_create(proto, a):
+    db = DB()
+    try:
+        info = xray.create_xray_account(
+            db, proto, a.username, days=a.days, notes=a.notes or "")
+        link = xray.share_link(proto, a.username, info["credential"])
+        print(f"✅ {proto.upper()} account created")
+        print(f"  username   : {info['username']}")
+        print(f"  credential : {info['credential']}")
+        print(f"  xray_id    : {a.username}@{proto}")
+        print(f"  expires    : {info['expires_at']}")
+        print()
+        print("  share_link :")
+        print(f"  {link}")
+        return 0
+    except Exception as e:
+        print(f"❌ {e}"); return 1
+    finally:
+        db.close()
+
+def _do_info(proto, a):
+    db = DB()
+    try:
+        info = xray.account_info(db, proto, a.username)
+        if not info:
+            print(f"❌ account '{a.username}' not found for {proto}"); return 1
+        for k in ("username", "protocol", "status", "created_at",
+                  "expires_at", "notes", "credential", "in_xray_config"):
+            if k in info and info[k] is not None:
+                print(f"  {k:<16}: {info[k]}")
+        print(f"  {'xray_id':<16}: {a.username}@{proto}")
+        if info.get("credential"):
+            try:
+                link = xray.share_link(proto, a.username, info["credential"])
+                print(f"  {'share_link':<16}:")
+                print(f"    {link}")
+            except Exception as e:
+                print(f"  {'share_link':<16}: (error: {e})")
+        return 0
+    finally:
+        db.close()

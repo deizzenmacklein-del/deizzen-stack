@@ -78,6 +78,10 @@ def interactive():
                     from stack.submenu_ssh import interactive_ssh
                     interactive_ssh()
                     continue
+                if key in ("vless", "vmess", "trojan"):
+                    from stack.submenu_xray import interactive_xray
+                    interactive_xray(key)
+                    continue
                 run_action(key)
                 continue
         else:
