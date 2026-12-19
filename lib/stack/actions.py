@@ -341,3 +341,138 @@ def _ssh_users():
             yield user
     except Exception:
         pass
+
+def act_http_custom(w):
+    lines = ui.section("📡 HTTP CUSTOM / SSH-WEBSOCKET", w)
+    conf = state.load()
+    ws_port = conf.get("SSH_WS_PORT", "80")
+    host = conf.get("DOMAIN") or "<host>"
+    rc, out, _ = _run(["systemctl", "is-active", "deizzen-stack-bridge"])
+    st = out.strip() or "inactive"
+    dot = "🟢" if st == "active" else "🔴"
+    col = ui.G if st == "active" else ui.L
+    lines.append(ui.row(f"{dot} {ui.L}bridge service{ui.R} : {col}{st}{ui.R}", w))
+    rc, out, _ = _run(["ss", "-tlnp"])
+    on_ws = bool(re.search(r":%s\s" % re.escape(ws_port), out))
+    lines.append(ui.row(f"{'🟢' if on_ws else '🔴'} {ui.L}port {ws_port}{ui.R}    : {ui.C}{'listening' if on_ws else 'not listening'}{ui.R}", w))
+    lines.append(ui.row(f"{ui.L}Endpoint : {ui.C}{host}:{ws_port}{ui.R}", w))
+    lines.append(ui.row(f"{ui.H}Example payload (target is ignored):{ui.R}", w))
+    lines.append(ui.row(f"{ui.C}CONNECT [host_port] HTTP/1.1[crlf]Host: [host][crlf][crlf]{ui.R}", w))
+    lines.append(ui.row(f"{ui.L}Bridge relays everything to local sshd; any CONNECT target works.{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+ACTIONS["http_custom"] = act_http_custom
+
+def act_http_custom(w):
+    lines = ui.section("📡 HTTP CUSTOM / SSH-WEBSOCKET", w)
+    conf = state.load()
+    ws_port = conf.get("SSH_WS_PORT", "80")
+    host = conf.get("DOMAIN") or "<your-host>"
+
+    active_unit = None
+    for unit in ("deizzen-stack-bridge", "neverbandits-ssh-http"):
+        rc, out, _ = _run(["systemctl", "is-active", unit])
+        if out.strip() == "active":
+            active_unit = unit
+            break
+    st = "active" if active_unit else "inactive"
+    dot = "🟢" if active_unit else "🔴"
+    col = ui.G if active_unit else ui.L
+    label = active_unit or "deizzen-stack-bridge"
+    lines.append(ui.row(f"{dot} {ui.L}bridge service{ui.R} : {col}{st}{ui.R}", w))
+    lines.append(ui.row(f"  {ui.L}unit{ui.R} : {ui.C}{label}{ui.R}", w))
+
+    rc, out, _ = _run(["ss", "-tlnp"])
+    on_ws = bool(re.search(r":%s\s" % re.escape(ws_port), out))
+    lines.append(ui.row(f"{'🟢' if on_ws else '🔴'} {ui.L}port {ws_port}{ui.R}    : {ui.C}{'listening' if on_ws else 'not listening'}{ui.R}", w))
+    lines.append(ui.row(f"{ui.L}endpoint{ui.R} : {ui.C}{host}:{ws_port}{ui.R}", w))
+
+    lines.append(ui.row(f"{ui.H}Payload template (host is user-configurable){ui.R}", w))
+    lines.append(ui.row(f"{ui.C}CONNECT [host]:GET HTTP/1.1{ui.R}", w))
+    lines.append(ui.row(f"{ui.C}[crlf][Host]: [host_port][crlf][crlf]{ui.R}", w))
+    lines.append(ui.row(f"{ui.L}Examples (all equivalent):{ui.R}", w))
+    lines.append(ui.row(f"  {ui.L}• CONNECT :GET HTTP/1.1{ui.R}", w))
+    lines.append(ui.row(f"  {ui.L}• CONNECT any.host:GET HTTP/1.1{ui.R}", w))
+    lines.append(ui.row(f"  {ui.L}• CONNECT ispledger.com:GET HTTP/1.1{ui.R}", w))
+    lines.append(ui.row(f"{ui.L}The bridge ignores the CONNECT target — it always{ui.R}", w))
+    lines.append(ui.row(f"{ui.L}relays to the local sshd. Any host works.{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+ACTIONS["http_custom"] = act_http_custom
+
+def act_http_custom(w):
+    lines = ui.section("📡 HTTP CUSTOM / SSH-WEBSOCKET", w)
+    conf = state.load()
+    ws_port = conf.get("SSH_WS_PORT", "80")
+    host = conf.get("DOMAIN") or "<your-host>"
+
+    active_unit = None
+    for unit in ("deizzen-stack-relay", "neverbandits-ssh-http"):
+        rc, out, _ = _run(["systemctl", "is-active", unit])
+        if out.strip() == "active":
+            active_unit = unit
+            break
+    st = "active" if active_unit else "inactive"
+    dot = "🟢" if active_unit else "🔴"
+    col = ui.G if active_unit else ui.L
+    label = active_unit or "deizzen-stack-relay"
+    lines.append(ui.row(f"{dot} {ui.L}relay service{ui.R} : {col}{st}{ui.R}", w))
+    lines.append(ui.row(f"  {ui.L}unit{ui.R} : {ui.C}{label}{ui.R}", w))
+
+    rc, out, _ = _run(["ss", "-tlnp"])
+    on_ws = bool(re.search(r":%s\s" % re.escape(ws_port), out))
+    lines.append(ui.row(f"{'🟢' if on_ws else '🔴'} {ui.L}port {ws_port}{ui.R}    : {ui.C}{'listening' if on_ws else 'not listening'}{ui.R}", w))
+    lines.append(ui.row(f"{ui.L}endpoint{ui.R} : {ui.C}{host}:{ws_port}{ui.R}", w))
+
+    lines.append(ui.row(f"{ui.H}Payload template (host is user-configurable){ui.R}", w))
+    lines.append(ui.row(f"{ui.C}CONNECT [host]:GET HTTP/1.1{ui.R}", w))
+    lines.append(ui.row(f"{ui.C}[crlf][Host]: [host_port][crlf][crlf]{ui.R}", w))
+    lines.append(ui.row(f"{ui.L}Examples (all equivalent):{ui.R}", w))
+    lines.append(ui.row(f"  {ui.L}• CONNECT :GET HTTP/1.1{ui.R}", w))
+    lines.append(ui.row(f"  {ui.L}• CONNECT any.host:GET HTTP/1.1{ui.R}", w))
+    lines.append(ui.row(f"  {ui.L}• CONNECT ispledger.com:GET HTTP/1.1{ui.R}", w))
+    lines.append(ui.row(f"{ui.L}The relay ignores the CONNECT target — it always{ui.R}", w))
+    lines.append(ui.row(f"{ui.L}forwards to the local sshd. Any host works.{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+ACTIONS["http_custom"] = act_http_custom
+
+def act_services(w):
+    lines = ui.section("⚙️ SYSTEM SERVICES", w)
+    for unit, label in [("ssh","OpenSSH"),("nginx","Nginx"),("xray","Xray"),
+                        ("deizzen-stack-relay","SSH-HTTP relay"),("certbot.timer","Certbot renew")]:
+        rc, out, _ = _run(["systemctl", "is-active", unit])
+        st = out.strip() or "inactive"
+        dot = "🟢" if st == "active" else "🔴"
+        col = ui.G if st == "active" else ui.L
+        lines.append(ui.row(f"{dot} {ui.L}{label:<20}{ui.R} {col}{st}{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+ACTIONS["services"] = act_services
+
+def act_diagnostics(w):
+    lines = ui.section("🔧 SERVER DIAGNOSTICS", w)
+    for label, unit in [("SSH","ssh"),("Nginx","nginx"),("Xray","xray"),
+                        ("Relay","deizzen-stack-relay"),("Certbot","certbot.timer")]:
+        rc, out, _ = _run(["systemctl", "is-active", unit])
+        st = out.strip() or "inactive"
+        dot = "🟢" if st == "active" else "🔴"
+        col = ui.G if st == "active" else ui.L
+        lines.append(ui.row(f"{dot} {ui.L}{label:<14}{ui.R} {col}{st}{ui.R}", w))
+    conf = state.load()
+    dom = conf.get("DOMAIN")
+    if dom:
+        rc, out, _ = _run(["getent", "hosts", dom])
+        if out:
+            ip = out.split()[0]
+            expected = sysinfo.public_ipv4()
+            dot = "🟢" if ip == expected else "🔴"
+            lines.append(ui.row(f"{dot} {ui.L}DNS {dom}{ui.R} → {ui.C}{ip}{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+ACTIONS["diagnostics"] = act_diagnostics
