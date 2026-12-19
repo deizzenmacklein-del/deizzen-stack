@@ -1,0 +1,639 @@
+#!/usr/bin/env python3
+"""Deizzen Stack installer — one-command VPS deployment."""
+import argparse, json, os, re, secrets, shutil, subprocess, sys, time, uuid
+from datetime import datetime
+from pathlib import Path
+
+OPT = Path("/opt/deizzen-stack")
+ETC = Path("/etc/deizzen-stack")
+VAR = Path("/var/lib/deizzen-stack")
+LOG = Path("/var/log/deizzen-stack")
+XRAY_ETC = Path("/usr/local/etc/xray")
+XRAY_BIN = Path("/usr/local/bin/xray")
+XRAY_USER = "xray"
+DEIZZEN_USER = "deizzen-ssh"
+
+R = "\033[0m"
+G = "\033[1;38;2;45;212;191m"
+RD = "\033[1;38;2;248;113;113m"
+CY = "\033[1;38;2;34;211;238m"
+BL = "\033[1;38;2;0;136;255m"
+YL = "\033[1;38;2;250;204;21m"
+
+def ok(m):    print(f"{G}  OK  {R} {m}")
+def fail(m):  print(f"{RD}  FAIL{R} {m}")
+def info(m):  print(f"{CY}  ..  {R} {m}")
+def warn(m):  print(f"{YL}  WARN{R} {m}")
+
+def run(cmd, check=False, timeout=60, env=None):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+        if check and r.returncode != 0:
+            raise RuntimeError(f"cmd failed: {' '.join(cmd)}\n  {r.stderr.strip()}")
+        return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
+    except FileNotFoundError:
+        return 127, "", f"command not found: {cmd[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timeout: {' '.join(cmd)}"
+    except Exception as e:
+        return 1, "", str(e)
+
+def detect_os():
+    p = Path("/etc/os-release")
+    if not p.exists():
+        return None, None
+    data = {}
+    for line in p.read_text().splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            data[k] = v.strip('"')
+    return data.get("ID"), data.get("VERSION_ID")
+
+def public_ip():
+    rc, out, _ = run(["curl", "-s", "--max-time", "3", "https://ifconfig.me"])
+    if rc == 0 and re.match(r"^\d+\.\d+\.\d+\.\d+$", out):
+        return out
+    rc, out, _ = run(["hostname", "-I"])
+    if rc == 0 and out:
+        return out.split()[0]
+    return None
+
+def resolve_domain(domain):
+    rc, out, _ = run(["getent", "hosts", domain])
+    if rc == 0 and out:
+        return out.split()[0]
+    return None
+
+def preflight(args):
+    problems = []
+    if os.geteuid() != 0:
+        problems.append("must run as root (use sudo)")
+    if not shutil.which("apt-get"):
+        problems.append("apt-get not found — only Ubuntu/Debian supported")
+    os_id, ver = detect_os()
+    if os_id not in ("ubuntu", "debian"):
+        problems.append(f"unsupported OS: {os_id} {ver} — need Ubuntu/Debian")
+    info(f"OS: {os_id} {ver}")
+    ip = public_ip()
+    if not ip:
+        problems.append("could not detect public IP")
+    else:
+        info(f"public IP: {ip}")
+    if args.skip_dns_check:
+        warn("DNS check skipped (--skip-dns-check)")
+    else:
+        res = resolve_domain(args.domain)
+        if res is None:
+            problems.append(f"DNS: {args.domain} does not resolve — create an A record to {ip}")
+        elif res != ip:
+            problems.append(f"DNS: {args.domain} → {res}, expected {ip}")
+        else:
+            ok(f"DNS: {args.domain} → {ip}")
+    if problems:
+        for p in problems:
+            fail(p)
+        sys.exit(1)
+    return ip
+
+def apt_install(pkgs):
+    info(f"installing: {' '.join(pkgs)}")
+    run(["apt-get", "update"], timeout=180)
+    rc, out, err = run(["apt-get", "install", "-y"] + pkgs, timeout=300)
+    if rc != 0:
+        fail(f"apt install failed: {err[-400:]}")
+        sys.exit(1)
+    ok("packages installed")
+
+def install_xray_if_missing():
+    if XRAY_BIN.exists():
+        rc, out, _ = run([str(XRAY_BIN), "version"])
+        line = out.splitlines()[0] if out else "?"
+        info(f"xray already installed: {line}")
+        return
+    info("installing Xray (official script)")
+    rc, out, err = run(["bash", "-c",
+        "curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh | bash -s -- install"],
+        timeout=180)
+    if rc != 0:
+        fail(f"xray install failed: {err[-400:]}")
+        sys.exit(1)
+    ok(f"xray installed ({XRAY_BIN})")
+
+def setup_dirs():
+    for d in (OPT, ETC, VAR, LOG, ETC / "credentials"):
+        d.mkdir(parents=True, exist_ok=True)
+    for d in (ETC, VAR, LOG, ETC / "credentials"):
+        os.chmod(d, 0o700)
+    os.chmod(OPT, 0o755)
+    ok("directories created")
+
+def ensure_users():
+    rc, _, _ = run(["id", "-u", DEIZZEN_USER])
+    if rc != 0:
+        run(["useradd", "--system", "--no-create-home", "--shell", "/usr/sbin/nologin", DEIZZEN_USER])
+        ok(f"user {DEIZZEN_USER} created")
+    rc, _, _ = run(["id", "-u", XRAY_USER])
+    if rc != 0:
+        run(["useradd", "--system", "--no-create-home", "--shell", "/usr/sbin/nologin", XRAY_USER])
+        ok(f"user {XRAY_USER} created")
+
+def generate_credentials(domain):
+    creds = {
+        "vless": str(uuid.uuid4()),
+        "vmess": str(uuid.uuid4()),
+        "trojan": secrets.token_hex(16),
+    }
+    for name, val in creds.items():
+        p = ETC / "credentials" / f"{name}.txt"
+        p.write_text(val + "\n")
+        os.chmod(p, 0o600)
+    ok("credentials generated")
+    return creds
+
+def write_stack_conf(args, ip):
+    conf = {
+        "DOMAIN": args.domain,
+        "EMAIL": args.email,
+        "SSH_WS_PORT": str(args.ssh_ws_port),
+        "VLESS_PORT": str(args.vless_port),
+        "VMESS_PORT": str(args.vmess_port),
+        "TROJAN_PORT": str(args.trojan_port),
+        "XRAY_API_PORT": str(args.xray_api_port),
+        "PUBLIC_IP": ip,
+        "INSTALLED_AT": datetime.utcnow().isoformat() + "Z",
+        "INSTALLER_VERSION": "0.1.0",
+    }
+    p = ETC / "stack.conf"
+    p.write_text("\n".join(f"{k}={v}" for k, v in conf.items()) + "\n")
+    os.chmod(p, 0o600)
+    ok(f"stack.conf written ({p})")
+
+def configure_ufw_safely():
+    if not shutil.which("ufw"):
+        return
+    for p in ("22/tcp", "80/tcp", "443/tcp"):
+        run(["ufw", "allow", p])
+    rc, out, _ = run(["ufw", "status"])
+    if "Status: active" in out:
+        ok("ufw active — 22/80/443 allowed")
+    else:
+        info("ufw inactive (provider firewall should allow 22/80/443)")
+
+def write_xray_config(args, creds):
+    XRAY_ETC.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "log": {"loglevel": "warning"},
+        "api": {"tag": "api", "services": ["HandlerService", "StatsService"]},
+        "stats": {},
+        "inbounds": [
+            {"listen": "127.0.0.1", "port": args.vless_port, "protocol": "vless",
+             "settings": {"clients": [{"id": creds["vless"], "email": f"default@{args.domain}"}],
+                          "decryption": "none"},
+             "streamSettings": {"network": "ws", "wsSettings": {"path": "/vless"}},
+             "tag": "vless-ws"},
+            {"listen": "127.0.0.1", "port": args.vmess_port, "protocol": "vmess",
+             "settings": {"clients": [{"id": creds["vmess"], "email": f"default@{args.domain}"}]},
+             "streamSettings": {"network": "ws", "wsSettings": {"path": "/vmess"}},
+             "tag": "vmess-ws"},
+            {"listen": "127.0.0.1", "port": args.trojan_port, "protocol": "trojan",
+             "settings": {"clients": [{"password": creds["trojan"], "email": f"default@{args.domain}"}]},
+             "streamSettings": {"network": "ws", "wsSettings": {"path": "/trojan-ws"}},
+             "tag": "trojan-ws"},
+            {"listen": "127.0.0.1", "port": args.xray_api_port, "protocol": "dokodemo-door",
+             "settings": {"address": "127.0.0.1"}, "tag": "api"},
+        ],
+        "outbounds": [{"protocol": "freedom", "tag": "direct"}],
+        "routing": {"rules": [{"type": "field", "inboundTag": ["api"], "outboundTag": "api"}]},
+    }
+    path = XRAY_ETC / "config.json"
+    path.write_text(json.dumps(cfg, indent=2) + "\n")
+    rc, _, err = run([str(XRAY_BIN), "-test", "-config", str(path)])
+    if rc != 0:
+        fail(f"xray config invalid: {err[-400:]}")
+        sys.exit(1)
+    os.chown(path, 0, 0)
+    os.chmod(path, 0o644)
+    os.chown(XRAY_ETC, 0, 0)
+    os.chmod(XRAY_ETC, 0o755)
+    ok(f"xray config written + validated ({path})")
+
+def write_xray_unit():
+    unit = Path("/etc/systemd/system/xray.service")
+    unit.write_text(f"""[Unit]
+Description=Deizzen Stack Xray Service
+Documentation=https://github.com/XTLS/Xray-core
+After=network.target nss-lookup.target
+
+[Service]
+User={XRAY_USER}
+Group={XRAY_USER}
+NoNewPrivileges=true
+ExecStart=/usr/local/bin/xray run -config /usr/local/etc/xray/config.json
+Restart=on-failure
+RestartPreventExitStatus=23
+LimitNPROC=10000
+LimitNOFILE=1000000
+
+[Install]
+WantedBy=multi-user.target
+""")
+    run(["systemctl", "daemon-reload"])
+    ok("xray.service unit written (User=xray)")
+
+def start_xray_and_verify(args):
+    run(["systemctl", "enable", "xray"])
+    run(["systemctl", "restart", "xray"])
+    time.sleep(1.5)
+    rc, out, _ = run(["systemctl", "is-active", "xray"])
+    if out.strip() != "active":
+        rc2, out2, _ = run(["journalctl", "-u", "xray", "-n", "20", "--no-pager"])
+        fail("xray failed to start")
+        print(out2[-600:])
+        sys.exit(1)
+    ok("xray service active")
+    rc, out, _ = run(["ss", "-tlnp"])
+    for port in (args.vless_port, args.vmess_port, args.trojan_port, args.xray_api_port):
+        if f":{port} " in out or f":{port}\t" in out:
+            ok(f"xray listening :{port}")
+        else:
+            fail(f"xray NOT listening :{port}")
+            sys.exit(1)
+
+NGINX_SITE_TPL = """server {{
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name {domain};
+
+    ssl_certificate     /etc/letsencrypt/live/{domain}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/{domain}/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers HIGH:!aNULL:!MD5;
+
+    location ^~ /vless {{
+        proxy_pass http://127.0.0.1:{vless_port};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 1d;
+        proxy_send_timeout 1d;
+        proxy_buffering off;
+        proxy_request_buffering off;
+    }}
+
+    location ^~ /vmess {{
+        proxy_pass http://127.0.0.1:{vmess_port};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 1d;
+        proxy_send_timeout 1d;
+        proxy_buffering off;
+        proxy_request_buffering off;
+    }}
+
+    location ^~ /trojan-ws {{
+        proxy_pass http://127.0.0.1:{trojan_port};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 1d;
+        proxy_send_timeout 1d;
+        proxy_buffering off;
+        proxy_request_buffering off;
+    }}
+}}
+"""
+
+def write_nginx_conf(args):
+    Path("/etc/nginx/conf.d/connection_upgrade.conf").write_text(
+        "map $http_upgrade $connection_upgrade {\n    default upgrade;\n    ''      close;\n}\n"
+    )
+    site = Path("/etc/nginx/sites-available/deizzen-stack.conf")
+    site.write_text(NGINX_SITE_TPL.format(
+        domain=args.domain,
+        vless_port=args.vless_port,
+        vmess_port=args.vmess_port,
+        trojan_port=args.trojan_port,
+    ))
+    link = Path("/etc/nginx/sites-enabled/deizzen-stack.conf")
+    if link.is_symlink() or link.exists():
+        link.unlink()
+    link.symlink_to(site)
+    dflt = Path("/etc/nginx/sites-enabled/default")
+    if dflt.is_symlink() or dflt.exists():
+        dflt.unlink()
+        info("removed nginx default site")
+    rc, _, err = run(["nginx", "-t"])
+    if rc != 0:
+        fail(f"nginx config invalid: {err[-400:]}")
+        sys.exit(1)
+    ok("nginx config validated")
+
+def free_port_80_for_cert():
+    dflt = Path("/etc/nginx/sites-enabled/default")
+    if dflt.is_symlink() or dflt.exists():
+        dflt.unlink()
+    # If our site isn't there yet, nginx has no 80 listener → port 80 free
+    run(["systemctl", "reload", "nginx"])
+    time.sleep(1)
+    rc, out, _ = run(["ss", "-tlnp"])
+    if re.search(r":80\s", out):
+        fail("port 80 still in use by something — cannot proceed")
+        for line in out.splitlines():
+            if ":80" in line:
+                fail(f"  {line.strip()}")
+        sys.exit(1)
+    ok("port 80 is free for certbot")
+
+def obtain_certificate(domain, email):
+    live = Path(f"/etc/letsencrypt/live/{domain}")
+    if (live / "fullchain.pem").exists():
+        info(f"certificate already exists for {domain}")
+        return
+    info(f"requesting Let's Encrypt certificate for {domain}")
+    rc, out, err = run([
+        "certbot", "certonly", "--standalone",
+        "-d", domain,
+        "--email", email,
+        "--agree-tos", "--non-interactive", "--no-eff-email",
+    ], timeout=180)
+    if rc != 0:
+        fail(f"certbot failed: {(err or out)[-500:]}")
+        sys.exit(1)
+    if not (live / "fullchain.pem").exists():
+        fail("certbot succeeded but fullchain.pem not found")
+        sys.exit(1)
+    ok(f"certificate issued ({live})")
+
+def write_renewal_hooks():
+    pre = Path("/etc/letsencrypt/renewal-hooks/pre/stop-deizzen-ssh-http.sh")
+    post = Path("/etc/letsencrypt/renewal-hooks/post/start-deizzen-ssh-http.sh")
+    pre.parent.mkdir(parents=True, exist_ok=True)
+    post.parent.mkdir(parents=True, exist_ok=True)
+    pre.write_text("#!/bin/bash\nsystemctl is-active --quiet deizzen-ssh-http && systemctl stop deizzen-ssh-http || true\n")
+    post.write_text("#!/bin/bash\nsystemctl start deizzen-ssh-http || true\n")
+    os.chmod(pre, 0o755)
+    os.chmod(post, 0o755)
+    ok("renewal hooks installed")
+
+def write_ssh_http_unit(args):
+    unit = Path("/etc/systemd/system/deizzen-ssh-http.service")
+    unit.write_text(f"""[Unit]
+Description=Deizzen SSH-HTTP service (port {args.ssh_ws_port})
+After=network-online.target ssh.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={DEIZZEN_USER}
+Group={DEIZZEN_USER}
+ExecStart=/usr/bin/python3 {OPT}/lib/stack/ssh_http.py --host 0.0.0.0 --port {args.ssh_ws_port} --target-host 127.0.0.1 --target-port 22
+Restart=on-failure
+RestartSec=2s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
+""")
+    run(["systemctl", "daemon-reload"])
+    ok("deizzen-ssh-http.service unit written")
+
+def start_ssh_http_and_verify(args):
+    run(["systemctl", "enable", "deizzen-ssh-http"])
+    run(["systemctl", "restart", "deizzen-ssh-http"])
+    time.sleep(1.5)
+    rc, out, _ = run(["systemctl", "is-active", "deizzen-ssh-http"])
+    if out.strip() != "active":
+        rc2, out2, _ = run(["journalctl", "-u", "deizzen-ssh-http", "-n", "20", "--no-pager"])
+        fail("deizzen-ssh-http failed to start")
+        print(out2[-600:])
+        sys.exit(1)
+    ok("deizzen-ssh-http active")
+    rc, out, _ = run(["ss", "-tlnp"])
+    if f":{args.ssh_ws_port} " in out or f":{args.ssh_ws_port}\t" in out:
+        ok(f"port {args.ssh_ws_port} listening")
+    else:
+        fail(f"port {args.ssh_ws_port} NOT listening")
+        sys.exit(1)
+
+def copy_repo(source):
+    src = Path(source).resolve()
+    if not (src / "lib" / "stack").is_dir():
+        fail(f"{src} doesn't look like the deizzen-stack repo")
+        sys.exit(1)
+    if src == OPT:
+        info("already at /opt/deizzen-stack")
+        return
+    def ignore(d, files):
+        return [f for f in files if f == "__pycache__" or f.endswith(".pyc") or f == ".git"]
+    for sub in ("lib", "bin", "tests", "docs"):
+        sp = src / sub
+        if sp.exists():
+            dp = OPT / sub
+            if dp.exists():
+                shutil.rmtree(dp)
+            shutil.copytree(sp, dp, ignore=ignore)
+    for f in ("README.md", "LICENSE", ".gitignore"):
+        sf = src / f
+        if sf.exists():
+            shutil.copy2(sf, OPT / f)
+    menu = OPT / "bin" / "menu"
+    if menu.exists():
+        os.chmod(menu, 0o755)
+    ok(f"repo copied to {OPT}")
+
+def install_menu_launcher():
+    src = OPT / "bin" / "menu"
+    if not src.exists():
+        fail(f"{src} not found")
+        sys.exit(1)
+    os.chmod(src, 0o755)
+    dst = Path("/usr/local/bin/menu")
+    if dst.is_symlink() or dst.exists():
+        dst.unlink()
+    dst.symlink_to(src)
+    ok(f"/usr/local/bin/menu → {src}")
+
+def verify_deployment(args):
+    info("VERIFICATION")
+    checks = []
+    for unit in ("ssh", "nginx", "xray", "deizzen-ssh-http"):
+        rc, out, _ = run(["systemctl", "is-active", unit])
+        checks.append((f"service {unit}", out.strip() == "active", out.strip() or "inactive"))
+    rc, out, _ = run(["ss", "-tlnp"])
+    for port in (args.ssh_ws_port, 443, args.vless_port, args.vmess_port, args.trojan_port, args.xray_api_port):
+        up = f":{port} " in out or f":{port}\t" in out
+        checks.append((f"port {port}", up, ""))
+    cert = Path(f"/etc/letsencrypt/live/{args.domain}/fullchain.pem")
+    checks.append(("TLS cert file", cert.exists(), str(cert)))
+    # WebSocket handshake through nginx
+    import secrets as _s
+    for path in ("/vless", "/vmess", "/trojan-ws"):
+        rc, out, _ = run(["curl", "-s", "-i", "-N", "--max-time", "3",
+                          "-H", "Connection: Upgrade",
+                          "-H", "Upgrade: websocket",
+                          "-H", "Sec-WebSocket-Version: 13",
+                          "-H", f"Sec-WebSocket-Key: {_s.token_urlsafe(12)}",
+                          f"https://{args.domain}{path}"])
+        checks.append((f"WS {path}", "101" in out, ""))
+    all_ok = True
+    for label, passed, detail in checks:
+        if passed:
+            ok(f"{label} {detail}".strip())
+        else:
+            fail(f"{label} — {detail}")
+            all_ok = False
+    return all_ok
+
+def print_summary(args, creds, ip):
+    import base64
+    dom = args.domain
+    print()
+    print(f"{CY}══════════════════════════════════════════════════════════{R}")
+    print(f"{CY}  DEIZZEN STACK — INSTALL COMPLETE{R}")
+    print(f"{CY}══════════════════════════════════════════════════════════{R}")
+    print()
+    print(f"  {BL}Domain    {R}: {dom}")
+    print(f"  {BL}Public IP {R}: {ip}")
+    print(f"  {BL}Cert      {R}: /etc/letsencrypt/live/{dom}/")
+    print(f"  {BL}Config    {R}: /etc/deizzen-stack/stack.conf")
+    print(f"  {BL}Menu CLI  {R}: menu")
+    print()
+    print(f"  {CY}PROTOCOLS{R}")
+    print(f"  {BL}SSH       {R}: {dom}:22")
+    print(f"  {BL}SSH-WS    {R}: {dom}:{args.ssh_ws_port}  (CONNECT payload)")
+    print(f"  {BL}VLESS     {R}: {dom}:443  path /vless")
+    print(f"  {BL}VMess     {R}: {dom}:443  path /vmess")
+    print(f"  {BL}Trojan    {R}: {dom}:443  path /trojan-ws")
+    print()
+    print(f"  {CY}CREDENTIALS{R} ({ETC / 'credentials'})")
+    print(f"  VLESS UUID : {creds['vless']}")
+    print(f"  VMess UUID : {creds['vmess']}")
+    print(f"  Trojan pw  : {creds['trojan']}")
+    print()
+    print(f"  {CY}SHARE LINKS{R}")
+    vless_link = (f"vless://{creds['vless']}@{dom}:443?encryption=none&security=tls"
+                  f"&sni={dom}&type=ws&host={dom}&path=%2Fvless#deizzen-vless")
+    trojan_link = (f"trojan://{creds['trojan']}@{dom}:443?security=tls&sni={dom}"
+                   f"&type=ws&host={dom}&path=%2Ftrojan-ws#deizzen-trojan")
+    vmess_cfg = {"v": "2", "ps": "deizzen-vmess", "add": dom, "port": "443",
+                 "id": creds["vmess"], "aid": "0", "scy": "auto", "net": "ws",
+                 "type": "none", "host": dom, "path": "/vmess", "tls": "tls", "sni": dom}
+    vmess_link = "vmess://" + base64.b64encode(json.dumps(vmess_cfg, separators=(",", ":")).encode()).decode()
+    print(f"  {vless_link}")
+    print(f"  {vmess_link}")
+    print(f"  {trojan_link}")
+    print()
+    print(f"  {CY}NEXT{R}")
+    print(f"  • Type `menu` to open the dashboard")
+    print(f"  • Cert auto-renewal: certbot.timer (twice daily)")
+    print()
+
+def main():
+    p = argparse.ArgumentParser(description="Deizzen Stack installer")
+    p.add_argument("--domain", required=True)
+    p.add_argument("--email", required=True)
+    p.add_argument("--ssh-ws-port", type=int, default=80)
+    p.add_argument("--vless-port", type=int, default=10001)
+    p.add_argument("--vmess-port", type=int, default=10002)
+    p.add_argument("--trojan-port", type=int, default=10003)
+    p.add_argument("--xray-api-port", type=int, default=10085)
+    p.add_argument("--source", default=".")
+    p.add_argument("--skip-dns-check", action="store_true")
+    p.add_argument("--skip-packages", action="store_true")
+    p.add_argument("--skip-xray", action="store_true")
+    p.add_argument("--skip-cert", action="store_true")
+    args = p.parse_args()
+
+    print(f"{BL}══════════════════════════════════════════════════════════{R}")
+    print(f"{BL}  DEIZZEN STACK INSTALLER{R}")
+    print(f"{BL}══════════════════════════════════════════════════════════{R}")
+    print()
+    info("STEP 1: preflight")
+    ip = preflight(args)
+    print()
+    info("STEP 2: packages")
+    if args.skip_packages:
+        warn("skipped")
+    else:
+        apt_install(["nginx", "certbot", "curl", "ufw"])
+    print()
+    info("STEP 3: xray")
+    if args.skip_xray:
+        warn("skipped")
+    else:
+        install_xray_if_missing()
+    print()
+    info("STEP 4: users + dirs")
+    setup_dirs()
+    ensure_users()
+    print()
+    info("STEP 5: copy repo")
+    copy_repo(args.source)
+    install_menu_launcher()
+    print()
+    info("STEP 6: credentials")
+    creds = generate_credentials(args.domain)
+    print()
+    info("STEP 7: stack.conf")
+    write_stack_conf(args, ip)
+    print()
+    info("STEP 8: xray config")
+    write_xray_config(args, creds)
+    write_xray_unit()
+    start_xray_and_verify(args)
+    print()
+    info("STEP 9: TLS certificate")
+    if args.skip_cert:
+        warn("skipped")
+    else:
+        free_port_80_for_cert()
+        obtain_certificate(args.domain, args.email)
+    print()
+    info("STEP 10: nginx site")
+    write_nginx_conf(args)
+    run(["systemctl", "reload", "nginx"], check=True)
+    ok("nginx reloaded (443 live)")
+    print()
+    info("STEP 11: deizzen-ssh-http service")
+    write_ssh_http_unit(args)
+    start_ssh_http_and_verify(args)
+    print()
+    info("STEP 12: renewal hooks")
+    write_renewal_hooks()
+    print()
+    info("STEP 13: ufw")
+    configure_ufw_safely()
+    print()
+    info("STEP 14: verify")
+    verify_deployment(args)
+    print()
+    print_summary(args, creds, ip)
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())
