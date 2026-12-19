@@ -138,16 +138,24 @@ def ensure_users():
         ok(f"user {XRAY_USER} created")
 
 def generate_credentials(domain):
-    creds = {
-        "vless": str(uuid.uuid4()),
-        "vmess": str(uuid.uuid4()),
-        "trojan": secrets.token_hex(16),
-    }
-    for name, val in creds.items():
-        p = ETC / "credentials" / f"{name}.txt"
+    creds = {}
+    cdir = ETC / "credentials"
+    cdir.mkdir(parents=True, exist_ok=True)
+    os.chmod(cdir, 0o700)
+    for name in ("vless", "vmess", "trojan"):
+        p = cdir / f"{name}.txt"
+        if p.exists():
+            val = p.read_text().strip()
+            if val:
+                info(f"reusing existing {name} credential")
+                creds[name] = val
+                continue
+        val = secrets.token_hex(16) if name == "trojan" else str(uuid.uuid4())
         p.write_text(val + "\n")
         os.chmod(p, 0o600)
-    ok("credentials generated")
+        info(f"generated new {name} credential")
+        creds[name] = val
+    ok("credentials ready")
     return creds
 
 def write_stack_conf(args, ip):
@@ -567,12 +575,24 @@ def main():
     p.add_argument("--skip-packages", action="store_true")
     p.add_argument("--skip-xray", action="store_true")
     p.add_argument("--skip-cert", action="store_true")
+    p.add_argument("--force-if-manual", action="store_true")
     args = p.parse_args()
 
     print(f"{BL}══════════════════════════════════════════════════════════{R}")
     print(f"{BL}  DEIZZEN STACK INSTALLER{R}")
     print(f"{BL}══════════════════════════════════════════════════════════{R}")
     print()
+
+    existing = detect_existing_setup()
+    if existing and not args.force_if_manual:
+        print(f"{YL}WARNING{R} — detected existing manual setup:")
+        for w in existing:
+            print(f"      • {w}")
+        print()
+        print(f"{YL}Running the installer will overwrite it.{R}")
+        print(f"Re-run with {CY}--force-if-manual{R} if you're sure.")
+        sys.exit(1)
+
     info("STEP 1: preflight")
     ip = preflight(args)
     print()
@@ -634,6 +654,19 @@ def main():
     print()
     print_summary(args, creds, ip)
     return 0
+
+
+
+def detect_existing_setup():
+    warnings = []
+    if Path("/etc/nginx/sites-enabled/deizzen-xray.conf").exists():
+        warnings.append("manual nginx site: /etc/nginx/sites-enabled/deizzen-xray.conf")
+    if Path("/etc/systemd/system/neverbandits-ssh-http.service").exists():
+        warnings.append("legacy unit: neverbandits-ssh-http.service")
+    rc, out, _ = run(["systemctl", "is-active", "neverbandits-ssh-http"])
+    if out.strip() == "active":
+        warnings.append("legacy service active (owns port 80)")
+    return warnings
 
 if __name__ == "__main__":
     sys.exit(main())
