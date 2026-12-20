@@ -59,11 +59,11 @@ def test_db_migrations():
     from stack.db import DB
     db = DB()
     versions = {r[0] for r in db.conn.execute("SELECT version FROM schema_migrations")}
-    assert {1, 2, 3, 4}.issubset(versions), f"missing: {versions}"
+    assert {1, 2, 3, 4, 5}.issubset(versions), f"missing: {versions}"
     db.close()
     db = DB()
     count = db.conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
-    assert count == 4, f"expected 4 migrations, got {count}"
+    assert count == 5, f"expected 5 migrations, got {count}"
     db.close()
 
 def test_config_validation():
@@ -249,6 +249,48 @@ def test_services_has_timers():
     assert any("bandwidth.timer" in u for u in units)
 
 
+
+
+def test_speedtest_parse():
+    from stack.speedtest_ui import _parse
+    sample = """
+Ping: 25.174 ms
+Download: 98.70 Mbit/s
+Upload: 45.32 Mbit/s
+Share results: http://www.speedtest.net/my-result/123456789
+"""
+    r = _parse(sample)
+    assert r["ping_ms"] == 25.174
+    assert r["download_mbps"] == 98.70
+    assert r["upload_mbps"] == 45.32
+    assert "speedtest.net" in (r["result_url"] or "")
+
+def test_limits_module():
+    from stack import limits as lm
+    st = lm.status()
+    assert "iface" in st and "tc_available" in st
+    try:
+        lm.apply_ssh_limit("nonexistent_user_xyz", 1000)
+        raise AssertionError("should have raised")
+    except (ValueError, RuntimeError):
+        pass
+
+def test_more_menu_extended():
+    from stack import ui
+    keys = [m[3] for m in ui.MORE_MENU]
+    assert "speedtest" in keys
+    assert "limit" in keys
+    assert ui.MORE_MENU[-1][3] == "back"
+    assert ui.MORE_MENU[-1][0] == "22"
+
+def test_rate_limit_column():
+    from stack.db import DB
+    db = DB()
+    cols = [r[1] for r in db.conn.execute("PRAGMA table_info(accounts)")]
+    assert "rate_limit_kbps" in cols, f"missing: {cols}"
+    db.close()
+
+
 def main():
     print(f"Test dir: {TEST_DIR}")
     print()
@@ -268,6 +310,10 @@ def main():
     run("domain_show", test_domain_show)
     run("services_module", test_services_module)
     run("services_has_timers", test_services_has_timers)
+    run("speedtest_parse", test_speedtest_parse)
+    run("limits_module", test_limits_module)
+    run("more_menu_extended", test_more_menu_extended)
+    run("rate_limit_column", test_rate_limit_column)
     print()
     print(f"Result: {PASS} passed, {FAIL} failed")
     if FAILED:

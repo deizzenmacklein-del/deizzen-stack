@@ -511,3 +511,17 @@ def render_dashboard(snap, screen="main", w=None):
     maxw = min(term_width(), w + 2)
     lines.append(f"{C}{fit(footer, maxw)}{R}")
     return lines
+
+
+MORE_MENU = [
+    ("13", "📡 HTTP CUSTOM / SSH-WEBSOCKET", "📡 HTTP CUSTOM", "http_custom"),
+    ("14", "🔒 DOMAIN & TLS CERTIFICATES", "🔒 TLS CERTS", "tls"),
+    ("15", "🌐 NGINX MANAGEMENT", "🌐 NGINX", "nginx"),
+    ("16", "⚡ XRAY MANAGEMENT", "⚡ XRAY", "xray"),
+    ("17", "⚙️ SYSTEM SERVICES", "⚙️ SERVICES", "services"),
+    ("18", "🛡️ SECURITY & ADMINISTRATION", "🛡️ SECURITY", "security"),
+    ("19", "📋 ACTION DIRECTORY", "📋 ACTIONS", "actions"),
+    ("20", "⚡ SPEED TEST", "⚡ SPEEDTEST", "speedtest"),
+    ("21", "🚦 BANDWIDTH LIMITS", "🚦 LIMITS", "limit"),
+    ("22", "🔙 BACK TO MAIN MENU", "🔙 BACK", "back"),
+]

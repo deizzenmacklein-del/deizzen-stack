@@ -54,6 +54,26 @@ Interactive keys:
   MORE:   13-19 action, 20 back to MAIN, Q quit
 """)
 
+def _route_submenu(key):
+    """Return True if key opened a submenu (handled), False if run_action should run."""
+    if key == "ssh":
+        from stack.submenu_ssh import interactive_ssh; interactive_ssh(); return True
+    if key in ("vless", "vmess", "trojan"):
+        from stack.submenu_xray import interactive_xray; interactive_xray(key); return True
+    if key == "backup":
+        from stack.backup_ui import interactive_backup; interactive_backup(); return True
+    if key == "settings":
+        from stack.config_ui import interactive_config; interactive_config(); return True
+    if key == "services":
+        from stack.submenu_services import interactive_services; interactive_services(); return True
+    if key == "speedtest":
+        from stack.submenu_speedtest import interactive_speedtest; interactive_speedtest(); return True
+    if key == "limit":
+        from stack.submenu_limits import interactive_limits; interactive_limits(); return True
+    if key == "bandwidth":
+        from stack.submenu_bandwidth import interactive_bandwidth; interactive_bandwidth(); return True
+    return False
+
 def interactive():
     screen = "main"
     while True:
@@ -68,41 +88,25 @@ def interactive():
         if c in ("q", "quit", "exit"): break
 
         if screen == "main":
-            if c == "l":
-                screen = "more"; continue
+            if c == "l": screen = "more"; continue
             if c == "12": break
             num = c.zfill(2)
             if num.isdigit() and 1 <= int(num) <= 11:
                 key = ui.MAIN_MENU[int(num) - 1][3]
-                if key == "ssh":
-                    from stack.submenu_ssh import interactive_ssh
-                    interactive_ssh()
-                    continue
-                if key in ("vless", "vmess", "trojan"):
-                    from stack.submenu_xray import interactive_xray
-                    interactive_xray(key)
-                    continue
-                if key == "backup":
-                    from stack.backup_ui import interactive_backup
-                    interactive_backup()
-                    continue
-                if key == "settings":
-                    from stack.config_ui import interactive_config
-                    interactive_config()
-                    continue
-                if key == "bandwidth":
-                    from stack.submenu_bandwidth import interactive_bandwidth
-                    interactive_bandwidth()
-                    continue
+                if _route_submenu(key): continue
                 run_action(key)
                 continue
-        else:
-            if c in ("20", "b", "back", "l"):
+        else:  # "more"
+            if c in ("22", "b", "back", "l"):
                 screen = "main"; continue
             num = c.zfill(2)
-            if num.isdigit() and 13 <= int(num) <= 19:
-                run_action(ui.MORE_MENU[int(num) - 13][3])
-                continue
+            if num.isdigit() and 13 <= int(num) <= 21:
+                idx = int(num) - 13
+                if 0 <= idx < len(ui.MORE_MENU) - 1:
+                    key = ui.MORE_MENU[idx][3]
+                    if _route_submenu(key): continue
+                    run_action(key)
+                    continue
         sys.stdout.write(f"\n  {ui.L}ℹ Unknown option.{ui.R}\n")
         try: input(f"  {ui.C}Press Enter...{ui.R}")
         except (KeyboardInterrupt, EOFError): print(); break
@@ -141,6 +145,12 @@ def main():
     elif cmd == "bandwidth":
         from stack.cli_bandwidth import dispatch as bw_dispatch
         return bw_dispatch(args[1:])
+    elif cmd == "speedtest":
+        from stack.cli_speedtest import dispatch as st_dispatch
+        return st_dispatch(args[1:])
+    elif cmd == "limit":
+        from stack.cli_limits import dispatch as lm_dispatch
+        return lm_dispatch(args[1:])
     elif cmd == "services":
         from stack.cli_services import dispatch as svc_dispatch
         return svc_dispatch(args[1:])

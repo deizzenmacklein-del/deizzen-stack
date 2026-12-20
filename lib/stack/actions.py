@@ -828,3 +828,21 @@ def act_services(w):
     return lines
 
 ACTIONS["services"] = act_services
+
+
+def act_speedtest(w):
+    lines = ui.section("⚡ SPEED TEST", w)
+    lines.append(ui.row(f"{ui.L}Use: menu speedtest run{ui.R}", w))
+    lines.append(ui.row(f"{ui.L}Or press 20 in the interactive menu{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+def act_limit(w):
+    lines = ui.section("🚦 BANDWIDTH LIMITS", w)
+    lines.append(ui.row(f"{ui.L}Use: menu limit list | set <user> <kbps> | clear{ui.R}", w))
+    lines.append(ui.row(f"{ui.L}Or press 21 in the interactive menu{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+ACTIONS["speedtest"] = act_speedtest
+ACTIONS["limit"] = act_limit

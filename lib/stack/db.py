@@ -210,3 +210,19 @@ def _m004(conn):
             FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
         );
     """)
+
+@_migration(5, "rate_limit + speedtest_results")
+def _m005(conn):
+    conn.executescript("""
+        ALTER TABLE accounts ADD COLUMN rate_limit_kbps INTEGER NOT NULL DEFAULT 0;
+        CREATE TABLE speedtest_results (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT NOT NULL,
+            download_mbps REAL,
+            upload_mbps REAL,
+            ping_ms REAL,
+            result_url TEXT,
+            server_name TEXT
+        );
+        CREATE INDEX idx_speedtest_ts ON speedtest_results(ts);
+    """)
