@@ -59,11 +59,11 @@ def test_db_migrations():
     from stack.db import DB
     db = DB()
     versions = {r[0] for r in db.conn.execute("SELECT version FROM schema_migrations")}
-    assert 1 in versions and 2 in versions and 3 in versions, f"missing migrations: {versions}"
+    assert {1, 2, 3, 4}.issubset(versions), f"missing: {versions}"
     db.close()
     db = DB()
     count = db.conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
-    assert count == 3, f"expected 3 migrations, got {count}"
+    assert count == 4, f"expected 4 migrations, got {count}"
     db.close()
 
 def test_config_validation():
@@ -178,6 +178,29 @@ def test_users_grouping():
     assert protos == {"vless", "vmess"}
     db.close()
 
+
+
+def test_auto_renew_column():
+    from stack.db import DB
+    db = DB()
+    cols = [r[1] for r in db.conn.execute("PRAGMA table_info(accounts)")]
+    assert "auto_renew" in cols, f"missing: {cols}"
+    db.close()
+
+def test_password_vault():
+    from stack.db import DB
+    db = DB()
+    t = db.conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='ssh_password_vault'").fetchone()
+    assert t is not None, "ssh_password_vault missing"
+    db.close()
+
+def test_health_score():
+    from stack.health import score, checks
+    cs = checks()
+    assert len(cs) > 0
+    p, t, pct = score()
+    assert 0 <= pct <= 100 and t == len(cs)
+
 def main():
     print(f"Test dir: {TEST_DIR}")
     print()
@@ -190,6 +213,9 @@ def main():
     run("backup_roundtrip", test_backup_roundtrip)
     run("audit_log", test_audit_log)
     run("users_grouping", test_users_grouping)
+    run("auto_renew_column", test_auto_renew_column)
+    run("password_vault", test_password_vault)
+    run("health_score", test_health_score)
     print()
     print(f"Result: {PASS} passed, {FAIL} failed")
     if FAILED:

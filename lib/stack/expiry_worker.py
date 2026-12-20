@@ -13,6 +13,30 @@ for p in (
 
 from stack.db import DB
 from stack import ssh_accounts, xray_accounts
+from stack.ssh_accounts import _now as _now_ts
+
+def handle_auto_renew(db, default_days=30):
+    now = _now_ts()
+    due = db.conn.execute(
+        "SELECT id, username, protocol FROM accounts "
+        "WHERE status='active' AND auto_renew=1 AND expires_at IS NOT NULL "
+        "AND expires_at <= ?", (now,)).fetchall()
+    results = []
+    for row in due:
+        try:
+            if row["protocol"] == "ssh":
+                ssh_accounts.renew_ssh_account(db, row["username"], days=default_days)
+            else:
+                xray_accounts.renew_xray_account(db, row["protocol"], row["username"], days=default_days)
+            db.log_operation("worker", f"{row['protocol']}.auto_renew",
+                             row["username"], "ok", f"days={default_days}")
+            results.append({"username": row["username"], "protocol": row["protocol"], "ok": True})
+        except Exception as e:
+            db.log_operation("worker", f"{row['protocol']}.auto_renew",
+                             row["username"], "fail", str(e))
+            results.append({"username": row["username"], "protocol": row["protocol"],
+                            "ok": False, "detail": str(e)})
+    return results
 
 
 def main():
@@ -20,6 +44,19 @@ def main():
     total = 0
     failed = 0
     try:
+        try:
+            auto_res = handle_auto_renew(db)
+        except Exception as e:
+            print(f"auto-renew error: {e}", file=sys.stderr)
+            auto_res = []
+        for r in auto_res:
+            total += 1
+            if r.get("ok"):
+                print(f"auto-renewed {r['protocol']}/{r['username']}")
+            else:
+                failed += 1
+                print(f"FAILED auto-renew {r['protocol']}/{r['username']}: {r.get('detail','')}", file=sys.stderr)
+
         try:
             ssh_res = ssh_accounts.expire_due_accounts(db)
         except Exception as e:

@@ -480,3 +480,34 @@ def render_dashboard(snap, screen="main", w=None):
     maxw = min(term_width(), w + 2)
     lines.append(f"{C}{fit(footer, maxw)}{R}")
     return lines
+
+
+def render_health(snap, w):
+    from .health import score
+    lines = section("❤️  SYSTEM HEALTH", w)
+    try:
+        passed, total, pct = score()
+        col = G if pct >= 90 else (C if pct >= 70 else L)
+        bl = 14 if w >= 70 else 10
+        filled = round(pct / 100 * bl)
+        bar_s = f"{col}{'█'*filled}{T}{'░'*(bl-filled)}{R}"
+        lines.append(row(f"❤️  {L}{'Health':<10}: {bar_s} {col}{pct}% {L}({passed}/{total}){R}", w))
+    except Exception as e:
+        lines.append(row(f"{L}Health: {e}{R}", w))
+    lines.append(box_bot(w))
+    return lines
+
+def render_dashboard(snap, screen="main", w=None):
+    if w is None: w = box_w()
+    lines = []
+    lines.extend(render_header(snap, w))
+    lines.extend(render_server_info(snap, w))
+    lines.extend(render_system_perf(snap, w))
+    lines.extend(render_network(snap, w))
+    lines.extend(render_health(snap, w))
+    lines.extend(render_protocols(snap, w))
+    lines.extend(render_menu(screen, w))
+    footer = f"  👑 Powered by DEIZZEN │ DB: OK │ TZ: {snap.get('tz','—')}"
+    maxw = min(term_width(), w + 2)
+    lines.append(f"{C}{fit(footer, maxw)}{R}")
+    return lines

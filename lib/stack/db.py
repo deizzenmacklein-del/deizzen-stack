@@ -197,3 +197,16 @@ def _m003(conn):
         CREATE INDEX idx_usage_account ON usage_samples(account_id);
         CREATE INDEX idx_usage_email ON usage_samples(email);
     """)
+
+
+@_migration(4, "auto_renew + ssh password vault")
+def _m004(conn):
+    conn.executescript("""
+        ALTER TABLE accounts ADD COLUMN auto_renew INTEGER NOT NULL DEFAULT 0;
+        CREATE TABLE ssh_password_vault (
+            account_id INTEGER PRIMARY KEY,
+            password_b64 TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
+        );
+    """)

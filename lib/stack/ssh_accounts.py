@@ -386,3 +386,40 @@ def renew_ssh_account(db, username, days=30):
     db.log_operation("cli", "ssh.renew", username, "ok",
                      f"days={days} expires_at={expires_at}")
     return {"username": username, "expires_at": expires_at, "expires_date": expires_date}
+
+
+def _store_ssh_password(db, username, password):
+    import base64
+    row = db.conn.execute(
+        "SELECT id FROM accounts WHERE username=? AND protocol='ssh'",
+        (username,)).fetchone()
+    if not row:
+        return
+    db.conn.execute(
+        "INSERT OR REPLACE INTO ssh_password_vault (account_id, password_b64, updated_at) "
+        "VALUES (?, ?, ?)",
+        (row["id"], base64.b64encode(password.encode()).decode(), _now()))
+    db.conn.commit()
+
+def get_ssh_password(db, username):
+    import base64
+    row = db.conn.execute(
+        "SELECT v.password_b64 FROM accounts a "
+        "JOIN ssh_password_vault v ON a.id = v.account_id "
+        "WHERE a.username=? AND a.protocol='ssh'", (username,)).fetchone()
+    if not row:
+        return None
+    try:
+        return base64.b64decode(row["password_b64"]).decode()
+    except Exception:
+        return None
+
+_orig_create_ssh_account = create_ssh_account
+
+def create_ssh_account(db, username, days=30, password=None, notes=""):
+    result = _orig_create_ssh_account(db, username, days=days, password=password, notes=notes)
+    try:
+        _store_ssh_password(db, username, result["password"])
+    except Exception:
+        pass
+    return result

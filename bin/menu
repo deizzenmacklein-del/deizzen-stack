@@ -141,6 +141,9 @@ def main():
     elif cmd == "bandwidth":
         from stack.cli_bandwidth import dispatch as bw_dispatch
         return bw_dispatch(args[1:])
+    elif cmd == "accounts":
+        from stack.cli_accounts import dispatch as acc_dispatch
+        return acc_dispatch(args[1:])
     elif cmd == "users":
         from stack.cli_users import dispatch as users_dispatch
         return users_dispatch(args[1:])
