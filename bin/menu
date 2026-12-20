@@ -141,6 +141,9 @@ def main():
     elif cmd == "bandwidth":
         from stack.cli_bandwidth import dispatch as bw_dispatch
         return bw_dispatch(args[1:])
+    elif cmd == "audit":
+        from stack.audit_ui import dispatch as audit_dispatch
+        return audit_dispatch(args[1:])
     elif cmd == "expiry":
         sub = args[1] if len(args) >= 2 else "run"
         if sub == "run":

@@ -99,7 +99,14 @@ class DB:
         """)
         self.conn.commit()
         applied = {r[0] for r in self.conn.execute("SELECT version FROM schema_migrations")}
-        for version, description, fn in sorted(MIGRATIONS):
+        seen = set()
+        unique_migrations = []
+        for m in MIGRATIONS:
+            if m[0] in seen:
+                continue
+            seen.add(m[0])
+            unique_migrations.append(m)
+        for version, description, fn in sorted(unique_migrations, key=lambda x: x[0]):
             if version in applied:
                 continue
             try:
@@ -109,6 +116,7 @@ class DB:
                     (version, description, _now()),
                 )
                 self.conn.commit()
+                applied.add(version)
             except Exception as e:
                 self.conn.rollback()
                 raise RuntimeError(f"migration {version} ({description}) failed: {e}") from e
