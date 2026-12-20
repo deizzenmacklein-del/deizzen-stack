@@ -20,7 +20,7 @@ def _now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 def _ts():
-    return datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    return datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
 
 def backups_dir():
     env = os.environ.get("DEIZZEN_BACKUP_DIR")
@@ -75,6 +75,12 @@ def create_backup(notes=""):
     ts = _ts()
     filename = f"backup-{ts}.tar.gz"
     target = bdir / filename
+    if target.exists():
+        i = 1
+        while target.exists():
+            filename = f"backup-{ts}-{i}.tar.gz"
+            target = bdir / filename
+            i += 1
     candidates = _source_candidates()
     manifest = {
         "version": VERSION, "kind": "backup",

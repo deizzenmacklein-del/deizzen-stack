@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Deizzen Stack test suite — self-contained, no network, no root, no xray."""
+import json
+import os
+import shutil
+import sys
+import tempfile
+import traceback
+from pathlib import Path
+
+TEST_DIR = Path(tempfile.mkdtemp(prefix="deizzen-tests-"))
+os.environ["DEIZZEN_DB_PATH"] = str(TEST_DIR / "test.db")
+os.environ["DEIZZEN_XRAY_CONFIG"] = str(TEST_DIR / "xray.json")
+os.environ["DEIZZEN_BACKUP_DIR"] = str(TEST_DIR / "backups")
+os.environ["DEIZZEN_CONFIG_PATH"] = str(TEST_DIR / "stack.conf")
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "lib"))
+
+(TEST_DIR / "xray.json").write_text(json.dumps({
+    "log": {"loglevel": "warning"},
+    "inbounds": [
+        {"protocol": "vless", "listen": "127.0.0.1", "port": 10001,
+         "settings": {"clients": [], "decryption": "none"},
+         "streamSettings": {"network": "ws", "wsSettings": {"path": "/vless"}}, "tag": "vless-ws"},
+        {"protocol": "vmess", "listen": "127.0.0.1", "port": 10002,
+         "settings": {"clients": []},
+         "streamSettings": {"network": "ws", "wsSettings": {"path": "/vmess"}}, "tag": "vmess-ws"},
+        {"protocol": "trojan", "listen": "127.0.0.1", "port": 10003,
+         "settings": {"clients": []},
+         "streamSettings": {"network": "ws", "wsSettings": {"path": "/trojan-ws"}}, "tag": "trojan-ws"},
+    ],
+    "outbounds": [{"protocol": "freedom", "tag": "direct"}],
+}))
+(TEST_DIR / "stack.conf").write_text("DOMAIN=test.example.com\nEMAIL=test@example.com\n")
+(TEST_DIR / "backups").mkdir(parents=True, exist_ok=True)
+
+PASS = 0
+FAIL = 0
+FAILED = []
+
+def run(name, fn):
+    global PASS, FAIL
+    try:
+        fn()
+        print(f"  PASS  {name}")
+        PASS += 1
+    except AssertionError as e:
+        print(f"  FAIL  {name}: {e}")
+        FAIL += 1
+        FAILED.append(name)
+    except Exception as e:
+        print(f"  ERROR {name}: {e}")
+        traceback.print_exc()
+        FAIL += 1
+        FAILED.append(name)
+
+def test_db_migrations():
+    from stack.db import DB
+    db = DB()
+    versions = {r[0] for r in db.conn.execute("SELECT version FROM schema_migrations")}
+    assert 1 in versions and 2 in versions and 3 in versions, f"missing migrations: {versions}"
+    db.close()
+    db = DB()
+    count = db.conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
+    assert count == 3, f"expected 3 migrations, got {count}"
+    db.close()
+
+def test_config_validation():
+    from stack.config_ui import validate
+    assert validate("DOMAIN", "test.example.com") == "test.example.com"
+    assert validate("EMAIL", "a@b.co") == "a@b.co"
+    assert validate("SSH_WS_PORT", "80") == "80"
+    assert validate("PUBLIC_IP", "1.2.3.4") == "1.2.3.4"
+    for k, v in [("DOMAIN", "not a domain"), ("EMAIL", "bad"),
+                 ("SSH_WS_PORT", "99999"), ("PUBLIC_IP", "1.2.3.999")]:
+        try:
+            validate(k, v)
+            raise AssertionError(f"expected ValueError for {k}={v}")
+        except ValueError:
+            pass
+
+def test_share_link():
+    import base64
+    from stack.xray_accounts import share_link
+    v = share_link("vless", "alice", "00000000-0000-0000-0000-000000000000")
+    assert v.startswith("vless://"), v
+    assert "@test.example.com:443" in v
+    assert "path=%2Fvless" in v
+    assert v.endswith("#alice-vless")
+    t = share_link("trojan", "bob", "abcdef123")
+    assert t.startswith("trojan://") and t.endswith("#bob-trojan")
+    m = share_link("vmess", "carol", "11111111-1111-1111-1111-111111111111")
+    assert m.startswith("vmess://")
+    dec = json.loads(base64.b64decode(m[8:]))
+    assert dec["add"] == "test.example.com"
+    assert dec["id"] == "11111111-1111-1111-1111-111111111111"
+
+def test_vless_crud():
+    from stack.db import DB
+    from stack import xray_accounts as xa
+    db = DB()
+    info = xa.create_xray_account(db, "vless", "testuser", days=30)
+    assert info["username"] == "testuser" and info["credential"]
+    accts = xa.list_xray_accounts(db, protocol="vless")
+    assert any(a["username"] == "testuser" for a in accts)
+    cfg = json.loads(Path(os.environ["DEIZZEN_XRAY_CONFIG"]).read_text())
+    vless_inb = next(i for i in cfg["inbounds"] if i["protocol"] == "vless")
+    assert any(c["email"] == "testuser@vless" for c in vless_inb["settings"]["clients"])
+    xa.renew_xray_account(db, "vless", "testuser", days=60)
+    xa.delete_xray_account(db, "vless", "testuser")
+    accts = xa.list_xray_accounts(db, protocol="vless", status="deleted")
+    assert any(a["username"] == "testuser" for a in accts)
+    db.close()
+
+def test_multi_protocol_username():
+    from stack.db import DB
+    from stack import xray_accounts as xa
+    db = DB()
+    for proto in ("vless", "vmess", "trojan"):
+        xa.create_xray_account(db, proto, "multi", days=30)
+    for proto in ("vless", "vmess", "trojan"):
+        accts = xa.list_xray_accounts(db, protocol=proto)
+        assert any(a["username"] == "multi" for a in accts), f"{proto} missing multi"
+    for proto in ("vless", "vmess", "trojan"):
+        xa.delete_xray_account(db, proto, "multi")
+    db.close()
+
+def test_backup_roundtrip():
+    from stack.db import DB
+    from stack import xray_accounts as xa
+    from stack import backup_manager as bm
+    db = DB()
+    xa.create_xray_account(db, "vless", "bkuser", days=30)
+    db.close()
+    r = bm.create_backup(notes="test")
+    assert r["filename"].startswith("backup-")
+    assert r["size_bytes"] > 0
+    db = DB()
+    db.conn.execute("DELETE FROM accounts")
+    db.conn.commit()
+    db.close()
+    db = DB()
+    assert db.conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0] == 0
+    db.close()
+    rr = bm.restore_backup(r["filename"], restart_services=False)
+    assert len(rr["restored_files"]) > 0, f"no files restored: {rr}"
+    db = DB()
+    accts = list(db.conn.execute("SELECT username FROM accounts"))
+    assert any(a["username"] == "bkuser" for a in accts), "bkuser missing after restore"
+    db.close()
+
+def test_audit_log():
+    from stack.db import DB
+    from stack import xray_accounts as xa
+    db = DB()
+    before = db.conn.execute("SELECT COUNT(*) FROM operations").fetchone()[0]
+    xa.create_xray_account(db, "vmess", "audituser", days=7)
+    xa.delete_xray_account(db, "vmess", "audituser")
+    after = db.conn.execute("SELECT COUNT(*) FROM operations").fetchone()[0]
+    assert after - before >= 2, f"expected >= 2 new ops, got {after - before}"
+    rows = list(db.conn.execute("SELECT * FROM operations WHERE target='audituser'"))
+    assert len(rows) >= 2
+    db.close()
+
+def test_users_grouping():
+    from stack.db import DB
+    from stack import xray_accounts as xa
+    from stack import users as usr
+    db = DB()
+    xa.create_xray_account(db, "vless", "cust1", days=30)
+    xa.create_xray_account(db, "vmess", "cust1", days=30)
+    customers = usr.list_customers(db)
+    cust = next((c for c in customers if c["username"] == "cust1"), None)
+    assert cust is not None, "cust1 not in customer list"
+    assert len(cust["accounts"]) == 2
+    protos = {a["protocol"] for a in cust["accounts"]}
+    assert protos == {"vless", "vmess"}
+    db.close()
+
+def main():
+    print(f"Test dir: {TEST_DIR}")
+    print()
+    print("=== Deizzen Stack test suite ===")
+    run("db_migrations", test_db_migrations)
+    run("config_validation", test_config_validation)
+    run("share_link", test_share_link)
+    run("vless_crud", test_vless_crud)
+    run("multi_protocol_username", test_multi_protocol_username)
+    run("backup_roundtrip", test_backup_roundtrip)
+    run("audit_log", test_audit_log)
+    run("users_grouping", test_users_grouping)
+    print()
+    print(f"Result: {PASS} passed, {FAIL} failed")
+    if FAILED:
+        print(f"Failed: {', '.join(FAILED)}")
+    return 0 if FAIL == 0 else 1
+
+if __name__ == "__main__":
+    rc = main()
+    try:
+        shutil.rmtree(TEST_DIR, ignore_errors=True)
+    except Exception:
+        pass
+    sys.exit(rc)
