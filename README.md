@@ -1,18 +1,42 @@
 # Deizzen Stack
 
-One-command installer for a clean Ubuntu / Debian VPS. Sets up:
+One-command installer and management console for a VPS.
 
-- **Nginx** on port 443 with a Let's Encrypt TLS certificate
-- **Xray** serving VLESS, VMess and Trojan over WebSocket (`/vless`, `/vmess`, `/trojan-ws`)
-- **Deizzen SSH-HTTP service** on port 80 for the `CONNECT host:port` payload
-- **Certbot auto-renewal** with bridge pause hooks
-- **`dstack` CLI** to manage users and print share links
+Installs and manages:
+
+- **SSH** accounts with real Linux users (`useradd` + `chage -E` expiry)
+- **SSH-over-HTTP** relay — accepts HTTP Custom `CONNECT ...:GET` payload on port 80
+- **VLESS / VMess / Trojan** accounts via Xray behind Nginx TLS
+- **Let's Encrypt** certificates with auto-renewal hooks
+- **Systemd timer** that revokes expired accounts every 15 min
+- **Interactive dashboard** + submenus for every protocol
+- **Backup & restore** (`.tar.gz` to `/var/lib/deizzen-stack/backups/`)
+- **Share links** (paste into v2rayN / Clash / HTTP Injector)
 
 ## Install
 
-curl -fsSL https://raw.githubusercontent.com/deizzenmacklein-del/deizzen-stack/main/install.sh \
-  | sudo bash -s -- --domain your.domain --email you@example.com
+Fresh Ubuntu 22.04 or 24.04 VPS, root access, DNS A record pointing at the VPS.
 
-## Status
+    curl -fsSL https://raw.githubusercontent.com/deizzenmacklein-del/deizzen-stack/main/install.sh | sudo bash -s -- --domain your.domain --email you@example.com
 
-Scaffold in progress.
+## Menu
+
+    menu
+
+Dashboard shows live VPS data. Main menu: SSH, Trojan, VLESS, VMess, Accounts,
+Server, Bandwidth, Online, Diagnostics, Backup, Settings, Exit.
+Press L for More Actions (HTTP Custom, TLS, Nginx, Xray, Services, Security, Action Directory).
+
+## CLI
+
+    menu ssh create alice --days 30
+    menu vless create bob --days 30
+    menu backup create --notes "before upgrade"
+    menu config set DOMAIN new.example.com
+    menu expiry run
+
+## Layout
+
+    install.sh, lib/stack/, bin/menu, tests/smoke.sh, systemd/, docs/
+
+Status: Phase 1-5 complete. Phase 3b (bandwidth via Xray stats API) deferred until a real Xray runtime is available.
