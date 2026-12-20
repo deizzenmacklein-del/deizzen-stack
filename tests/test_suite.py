@@ -201,6 +201,29 @@ def test_health_score():
     p, t, pct = score()
     assert 0 <= pct <= 100 and t == len(cs)
 
+
+
+def test_banner_roundtrip():
+    from stack import state, banner as bn
+    from stack.xray_accounts import share_link
+    old = state.load()
+    try:
+        bn.set_message("Hello from Deizzen")
+        assert state.load().get("SERVER_MESSAGE") == "Hello from Deizzen"
+        link = share_link("vless", "tester", "uuid-0000-0000-0000-000000000000")
+        assert "Hello from Deizzen" in link, f"message not in link: {link[:100]}"
+        bn.clear_message()
+        assert "SERVER_MESSAGE" not in state.load()
+    finally:
+        state.save(old)
+
+def test_domain_show():
+    from stack.domain_ui import _resolve, _cert_info
+    _resolve("nonexistent.invalid")
+    ci = _cert_info("nonexistent.invalid")
+    assert ci.get("exists") in (False, True)
+
+
 def main():
     print(f"Test dir: {TEST_DIR}")
     print()
@@ -216,6 +239,8 @@ def main():
     run("auto_renew_column", test_auto_renew_column)
     run("password_vault", test_password_vault)
     run("health_score", test_health_score)
+    run("banner_roundtrip", test_banner_roundtrip)
+    run("domain_show", test_domain_show)
     print()
     print(f"Result: {PASS} passed, {FAIL} failed")
     if FAILED:

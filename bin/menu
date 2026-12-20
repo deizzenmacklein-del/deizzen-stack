@@ -141,6 +141,12 @@ def main():
     elif cmd == "bandwidth":
         from stack.cli_bandwidth import dispatch as bw_dispatch
         return bw_dispatch(args[1:])
+    elif cmd == "banner":
+        from stack.cli_banner import dispatch as bn_dispatch
+        return bn_dispatch(args[1:])
+    elif cmd == "domain":
+        from stack.domain_ui import dispatch as dm_dispatch
+        return dm_dispatch(args[1:])
     elif cmd == "accounts":
         from stack.cli_accounts import dispatch as acc_dispatch
         return acc_dispatch(args[1:])

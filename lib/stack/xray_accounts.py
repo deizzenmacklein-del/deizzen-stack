@@ -359,7 +359,13 @@ def share_link(protocol, username, credential, host=None, port=443):
         path = ws.get("path", f"/{protocol}")
     except Exception:
         path = f"/{protocol}"
-    tag = f"{username}-{protocol}"
+    tag_base = f"{username}-{protocol}"
+    try:
+        from .state import load
+        msg = (load().get("SERVER_MESSAGE", "") or "").strip()
+    except Exception:
+        msg = ""
+    tag = f"{msg[:32]} | {tag_base}" if msg else tag_base
     if protocol == "vless":
         return (f"vless://{credential}@{host}:{port}"
                 f"?encryption=none&security=tls&sni={host}"
