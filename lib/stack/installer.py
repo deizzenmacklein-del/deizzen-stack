@@ -521,6 +521,41 @@ WantedBy=timers.target
         warn(f"expiry timer not active: {out.strip()}")
 
 
+def write_bandwidth_units():
+    """Install systemd service + timer for the bandwidth collector."""
+    svc = Path("/etc/systemd/system/deizzen-stack-bandwidth.service")
+    tmr = Path("/etc/systemd/system/deizzen-stack-bandwidth.timer")
+    svc.write_text("""[Unit]
+Description=Deizzen Stack bandwidth collector
+After=network.target xray.service
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/bin/python3 /opt/deizzen-stack/lib/stack/bandwidth_worker.py
+StandardOutput=journal
+StandardError=journal
+""")
+    tmr.write_text("""[Unit]
+Description=Deizzen Stack bandwidth timer (every 15 min)
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+RandomizedDelaySec=90
+
+[Install]
+WantedBy=timers.target
+""")
+    run(["systemctl", "daemon-reload"])
+    run(["systemctl", "enable", "--now", "deizzen-stack-bandwidth.timer"])
+    rc, out, _ = run(["systemctl", "is-active", "deizzen-stack-bandwidth.timer"])
+    if out.strip() == "active":
+        ok("bandwidth timer active (every 15 min)")
+    else:
+        warn(f"bandwidth timer not active: {out.strip()}")
+
+
 def verify_deployment(args):
     info("VERIFICATION")
     checks = []
@@ -678,9 +713,10 @@ def main():
     write_ssh_http_unit(args)
     start_ssh_http_and_verify(args)
     print()
-    info("STEP 12: renewal hooks + expiry timer")
+    info("STEP 12: renewal hooks + expiry/bandwidth timers")
     write_renewal_hooks()
     write_expiry_units()
+    write_bandwidth_units()
     print()
     info("STEP 13: ufw")
     configure_ufw_safely()

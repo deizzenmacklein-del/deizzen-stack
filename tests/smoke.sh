@@ -43,3 +43,19 @@ chk2 "expiry service file"   test -f /etc/systemd/system/deizzen-stack-expiry.se
 chk2 "expiry timer active"   systemctl is-active deizzen-stack-expiry.timer
 chk2 "expiry worker runs"    bash -c "python3 /opt/deizzen-stack/lib/stack/expiry_worker.py"
 echo "=== phase 3a: $P2 passed, $F2 failed ==="
+
+# --- Phase 3b: bandwidth ---
+echo "=== DEIZZEN STACK SMOKE — Phase 3b checks ==="
+P3=0; F3=0
+chk3() {
+    local label="$1"; shift
+    if "$@" >/dev/null 2>&1; then
+        echo "  OK   $label"; P3=$((P3+1))
+    else
+        echo "  FAIL $label"; F3=$((F3+1))
+    fi
+}
+chk3 "bandwidth timer file"   test -f /etc/systemd/system/deizzen-stack-bandwidth.timer
+chk3 "bandwidth service file" test -f /etc/systemd/system/deizzen-stack-bandwidth.service
+chk3 "bandwidth timer active" systemctl is-active deizzen-stack-bandwidth.timer
+echo "=== phase 3b: $P3 passed, $F3 failed ==="

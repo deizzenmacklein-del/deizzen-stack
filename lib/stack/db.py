@@ -153,3 +153,21 @@ def _m002(conn):
         COMMIT;
     """)
     conn.execute("PRAGMA foreign_keys = ON")
+
+@_migration(3, "usage_samples table")
+def _m003(conn):
+    conn.executescript("""
+        CREATE TABLE usage_samples (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT NOT NULL,
+            account_id INTEGER NOT NULL,
+            protocol TEXT NOT NULL,
+            email TEXT NOT NULL,
+            uplink_bytes INTEGER NOT NULL DEFAULT 0,
+            downlink_bytes INTEGER NOT NULL DEFAULT 0,
+            FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
+        );
+        CREATE INDEX idx_usage_ts ON usage_samples(ts);
+        CREATE INDEX idx_usage_account ON usage_samples(account_id);
+        CREATE INDEX idx_usage_email ON usage_samples(email);
+    """)

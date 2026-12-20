@@ -365,3 +365,24 @@ def expire_due_accounts(db):
         db.log_operation("worker", "ssh.expire", username, "ok")
         results.append({"username": username, "ok": True})
     return results
+
+def renew_ssh_account(db, username, days=30):
+    info = account_info(db, username)
+    if not info:
+        raise ValueError(f"SSH account '{username}' not found in DB")
+    if info["status"] == "deleted":
+        raise ValueError(f"cannot renew deleted account '{username}'")
+    expires_dt = datetime.now(timezone.utc) + timedelta(days=days)
+    expires_at = expires_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    expires_date = expires_dt.strftime("%Y-%m-%d")
+    rc, out, err = _run(_sudo(["chage", "-E", expires_date, username]))
+    if rc != 0:
+        raise RuntimeError(f"chage failed: {err or out}")
+    _run(_sudo(["usermod", "-U", username]))
+    db.conn.execute(
+        "UPDATE accounts SET expires_at=?, status='active' WHERE username=? AND protocol='ssh'",
+        (expires_at, username))
+    db.conn.commit()
+    db.log_operation("cli", "ssh.renew", username, "ok",
+                     f"days={days} expires_at={expires_at}")
+    return {"username": username, "expires_at": expires_at, "expires_date": expires_date}

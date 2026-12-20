@@ -712,3 +712,60 @@ def act_settings(w):
     return lines
 
 ACTIONS["settings"] = act_settings
+
+
+def act_bandwidth(w):
+    lines = ui.section("📊 BANDWIDTH MANAGEMENT", w)
+    try:
+        from .db import DB
+        from . import bandwidth
+        db = DB()
+        rows = bandwidth.top_consumers(db, limit=10)
+        total_used = db.conn.execute(
+            "SELECT COALESCE(SUM(used_bytes),0) FROM accounts").fetchone()[0]
+        n_active = db.conn.execute(
+            "SELECT COUNT(*) FROM accounts WHERE status='active'").fetchone()[0]
+        db.close()
+        lines.append(ui.kv("📊", "Total used", bandwidth.format_bytes(total_used), w, 14, ui.C))
+        lines.append(ui.kv("👥", "Active accounts", str(n_active), w, 14, ui.C))
+        lines.append(ui.row("", w))
+        if rows:
+            lines.append(ui.row(f"{ui.L}Top consumers:{ui.R}", w))
+            for r in rows:
+                used = bandwidth.format_bytes(r["used_bytes"])
+                quota = "∞" if r["quota_bytes"] == 0 else bandwidth.format_bytes(r["quota_bytes"])
+                dot = "🟢" if r["status"] == "active" else "🔴"
+                lines.append(ui.row(
+                    f"  {dot} {ui.V}{r['username']:<14}{ui.R} "
+                    f"{ui.L}{r['protocol']:<7}{ui.R} "
+                    f"{ui.C}{used:>10}{ui.R} / {ui.L}{quota:<10}{ui.R}", w))
+        else:
+            lines.append(ui.row(f"{ui.L}No usage recorded yet.{ui.R}", w))
+        lines.append(ui.row("", w))
+        lines.append(ui.row(f"{ui.H}CLI commands:{ui.R}", w))
+        lines.append(ui.row(f"  {ui.C}menu bandwidth collect{ui.R}", w))
+        lines.append(ui.row(f"  {ui.C}menu bandwidth show{ui.R}", w))
+        lines.append(ui.row(f"  {ui.C}menu bandwidth info vless alice{ui.R}", w))
+        lines.append(ui.row(f"  {ui.C}menu bandwidth set-quota vless alice 10G{ui.R}", w))
+        lines.append(ui.row(f"  {ui.C}menu bandwidth quota-check{ui.R}", w))
+    except Exception as e:
+        lines.append(ui.row(f"{ui.L}error: {e}{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+ACTIONS["bandwidth"] = act_bandwidth
+
+PHASE2_KEYS = set()
+
+def act_directory(w):
+    lines = ui.section("📋 ACTION DIRECTORY", w)
+    for num, full, short, key in ui.MAIN_MENU + ui.MORE_MENU:
+        if key in ("exit", "back"):
+            continue
+        status = "⏳ phase 2" if key in PHASE2_KEYS else "✅ live"
+        lines.append(ui.row(
+            f"{ui.K}{num}{ui.R} {ui.V}{short:<18}{ui.R} {ui.C}{status}{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+ACTIONS["actions"] = act_directory
