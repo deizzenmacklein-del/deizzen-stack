@@ -769,3 +769,39 @@ def act_directory(w):
     return lines
 
 ACTIONS["actions"] = act_directory
+
+
+def act_summary(w):
+    lines = ui.section("📈 ACCOUNT ENGAGEMENT SUMMARY", w)
+    try:
+        from .db import DB
+        from . import users as usr
+        db = DB()
+        st = usr.stats(db)
+        lines.append(ui.kv("👥", "Customers", str(st["customers"]), w, 22, ui.C))
+        lines.append(ui.kv("🔐", "Single-protocol", str(st["single_protocol"]), w, 22, ui.V))
+        lines.append(ui.kv("🔐", "Dual-protocol", str(st["dual_protocol"]), w, 22, ui.V))
+        lines.append(ui.kv("🔐", "Triple-protocol", str(st["triple_protocol"]), w, 22, ui.V))
+        lines.append(ui.kv("🔐", "All four", str(st["all_four"]), w, 22, ui.G))
+        lines.append(ui.divider(w))
+        rows = usr.list_customers(db)
+        if not rows:
+            lines.append(ui.row(f"{ui.L}No customers yet.{ui.R}", w))
+        else:
+            lines.append(ui.row(f"{ui.H}{'USERNAME':<20} PROTOCOLS{ui.R}", w))
+            for c in rows[:20]:
+                prots = " ".join(f"{a['protocol'][0]}" for a in c["accounts"])
+                lines.append(ui.row(
+                    f"  {ui.V}{c['username']:<20}{ui.R} {ui.C}{prots:<20}{ui.R} "
+                    f"{ui.L}({len(c['accounts'])}){ui.R}", w))
+            if len(rows) > 20:
+                lines.append(ui.row(f"  {ui.L}… and {len(rows)-20} more{ui.R}", w))
+        lines.append(ui.divider(w))
+        lines.append(ui.row(f"{ui.L}CLI: menu users list | info <name> | stats{ui.R}", w))
+        db.close()
+    except Exception as e:
+        lines.append(ui.row(f"{ui.L}error: {e}{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+ACTIONS["summary"] = act_summary
