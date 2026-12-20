@@ -291,6 +291,65 @@ def test_rate_limit_column():
     db.close()
 
 
+
+
+def test_payload_verbs_config():
+    from stack import state
+    from stack.ssh_http import _verbs, _load_payload_config
+    old = state.load()
+    try:
+        cfg = dict(old)
+        cfg["PAYLOAD_EXTRA_VERBS"] = "FOO,BAR"
+        state.save(cfg)
+        vs = _verbs()
+        assert b"FOO " in vs, f"FOO missing: {vs}"
+        assert b"BAR " in vs
+        extra, _ = _load_payload_config()
+        assert b"FOO" in [x.upper().strip() for x in extra]
+    finally:
+        state.save(old)
+
+def test_payload_hosts_config():
+    from stack import state
+    from stack.ssh_http import _allowed_hosts
+    old = state.load()
+    try:
+        cfg = dict(old)
+        cfg["PAYLOAD_ALLOWED_HOSTS"] = "login.skytrix.co.ke,fake.host"
+        state.save(cfg)
+        hs = _allowed_hosts()
+        assert "login.skytrix.co.ke" in hs
+        assert "fake.host" in hs
+    finally:
+        state.save(old)
+
+def test_switch_response_with_ws_key():
+    from stack.ssh_http import _switch_response
+    hdrs = {"sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ=="}
+    r = _switch_response(hdrs)
+    assert b"101 Switching Protocols" in r
+    assert b"Sec-WebSocket-Accept" in r
+    # RFC 6455 example: for that key the accept is s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+    assert b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" in r, f"wrong accept: {r}"
+
+def test_switch_response_no_key():
+    from stack.ssh_http import _switch_response
+    r = _switch_response({})
+    assert b"101 Switching Protocols" in r
+    assert b"Sec-WebSocket-Accept" not in r
+
+def test_header_end_crlf_and_lf():
+    from stack.ssh_http import _header_end
+    h, e = _header_end(b"GET / HTTP/1.1\r\nHost: x\r\n\r\nBODY")
+    assert h == b"GET / HTTP/1.1\r\nHost: x"
+    assert e == b"BODY"
+    h2, e2 = _header_end(b"GET / HTTP/1.1\nHost: x\n\nBODY")
+    assert h2 == b"GET / HTTP/1.1\nHost: x"
+    assert e2 == b"BODY"
+    h3, e3 = _header_end(b"incomplete")
+    assert h3 is None and e3 is None
+
+
 def main():
     print(f"Test dir: {TEST_DIR}")
     print()
@@ -314,6 +373,11 @@ def main():
     run("limits_module", test_limits_module)
     run("more_menu_extended", test_more_menu_extended)
     run("rate_limit_column", test_rate_limit_column)
+    run("payload_verbs_config", test_payload_verbs_config)
+    run("payload_hosts_config", test_payload_hosts_config)
+    run("switch_response_with_ws_key", test_switch_response_with_ws_key)
+    run("switch_response_no_key", test_switch_response_no_key)
+    run("header_end_crlf_and_lf", test_header_end_crlf_and_lf)
     print()
     print(f"Result: {PASS} passed, {FAIL} failed")
     if FAILED:

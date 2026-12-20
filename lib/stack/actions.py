@@ -846,3 +846,61 @@ def act_limit(w):
 
 ACTIONS["speedtest"] = act_speedtest
 ACTIONS["limit"] = act_limit
+
+
+def act_http_custom(w):
+    lines = ui.section("📡 HTTP CUSTOM / SSH-WEBSOCKET", w)
+    try:
+        from .state import load
+        from .payloads_ui import _load_payload_config
+        cfg = load()
+        ws_port = cfg.get("SSH_WS_PORT", "80")
+        host = cfg.get("DOMAIN") or "<your-host>"
+    except Exception:
+        ws_port, host = "80", "<your-host>"
+
+    active_unit = None
+    for unit in ("deizzen-ssh-http", "neverbandits-ssh-http"):
+        rc, out, _ = _run(["systemctl", "is-active", unit])
+        if out.strip() == "active":
+            active_unit = unit
+            break
+    st = "active" if active_unit else "inactive"
+    dot = "🟢" if active_unit else "🔴"
+    col = ui.G if active_unit else ui.L
+    label = active_unit or "deizzen-ssh-http"
+    lines.append(ui.row(f"{dot} {ui.L}Deizzen SSH-HTTP{ui.R} : {col}{st}{ui.R}", w))
+    lines.append(ui.row(f"  {ui.L}unit{ui.R} : {ui.C}{label}{ui.R}", w))
+
+    rc, out, _ = _run(["ss", "-tlnp"])
+    on_ws = bool(re.search(r":%s\s" % re.escape(str(ws_port)), out))
+    lines.append(ui.row(f"{'🟢' if on_ws else '🔴'} {ui.L}port {ws_port}{ui.R}    : {ui.C}{'listening' if on_ws else 'not listening'}{ui.R}", w))
+    lines.append(ui.row(f"{ui.L}endpoint{ui.R} : {ui.C}{host}:{ws_port}{ui.R}", w))
+
+    lines.append(ui.divider(w))
+    lines.append(ui.row(f"{ui.H}Accepted payloads{ui.R}", w))
+    lines.append(ui.row(f"{ui.L}Verbs: CONNECT GET POST HEAD PUT DELETE OPTIONS PATCH TRACE{ui.R}", w))
+    try:
+        pc = _load_payload_config()
+        if pc["extra_verbs"]:
+            lines.append(ui.row(f"{ui.L}Extra: {ui.C}{', '.join(pc['extra_verbs'])}{ui.R}", w))
+        if pc["allowed_hosts"]:
+            lines.append(ui.row(f"{ui.L}Host allow-list: {ui.C}{', '.join(pc['allowed_hosts'])}{ui.R}", w))
+        else:
+            lines.append(ui.row(f"{ui.L}Host allow-list: {ui.C}any (open){ui.R}", w))
+    except Exception:
+        pass
+    lines.append(ui.row(f"{ui.L}Sec-WebSocket-Accept: {ui.C}computed if client sends Key{ui.R}", w))
+
+    lines.append(ui.divider(w))
+    lines.append(ui.row(f"{ui.H}Examples (host is user-configurable){ui.R}", w))
+    lines.append(ui.row(f"{ui.C}CONNECT [host]:GET HTTP/1.1{ui.R}", w))
+    lines.append(ui.row(f"{ui.C}[crlf][Host]: [host_port][crlf][crlf]{ui.R}", w))
+    lines.append(ui.row(f"{ui.C}GET / HTTP/1.1 [crlf] Host: [host] [crlf] Upgrade: websocket{ui.R}", w))
+
+    lines.append(ui.divider(w))
+    lines.append(ui.row(f"{ui.L}CLI: menu payloads show | set-verbs | set-hosts | test{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+ACTIONS["http_custom"] = act_http_custom

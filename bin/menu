@@ -145,6 +145,9 @@ def main():
     elif cmd == "bandwidth":
         from stack.cli_bandwidth import dispatch as bw_dispatch
         return bw_dispatch(args[1:])
+    elif cmd == "payloads":
+        from stack.payloads_ui import dispatch as pl_dispatch
+        return pl_dispatch(args[1:])
     elif cmd == "speedtest":
         from stack.cli_speedtest import dispatch as st_dispatch
         return st_dispatch(args[1:])
