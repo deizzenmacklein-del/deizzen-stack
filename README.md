@@ -1,5 +1,8 @@
 # Deizzen Stack
 
+![CI](https://github.com/deizzenmacklein-del/deizzen-stack/actions/workflows/ci.yml/badge.svg)
+
+
 One-command installer and management console for a VPS.
 
 Installs and manages:
