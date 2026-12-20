@@ -141,6 +141,9 @@ def main():
     elif cmd == "bandwidth":
         from stack.cli_bandwidth import dispatch as bw_dispatch
         return bw_dispatch(args[1:])
+    elif cmd == "services":
+        from stack.cli_services import dispatch as svc_dispatch
+        return svc_dispatch(args[1:])
     elif cmd == "banner":
         from stack.cli_banner import dispatch as bn_dispatch
         return bn_dispatch(args[1:])

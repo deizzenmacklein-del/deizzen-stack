@@ -224,6 +224,31 @@ def test_domain_show():
     assert ci.get("exists") in (False, True)
 
 
+
+
+def test_services_module():
+    from stack.services_ui import MANAGED, FORBIDDEN_STOP, list_services, control
+    assert len(MANAGED) >= 3, f"expected >=3 managed units, got {len(MANAGED)}"
+    assert "ssh" in FORBIDDEN_STOP
+    # list_services should not crash even if systemctl returns unknown units
+    rows = list_services()
+    assert isinstance(rows, list) and len(rows) == len(MANAGED)
+    # control on forbidden unit should raise
+    try:
+        control("ssh", "stop")
+        raise AssertionError("stop ssh should have raised")
+    except ValueError:
+        pass
+
+def test_services_has_timers():
+    from stack.services_ui import MANAGED
+    units = [u for u, _ in MANAGED]
+    assert "xray" in units
+    assert "nginx" in units
+    assert any("expiry.timer" in u for u in units)
+    assert any("bandwidth.timer" in u for u in units)
+
+
 def main():
     print(f"Test dir: {TEST_DIR}")
     print()
@@ -241,6 +266,8 @@ def main():
     run("health_score", test_health_score)
     run("banner_roundtrip", test_banner_roundtrip)
     run("domain_show", test_domain_show)
+    run("services_module", test_services_module)
+    run("services_has_timers", test_services_has_timers)
     print()
     print(f"Result: {PASS} passed, {FAIL} failed")
     if FAILED:

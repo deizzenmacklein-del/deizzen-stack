@@ -805,3 +805,26 @@ def act_summary(w):
     return lines
 
 ACTIONS["summary"] = act_summary
+
+
+def act_services(w):
+    lines = ui.section("⚙️ SYSTEM SERVICES", w)
+    try:
+        from . import services_ui as svc
+        rows = svc.list_services()
+        active = sum(1 for r in rows if r["active"])
+        lines.append(ui.kv("📊", "Active", f"{active}/{len(rows)}", w, 14, ui.C))
+        lines.append(ui.divider(w))
+        for r in rows:
+            dot = "🟢" if r["active"] else "🔴"
+            col = ui.G if r["active"] else ui.L
+            lines.append(ui.row(
+                f"  {dot} {ui.V}{r['unit']:<28}{ui.R} {col}{'active' if r['active'] else 'inactive'}{ui.R}", w))
+        lines.append(ui.divider(w))
+        lines.append(ui.row(f"{ui.L}Interactive: press 17 from menu → full control{ui.R}", w))
+    except Exception as e:
+        lines.append(ui.row(f"{ui.L}error: {e}{ui.R}", w))
+    lines.append(ui.box_bot(w))
+    return lines
+
+ACTIONS["services"] = act_services
