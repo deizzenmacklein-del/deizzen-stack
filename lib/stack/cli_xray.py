@@ -139,9 +139,11 @@ def dispatch(argv):
 # --- Phase 2d.1: share-link-aware overrides ---
 
 def _receipt(proto, name, info, link):
+    from . import state
     exp, left=expiry_details(info["expires_at"])
-    host=link.split("@",1)[1].split(":",1)[0] if "@" in link else "—"
-    port=link.split(":",2)[2].split("?",1)[0] if ":" in link else "—"
+    cfg=state.load()
+    host=cfg.get("DOMAIN") or cfg.get("PUBLIC_IP") or "—"
+    port=cfg.get("TLS_PORT", "443")
     fields=[("Username",name),("Protocol",proto),("Credential/UUID/password",info.get("credential") or "—"),("Xray ID",f"{name}@{proto}"),("Expires",f"{exp} ({left} days)"),("Server",host),("Port",port),("Path",f"/{proto}"),("Transport","ws"),("TLS","tls")]
     return boxed_receipt(f"{proto.upper()} ACCOUNT RECEIPT",fields,link=link)
 

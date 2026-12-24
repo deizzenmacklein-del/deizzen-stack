@@ -15,6 +15,11 @@ def _print(lines):
     for line in lines:
         print(line)
 
+def _read_password(prompt=None):
+    prompt = prompt or f"  {ui.C}Password (blank = auto): {ui.R}"
+    raw = input(prompt)
+    return None if raw == "" else raw
+
 def _wait(msg="Press Enter to return..."):
     try:
         input(f"  {ui.C}{msg}{ui.R}")
@@ -74,7 +79,7 @@ def _create():
             return
         days_s = input(f"  {ui.C}Expiry (days or YYYY-MM-DD) [30]: {ui.R}").strip()
         days = days_s or "30"
-        pw = input(f"  {ui.C}Password (blank = auto): {ui.R}").strip() or None
+        pw = _read_password()
         notes = input(f"  {ui.C}Notes (optional): {ui.R}").strip()
     except (KeyboardInterrupt, EOFError):
         print(); return
@@ -163,8 +168,24 @@ def _info():
                     lines.append(ui.kv("•", k, str(info[k]), w, 15, ui.V))
             lines.append(ui.box_bot(w))
             _print(lines)
-            host = __import__("stack.state", fromlist=["load"]).load().get("DOMAIN") or "—"
+            from . import state
+            snap = state.load()
+            host = snap.get("DOMAIN") or snap.get("PUBLIC_IP") or "—"
             link = f"ssh {info.get('linux_username') or username}@{host}"
+            info["password"] = ssh.get_ssh_password(db, username)
+            expires, remaining = expiry_details(info.get("expires_at"))
+            receipt = [
+                ("Username", username), ("Password", info.get("password") or "—"),
+                ("Expired On", f"{expires} ({remaining} days)"),
+                ("Bandwidth quota", "Unlimited"), ("Status", info.get("status", "—")),
+                ("IP Address", snap.get("PUBLIC_IP") or "—"), ("Host", host),
+                ("SSH Port", snap.get("SSH_PORT", "22")),
+                ("SSH-WS Port", snap.get("SSH_WS_PORT", "80")),
+                ("Payload", "CONNECT [host]:GET HTTP/1.1[crlf][Host]: [host_port][crlf][crlf]"),
+                ("Share/login command", link),
+            ]
+            for receipt_line in boxed_receipt("SSH ACCOUNT RECEIPT", receipt):
+                print(receipt_line)
             choice = input("Press C + Enter to copy link (OSC52), Enter to skip").strip()
             if choice.lower() == "c":
                 copy_text(link); print("Copied to clipboard (if terminal supports OSC52). Fallback: cat /tmp/deizzen-last-copy.txt")

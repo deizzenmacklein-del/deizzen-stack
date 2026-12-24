@@ -573,6 +573,19 @@ def _info(protocol):
         lines.append(ui.box_bot(w))
         _print(lines)
         if link:
+            expires, remaining = expiry_details(info["expires_at"])
+            from . import state
+            cfg = state.load()
+            host = cfg.get("DOMAIN") or cfg.get("PUBLIC_IP") or "—"
+            port = cfg.get("TLS_PORT", "443")
+            fields = [("Username", username), ("Protocol", protocol),
+                      ("Credential/UUID/password", info.get("credential") or "—"),
+                      ("Xray ID", f"{username}@{protocol}"),
+                      ("Expires", f"{expires} ({remaining} days)"),
+                      ("Server", host), ("Port", port), ("Path", f"/{protocol}"),
+                      ("Transport", "ws"), ("TLS", "tls")]
+            for receipt_line in boxed_receipt(f"{protocol.upper()} ACCOUNT RECEIPT", fields, link=link):
+                print(receipt_line)
             choice=input("Press C + Enter to copy link (OSC52), Enter to skip").strip()
             if choice.lower()=="c":
                 copy_text(link); print("Copied to clipboard (if terminal supports OSC52). Fallback: cat /tmp/deizzen-last-copy.txt")

@@ -145,15 +145,17 @@ def account_info(db, username):
         return None
     info = dict(row)
     # real OS state for verification
+    linux_username = info.get("linux_username") or username
+    info["linux_username"] = linux_username
     try:
-        pw = pwd.getpwnam(username)
+        pw = pwd.getpwnam(linux_username)
         info["os_exists"] = True
         info["os_uid"] = pw.pw_uid
         info["os_shell"] = pw.pw_shell
         info["os_home"] = pw.pw_dir
     except KeyError:
         info["os_exists"] = False
-    rc, out, _ = _run(_sudo(["chage", "-l", username]))
+    rc, out, _ = _run(_sudo(["chage", "-l", linux_username]))
     if rc == 0:
         for line in out.splitlines():
             if "Account expires" in line:
@@ -165,7 +167,8 @@ def delete_ssh_account(db, username, keep_home=False):
     info = account_info(db, username)
     if not info:
         raise ValueError(f"account '{username}' not found in DB")
-    args = ["userdel"] + ([] if keep_home else ["-r"]) + [username]
+    linux_username = info.get("linux_username") or username
+    args = ["userdel"] + ([] if keep_home else ["-r"]) + [linux_username]
     rc, out, err = _run(_sudo(args))
     # userdel returns 6 if user already gone — treat that as OK
     if rc not in (0, 6):
@@ -225,15 +228,17 @@ def account_info(db, username):
     if not row:
         return None
     info = dict(row)
+    linux_username = info.get("linux_username") or username
+    info["linux_username"] = linux_username
     try:
-        pw = pwd.getpwnam(username)
+        pw = pwd.getpwnam(linux_username)
         info["os_exists"] = True
         info["os_uid"] = pw.pw_uid
         info["os_shell"] = pw.pw_shell
         info["os_home"] = pw.pw_dir
     except KeyError:
         info["os_exists"] = False
-    rc, out, _ = _run(_sudo(["chage", "-l", username]))
+    rc, out, _ = _run(_sudo(["chage", "-l", linux_username]))
     if rc == 0:
         for line in out.splitlines():
             if "Account expires" in line:
@@ -285,7 +290,8 @@ def delete_ssh_account(db, username, keep_home=False):
     info = account_info(db, username)
     if not info:
         raise ValueError(f"SSH account '{username}' not found in DB")
-    args = ["userdel"] + ([] if keep_home else ["-r"]) + [username]
+    linux_username = info.get("linux_username") or username
+    args = ["userdel"] + ([] if keep_home else ["-r"]) + [linux_username]
     rc, out, err = _run(_sudo(args))
     if rc not in (0, 6):
         raise RuntimeError(f"userdel failed: {err or out}")
@@ -319,13 +325,15 @@ def renew_ssh_account(db, username, days=30):
 def expire_due_accounts(db):
     now = _now()
     due = db.conn.execute(
-        "SELECT id, username FROM accounts "
-        "WHERE protocol='ssh' AND status='active' AND expires_at IS NOT NULL "
+        "SELECT a.id, a.username, m.linux_username FROM accounts a "
+        "LEFT JOIN ssh_account_map m ON m.account_id=a.id "
+        "WHERE a.protocol='ssh' AND a.status='active' AND a.expires_at IS NOT NULL "
         "AND expires_at <= ?", (now,)).fetchall()
     results = []
     for row in due:
         username = row["username"]; aid = row["id"]
-        rc, out, err = _run(_sudo(["usermod", "-L", username]))
+        linux_username = row["linux_username"] or username
+        rc, out, err = _run(_sudo(["usermod", "-L", linux_username]))
         if rc not in (0, 6):
             results.append({"username": username, "ok": False, "detail": err or out})
             continue

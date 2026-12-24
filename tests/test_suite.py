@@ -113,6 +113,52 @@ def test_share_link_without_domain_fails_clearly():
     finally:
         state.save(original)
 
+def test_ssh_mapping_commands_and_password_preservation():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import ssh_accounts as ssh, submenu_ssh
+    import contextlib, io
+    db = DB()
+    try:
+        db.conn.execute("INSERT INTO accounts(username,protocol,status,created_at,expires_at) VALUES(?, 'ssh','active','2020-01-01','2000-01-01T00:00:00Z')", ("MappingUser",))
+        account_id = db.conn.execute("SELECT id FROM accounts WHERE username='MappingUser'").fetchone()[0]
+        db.conn.execute("INSERT INTO ssh_account_map(account_id,linux_username,uid) VALUES(?,?,?)", (account_id,"mappeduser",1001))
+        db.conn.commit()
+        with patch.object(ssh.pwd, "getpwnam", return_value=SimpleNamespace(pw_uid=1001,pw_shell="/bin/bash",pw_dir="/home/mappeduser")) as lookup, \
+             patch.object(ssh, "_run", return_value=(0,"Account expires: never","")) as run:
+            info=ssh.account_info(db,"MappingUser")
+        assert lookup.call_args.args[0] == "mappeduser"
+        assert run.call_args.args[0][-1] == "mappeduser"
+        assert info["linux_username"] == "mappeduser"
+        calls=[]
+        with patch.object(ssh, "account_info", return_value={"linux_username":"mappeduser"}), \
+             patch.object(ssh, "_run", side_effect=lambda c, **kw: (calls.append(c) or (0,"",""))):
+            ssh.delete_ssh_account(db,"MappingUser")
+        assert calls[0][-1] == "mappeduser"
+        db.conn.execute("UPDATE accounts SET status='active', expires_at='2000-01-01T00:00:00Z' WHERE username='MappingUser'")
+        db.conn.commit(); calls.clear()
+        with patch.object(ssh, "_run", side_effect=lambda c, **kw: (calls.append(c) or (0,"",""))):
+            result=ssh.expire_due_accounts(db)
+        assert result[0]["ok"] and calls[0][-1] == "mappeduser"
+        for password in ("1234", " leading ", "   "):
+            with patch("builtins.input", return_value=password):
+                assert submenu_ssh._read_password() == password
+        with patch("builtins.input", return_value=""):
+            assert submenu_ssh._read_password() is None
+    finally:
+        db.close()
+
+def test_xray_cli_receipt_has_complete_endpoint_fields():
+    from stack.cli_xray import _receipt
+    rows = _receipt("vmess", "MixedUser", {
+        "credential": "uuid-example", "expires_at": "2027-01-01T00:00:00Z"
+    }, "vmess://base64link")
+    receipt = "\n".join(rows)
+    for field in ("Username", "Protocol", "Credential/UUID/password", "Xray ID",
+                  "Expires", "Server", "Port", "Path", "Transport", "TLS", "vmess://base64link"):
+        assert field in receipt, field
+
 def test_share_link():
     import base64
     from stack.xray_accounts import share_link
@@ -681,6 +727,8 @@ def main():
     run("config_validation", test_config_validation)
     run("config_domain_edit_sync", test_config_domain_edit_sync)
     run("share_link_without_domain", test_share_link_without_domain_fails_clearly)
+    run("ssh_mapping_and_password", test_ssh_mapping_commands_and_password_preservation)
+    run("xray_cli_receipt_fields", test_xray_cli_receipt_has_complete_endpoint_fields)
     run("share_link", test_share_link)
     run("vless_crud", test_vless_crud)
     run("multi_protocol_username", test_multi_protocol_username)

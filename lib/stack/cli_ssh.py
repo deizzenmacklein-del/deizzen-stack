@@ -26,7 +26,7 @@ def _ssh_receipt(info, link=None):
     snap=state.load(); host=snap.get("DOMAIN") or snap.get("PUBLIC_IP") or "—"
     exp, remaining=expiry_details(info["expires_at"])
     payload=f"CONNECT [host]:GET HTTP/1.1[crlf][Host]: [host_port][crlf][crlf]"
-    fields=[("Username", info["username"]),("Password",info.get("password") or "—"),("Expired On",f"{exp} ({remaining} days)"),("Bandwidth quota","Unlimited"),("Status","Active"),("IP Address",snap.get("PUBLIC_IP") or "—"),("Host",host),("SSH Port",snap.get("SSH_PORT","22")),("SSH-WS Port",snap.get("SSH_WS_PORT","80")),("Payload",payload),("Share / login command",link or f"ssh {info['username']}@{host}")]
+    fields=[("Username", info["username"]),("Password",info.get("password") or "—"),("Expired On",f"{exp} ({remaining} days)"),("Bandwidth quota","Unlimited"),("Status","Active"),("IP Address",snap.get("PUBLIC_IP") or "—"),("Host",host),("SSH Port",snap.get("SSH_PORT","22")),("SSH-WS Port",snap.get("SSH_WS_PORT","80")),("Payload",payload),("Share / login command",link or f"ssh {info.get('linux_username') or info['username']}@{host}")]
     return boxed_receipt("SSH ACCOUNT RECEIPT",fields)
 
 def _copy_prompt(link, enabled=False):
