@@ -69,24 +69,73 @@ EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 
 
 def _ask(label, env_name, flag_value, pattern, example):
-    value = flag_value or os.environ.get(env_name, "").strip()
-    while not value:
+    """Prompt for a value with validation and retry.
+
+    Priority: env var -> flag/default value -> interactive prompt (stdin tty or /dev/tty).
+    Invalid interactive input re-prompts up to 5 times instead of aborting.
+    """
+    if hasattr(pattern, "match"):
+        regex = pattern
+    else:
+        regex = re.compile(pattern)
+
+    def _valid(v):
+        return bool(v and regex.match(v.strip()))
+
+    def _normalize(v):
+        v = v.strip()
+        if "domain" in label.lower():
+            return v.lower()
+        return v
+
+    if env_name:
+        ev = os.environ.get(env_name)
+        if ev is not None and ev.strip() != "":
+            if not _valid(ev):
+                raise ValueError(
+                    f"Invalid {label.lower()} from {env_name}: {ev!r}; expected {example}")
+            return _normalize(ev)
+
+    if flag_value is not None and str(flag_value).strip() != "":
+        fv = str(flag_value).strip()
+        if not _valid(fv):
+            raise ValueError(
+                f"Invalid {label.lower()} {fv!r}; expected {example}")
+        return _normalize(fv)
+
+    inp = None
+    close_after = False
+    try:
         if sys.stdin.isatty():
-            value = input(f"{label}: ").strip()
+            inp = sys.stdin
         else:
             try:
-                with open("/dev/tty", "r", encoding="utf-8") as tty:
-                    print(f"{label}: ", end="", flush=True)
-                    value = tty.readline().strip()
+                inp = open("/dev/tty", "r", encoding="utf-8")
+                close_after = True
             except OSError:
-                raise ValueError(f"{label} required; use --{'domain' if label == 'Server domain' else 'email'} or {env_name}")
-            if not value:
-                raise ValueError(f"{label} required; use --{'domain' if label == 'Server domain' else 'email'} or {env_name}")
-    if not pattern.fullmatch(value):
-        raise ValueError(f"Invalid {label.lower()} {value!r}; expected {example}")
-    return value
+                raise ValueError(
+                    f"No interactive terminal for {label.lower()}; "
+                    f"pass --domain/--email or set {env_name or 'the matching env var'}")
 
+        for _ in range(5):
+            sys.stdout.write(f"  {label}: ")
+            sys.stdout.flush()
+            line = inp.readline()
+            if not line:
+                raise ValueError(
+                    f"No input for {label.lower()}; expected {example}")
+            v = line.strip()
+            if _valid(v):
+                return _normalize(v)
+            sys.stdout.write(
+                f"  Invalid {label.lower()} {v!r}; expected {example}\n")
+            sys.stdout.flush()
 
+        raise ValueError(
+            f"Too many invalid attempts for {label.lower()}; expected {example}")
+    finally:
+        if close_after and inp is not None:
+            inp.close()
 def preflight(args):
     problems = []
     if os.geteuid() != 0:
