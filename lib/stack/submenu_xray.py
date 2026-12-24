@@ -3,6 +3,8 @@ import sys
 from .db import DB
 from . import xray_accounts as xray
 from . import ui
+from .account_ux import boxed_receipt, expiry_details
+from .clipboard import copy_text
 
 CLEAR = "\033[2J\033[H"
 
@@ -85,8 +87,8 @@ def _create(protocol):
         username = input(f"  {ui.C}Username: {ui.R}").strip()
         if not username:
             return
-        days_s = input(f"  {ui.C}Days [30]: {ui.R}").strip()
-        days = int(days_s) if days_s else 30
+        days_s = input(f"  {ui.C}Expiry (days or YYYY-MM-DD) [30]: {ui.R}").strip()
+        days = days_s or "30"
         notes = input(f"  {ui.C}Notes (optional): {ui.R}").strip()
     except (KeyboardInterrupt, EOFError):
         print(); return
@@ -181,8 +183,8 @@ def _renew(protocol):
     try:
         username = input(f"  {ui.C}Username: {ui.R}").strip()
         if not username: return
-        days_s = input(f"  {ui.C}Add days [30]: {ui.R}").strip()
-        days = int(days_s) if days_s else 30
+        days_s = input(f"  {ui.C}Expiry (days or YYYY-MM-DD) [30]: {ui.R}").strip()
+        days = days_s or "30"
     except (KeyboardInterrupt, EOFError):
         print(); return
     except ValueError:
@@ -282,8 +284,8 @@ def _create(protocol):
         username = input(f"  {ui.C}Username: {ui.R}").strip()
         if not username:
             return
-        days_s = input(f"  {ui.C}Days [30]: {ui.R}").strip()
-        days = int(days_s) if days_s else 30
+        days_s = input(f"  {ui.C}Expiry (days or YYYY-MM-DD) [30]: {ui.R}").strip()
+        days = days_s or "30"
         notes = input(f"  {ui.C}Notes (optional): {ui.R}").strip()
     except (KeyboardInterrupt, EOFError):
         print(); return
@@ -389,8 +391,8 @@ def _create(protocol):
         username = input(f"  {ui.C}Username: {ui.R}").strip()
         if not username:
             return
-        days_s = input(f"  {ui.C}Days [30]: {ui.R}").strip()
-        days = int(days_s) if days_s else 30
+        days_s = input(f"  {ui.C}Expiry (days or YYYY-MM-DD) [30]: {ui.R}").strip()
+        days = days_s or "30"
         notes = input(f"  {ui.C}Notes (optional): {ui.R}").strip()
     except (KeyboardInterrupt, EOFError):
         print(); return
@@ -488,8 +490,8 @@ def _create(protocol):
         username = input(f"  {ui.C}Username: {ui.R}").strip()
         if not username:
             return
-        days_s = input(f"  {ui.C}Days [30]: {ui.R}").strip()
-        days = int(days_s) if days_s else 30
+        days_s = input(f"  {ui.C}Expiry (days or YYYY-MM-DD) [30]: {ui.R}").strip()
+        days = days_s or "30"
         notes = input(f"  {ui.C}Notes (optional): {ui.R}").strip()
     except (KeyboardInterrupt, EOFError):
         print(); return
@@ -516,6 +518,11 @@ def _create(protocol):
             lines.append(ui.row(f"{ui.C}{chunk}{ui.R}", w))
         lines.append(ui.box_bot(w))
         _print(lines)
+        exp, rem = expiry_details(info["expires_at"])
+        receipt=[("Username",username),("Protocol",protocol),("Credential/UUID/password",info["credential"]),("Xray ID",f"{username}@{protocol}"),("Expires",f"{exp} ({rem} days)"),("Server",link.split("@",1)[1].split(":",1)[0]),("Port",link.split(":",2)[2].split("?",1)[0]),("Path",f"/{protocol}"),("Transport","ws"),("TLS","tls")]
+        for receipt_line in boxed_receipt(f"{protocol.upper()} ACCOUNT RECEIPT",receipt,link=link): print(receipt_line)
+        _copy_choice=input("Press C + Enter to copy link (OSC52), Enter to skip").strip()
+        if _copy_choice.lower()=="c": copy_text(link); print("Copied to clipboard (if terminal supports OSC52). Fallback: cat /tmp/deizzen-last-copy.txt")
     except Exception as e:
         print(f"  {ui.L}❌ {e}{ui.R}")
     finally:
@@ -565,6 +572,10 @@ def _info(protocol):
                 lines.append(ui.row(f"{ui.C}{chunk}{ui.R}", w))
         lines.append(ui.box_bot(w))
         _print(lines)
+        if link:
+            choice=input("Press C + Enter to copy link (OSC52), Enter to skip").strip()
+            if choice.lower()=="c":
+                copy_text(link); print("Copied to clipboard (if terminal supports OSC52). Fallback: cat /tmp/deizzen-last-copy.txt")
     finally:
         db.close()
     _wait()

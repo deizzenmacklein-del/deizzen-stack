@@ -3,6 +3,8 @@ import sys
 from .db import DB
 from . import ssh_accounts as ssh
 from . import ui
+from .account_ux import boxed_receipt, expiry_details
+from .clipboard import copy_text
 
 CLEAR = "\033[2J\033[H"
 
@@ -70,8 +72,8 @@ def _create():
         username = input(f"  {ui.C}Username: {ui.R}").strip()
         if not username:
             return
-        days_s = input(f"  {ui.C}Days [30]: {ui.R}").strip()
-        days = int(days_s) if days_s else 30
+        days_s = input(f"  {ui.C}Expiry (days or YYYY-MM-DD) [30]: {ui.R}").strip()
+        days = days_s or "30"
         pw = input(f"  {ui.C}Password (blank = auto): {ui.R}").strip() or None
         notes = input(f"  {ui.C}Notes (optional): {ui.R}").strip()
     except (KeyboardInterrupt, EOFError):
@@ -91,8 +93,18 @@ def _create():
         lines.append(ui.kv("🔑", "Password", info["password"], w, 12, ui.V))
         lines.append(ui.kv("📅", "Expires", info["expires_at"], w, 12, ui.C))
         lines.append(ui.kv("🆔", "UID", str(info["uid"]), w, 12, ui.V))
-        lines.append(ui.box_bot(w))
-        _print(lines)
+        # Rich receipt below replaces the abbreviated legacy display.
+        _ssh_details = info
+        try:
+            snap = __import__("stack.state", fromlist=["load"]).load()
+            host = snap.get("DOMAIN") or snap.get("PUBLIC_IP") or "—"
+            exp, rem = expiry_details(info["expires_at"])
+            login = f"ssh {info.get('linux_username', info['username'])}@{host}"
+            for receipt_line in boxed_receipt("SSH ACCOUNT RECEIPT", [("Username",info["username"]),("Password",info["password"]),("Expired On",f"{exp} ({rem} days)"),("Bandwidth quota","Unlimited"),("Status","Active"),("IP Address",snap.get("PUBLIC_IP") or "—"),("Host",host),("SSH Port",snap.get("SSH_PORT","22")),("SSH-WS Port",snap.get("SSH_WS_PORT","80")),("Payload","CONNECT [host]:GET HTTP/1.1[crlf][Host]: [host_port][crlf][crlf]"),("Share/login command",login)]): print(receipt_line)
+            _copy_choice=input("Press C + Enter to copy link (OSC52), Enter to skip").strip()
+            if _copy_choice.lower()=="c":
+                copy_text(login); print("Copied to clipboard (if terminal supports OSC52). Fallback: cat /tmp/deizzen-last-copy.txt")
+        except (EOFError, KeyboardInterrupt): pass
     except Exception as e:
         print(f"  {ui.L}❌ {e}{ui.R}")
     finally:
@@ -151,6 +163,11 @@ def _info():
                     lines.append(ui.kv("•", k, str(info[k]), w, 15, ui.V))
             lines.append(ui.box_bot(w))
             _print(lines)
+            host = __import__("stack.state", fromlist=["load"]).load().get("DOMAIN") or "—"
+            link = f"ssh {info.get('linux_username') or username}@{host}"
+            choice = input("Press C + Enter to copy link (OSC52), Enter to skip").strip()
+            if choice.lower() == "c":
+                copy_text(link); print("Copied to clipboard (if terminal supports OSC52). Fallback: cat /tmp/deizzen-last-copy.txt")
     finally:
         db.close()
     _wait()
@@ -163,8 +180,8 @@ def _renew():
     try:
         username = input(f"  {ui.C}Username: {ui.R}").strip()
         if not username: return
-        days_s = input(f"  {ui.C}Add days [30]: {ui.R}").strip()
-        days = int(days_s) if days_s else 30
+        days_s = input(f"  {ui.C}Expiry (days or YYYY-MM-DD) [30]: {ui.R}").strip()
+        days = days_s or "30"
     except (KeyboardInterrupt, EOFError):
         print(); return
     except ValueError:

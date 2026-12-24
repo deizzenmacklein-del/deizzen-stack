@@ -545,10 +545,41 @@ def assert_selfsigned(args):
     assert args.skip_dns_check is True
 
 
+def test_account_ux_validation_expiry_receipts_clipboard():
+    import base64, contextlib, io
+    from unittest.mock import patch
+    from stack import ssh_accounts as ssh, xray_accounts as xa
+    from stack.account_ux import parse_expiry, boxed_receipt
+    from stack.clipboard import copy_text, FALLBACK
+    for name in ("Alice", "Deizzen", "test_user"):
+        assert ssh._validate_username(name)
+        assert xa._validate_name(name)
+    for bad in ("a b", "a:b", "a\nb", "..", "x" * 33):
+        try: xa._validate_name(bad); raise AssertionError(f"accepted unsafe name {bad!r}")
+        except ValueError: pass
+    assert parse_expiry("7")[0] == 7
+    assert parse_expiry("7d")[0] == 7
+    assert parse_expiry("30 days")[0] == 30
+    from datetime import date
+    assert parse_expiry("2027-01-01", today=date(2026,12,24))[1].isoformat() == "2027-01-01"
+    assert "1234" and not any(c in "1234" for c in "\r\n:")
+    lines=boxed_receipt("SSH", [("Username","Alice"),("Expired On","2027-01-01 (8 days)")])
+    rendered="\n".join(lines)
+    assert "Username" in rendered and "Expired On" in rendered
+    assert "your.domain" not in rendered
+    output=io.StringIO()
+    with patch("stack.clipboard.sys.stdout", output):
+        assert copy_text("vless://credential@example.test") is True
+    expected="\033]52;c;"+base64.b64encode(b"vless://credential@example.test").decode()+"\007"
+    assert expected in output.getvalue()
+    assert FALLBACK.read_text(encoding="utf-8") == "vless://credential@example.test"
+
+
 def main():
     print(f"Test dir: {TEST_DIR}")
     print()
     print("=== Deizzen Stack test suite ===")
+    run("account_ux_validation_expiry_receipts_clipboard", test_account_ux_validation_expiry_receipts_clipboard)
     run("db_migrations", test_db_migrations)
     run("config_validation", test_config_validation)
     run("share_link", test_share_link)

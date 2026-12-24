@@ -9,7 +9,7 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-USERNAME_RE = re.compile(r"^[a-z][a-z0-9_-]{2,31}$")
+USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 
 def _now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -34,10 +34,8 @@ def _sudo(cmd):
 def _validate_username(username):
     if not username:
         raise ValueError("username is required")
-    if not USERNAME_RE.match(username):
-        raise ValueError(
-            "username must start with a letter and contain only "
-            "lowercase letters, digits, hyphens, or underscores (3-32 chars)")
+    if len(username) > 32 or not USERNAME_RE.fullmatch(username) or username in (".", ".."):
+        raise ValueError("username must be 1-32 characters using letters, digits, dot, underscore, or hyphen; spaces, colon, and newline are not allowed")
     try:
         pwd.getpwnam(username)
         raise ValueError(f"user '{username}' already exists on the system")
@@ -244,73 +242,44 @@ def account_info(db, username):
     return info
 
 def create_ssh_account(db, username, days=30, password=None, notes=""):
+    from .account_ux import parse_expiry
     _validate_username(username)
-    if days is None or days < 1:
-        raise ValueError("days must be >= 1")
-
-    existing = db.conn.execute(
-        "SELECT id, status FROM accounts WHERE username=? AND protocol='ssh'",
-        (username,)).fetchone()
+    days, expdate = parse_expiry(days)
+    existing = db.conn.execute("SELECT id, status FROM accounts WHERE username=? AND protocol='ssh'", (username,)).fetchone()
     if existing and existing["status"] != "deleted":
         raise ValueError(f"SSH account '{username}' already exists in DB")
-
-    expires_dt = datetime.now(timezone.utc) + timedelta(days=days)
-    expires_at = expires_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-    expires_date = expires_dt.strftime("%Y-%m-%d")
-
-    if password is None:
-        password = _generate_password()
-    if len(password) < 6:
-        raise ValueError("password must be at least 6 chars")
-
-    rc, out, err = _run(_sudo(["useradd", "-m", "-s", "/bin/bash", username]))
-    if rc != 0:
-        raise RuntimeError(f"useradd failed: {err or out}")
-
-    rc, out, err = _run(_sudo(["chpasswd"]), input_text=f"{username}:{password}\n")
-    if rc != 0:
-        _run(_sudo(["userdel", "-r", username]))
-        raise RuntimeError(f"chpasswd failed: {err or out}")
-
-    rc, out, err = _run(_sudo(["chage", "-E", expires_date, username]))
-    if rc != 0:
-        _run(_sudo(["userdel", "-r", username]))
-        raise RuntimeError(f"chage failed: {err or out}")
-
+    if password is None: password = _generate_password()
+    if not password or any(c in password for c in "\r\n:"):
+        raise ValueError("password must be non-empty and must not contain colon or newline")
+    expires_at = datetime.combine(expdate, datetime.min.time(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    linux_username = username
+    rc, out, err = _run(_sudo(["useradd", "-m", "-s", "/bin/bash", linux_username]))
+    if rc != 0 and username != username.lower():
+        linux_username = username.lower()
+        if linux_username in (".", "..") or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,31}", linux_username):
+            raise RuntimeError(f"useradd failed: {err or out}")
+        rc, out, err = _run(_sudo(["useradd", "-m", "-s", "/bin/bash", linux_username]))
+        if rc == 0: print(f"Linux account created as {linux_username}; SSH login must use {linux_username}")
+    if rc != 0: raise RuntimeError(f"useradd failed: {err or out}")
+    def rollback(): _run(_sudo(["userdel", "-r", linux_username]))
+    rc, out, err = _run(_sudo(["chpasswd"]), input_text=f"{linux_username}:{password}\n")
+    if rc != 0: rollback(); raise RuntimeError(f"chpasswd failed: {err or out}")
+    rc, out, err = _run(_sudo(["chage", "-E", expdate.isoformat(), linux_username]))
+    if rc != 0: rollback(); raise RuntimeError(f"chage failed: {err or out}")
     group = _detect_sshd_group()
-    if group:
-        _run(_sudo(["usermod", "-aG", group, username]))
-
-    try:
-        uid = pwd.getpwnam(username).pw_uid
-    except KeyError:
-        _run(_sudo(["userdel", "-r", username]))
-        raise RuntimeError(f"user {username} created but pwd lookup failed")
-
+    if group: _run(_sudo(["usermod", "-aG", group, linux_username]))
+    try: uid = pwd.getpwnam(linux_username).pw_uid
+    except KeyError: rollback(); raise RuntimeError(f"user {linux_username} created but pwd lookup failed")
     if existing:
-        account_id = existing["id"]
-        db.conn.execute(
-            "UPDATE accounts SET status='active', created_at=?, expires_at=?, notes=? WHERE id=?",
-            (_now(), expires_at, notes or None, account_id))
-        db.conn.execute(
-            "UPDATE ssh_account_map SET uid=? WHERE account_id=?",
-            (uid, account_id))
+        aid = existing["id"]
+        db.conn.execute("UPDATE accounts SET status='active', created_at=?, expires_at=?, notes=? WHERE id=?", (_now(), expires_at, notes or None, aid))
+        db.conn.execute("UPDATE ssh_account_map SET linux_username=?, uid=? WHERE account_id=?", (linux_username, uid, aid))
     else:
-        db.conn.execute(
-            "INSERT INTO accounts (username, protocol, status, created_at, expires_at, notes) "
-            "VALUES (?, 'ssh', 'active', ?, ?, ?)",
-            (username, _now(), expires_at, notes or None))
-        aid = db.conn.execute(
-            "SELECT id FROM accounts WHERE username=? AND protocol='ssh'",
-            (username,)).fetchone()[0]
-        db.conn.execute(
-            "INSERT INTO ssh_account_map (account_id, linux_username, uid) VALUES (?,?,?)",
-            (aid, username, uid))
-    db.conn.commit()
-    db.log_operation("cli", "ssh.create", username, "ok",
-                     f"days={days} expires_at={expires_at}")
-    return {"username": username, "password": password,
-            "expires_at": expires_at, "expires_date": expires_date, "uid": uid}
+        db.conn.execute("INSERT INTO accounts (username, protocol, status, created_at, expires_at, notes) VALUES (?, 'ssh', 'active', ?, ?, ?)", (username, _now(), expires_at, notes or None))
+        aid = db.conn.execute("SELECT id FROM accounts WHERE username=? AND protocol='ssh'", (username,)).fetchone()[0]
+        db.conn.execute("INSERT INTO ssh_account_map (account_id, linux_username, uid) VALUES (?,?,?)", (aid, linux_username, uid))
+    db.conn.commit(); db.log_operation("cli", "ssh.create", username, "ok", f"days={days} expires_at={expires_at}")
+    return {"username":username,"linux_username":linux_username,"password":password,"expires_at":expires_at,"expires_date":expdate.isoformat(),"uid":uid}
 
 def delete_ssh_account(db, username, keep_home=False):
     info = account_info(db, username)
@@ -367,25 +336,18 @@ def expire_due_accounts(db):
     return results
 
 def renew_ssh_account(db, username, days=30):
-    info = account_info(db, username)
-    if not info:
-        raise ValueError(f"SSH account '{username}' not found in DB")
-    if info["status"] == "deleted":
-        raise ValueError(f"cannot renew deleted account '{username}'")
-    expires_dt = datetime.now(timezone.utc) + timedelta(days=days)
-    expires_at = expires_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-    expires_date = expires_dt.strftime("%Y-%m-%d")
-    rc, out, err = _run(_sudo(["chage", "-E", expires_date, username]))
-    if rc != 0:
-        raise RuntimeError(f"chage failed: {err or out}")
-    _run(_sudo(["usermod", "-U", username]))
-    db.conn.execute(
-        "UPDATE accounts SET expires_at=?, status='active' WHERE username=? AND protocol='ssh'",
-        (expires_at, username))
-    db.conn.commit()
-    db.log_operation("cli", "ssh.renew", username, "ok",
-                     f"days={days} expires_at={expires_at}")
-    return {"username": username, "expires_at": expires_at, "expires_date": expires_date}
+    from .account_ux import parse_expiry
+    info=account_info(db, username)
+    if not info: raise ValueError(f"SSH account '{username}' not found in DB")
+    if info["status"] == "deleted": raise ValueError(f"cannot renew deleted account '{username}'")
+    days, expdate=parse_expiry(days); expires_at=datetime.combine(expdate, datetime.min.time(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    linux=info.get("linux_username") or username
+    rc,out,err=_run(_sudo(["chage","-E",expdate.isoformat(),linux]))
+    if rc: raise RuntimeError(f"chage failed: {err or out}")
+    _run(_sudo(["usermod","-U",linux]))
+    db.conn.execute("UPDATE accounts SET expires_at=?, status='active' WHERE username=? AND protocol='ssh'",(expires_at,username)); db.conn.commit()
+    db.log_operation("cli","ssh.renew",username,"ok",f"days={days} expires_at={expires_at}")
+    return {"username":username,"expires_at":expires_at,"expires_date":expdate.isoformat()}
 
 
 def _store_ssh_password(db, username, password):

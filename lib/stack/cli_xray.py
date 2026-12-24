@@ -2,6 +2,8 @@
 import argparse
 from .db import DB
 from . import xray_accounts as xray
+from .account_ux import boxed_receipt, expiry_details
+from .clipboard import copy_text
 
 PROTOS = ("vless", "vmess", "trojan")
 
@@ -107,8 +109,9 @@ def dispatch(argv):
     if subcmd == "create":
         p = argparse.ArgumentParser(prog=f"menu {proto} create")
         p.add_argument("username")
-        p.add_argument("--days", type=int, default=30)
+        p.add_argument("--days", default="30")
         p.add_argument("--notes", default="")
+        p.add_argument("--copy", action="store_true")
         return _do_create(proto, p.parse_args(rest))
     if subcmd == "list":
         p = argparse.ArgumentParser(prog=f"menu {proto} list")
@@ -117,11 +120,12 @@ def dispatch(argv):
     if subcmd == "info":
         p = argparse.ArgumentParser(prog=f"menu {proto} info")
         p.add_argument("username")
+        p.add_argument("--copy", action="store_true")
         return _do_info(proto, p.parse_args(rest))
     if subcmd == "renew":
         p = argparse.ArgumentParser(prog=f"menu {proto} renew")
         p.add_argument("username")
-        p.add_argument("--days", type=int, default=30)
+        p.add_argument("--days", default="30")
         return _do_renew(proto, p.parse_args(rest))
     if subcmd == "delete":
         p = argparse.ArgumentParser(prog=f"menu {proto} delete")
@@ -134,44 +138,36 @@ def dispatch(argv):
 
 # --- Phase 2d.1: share-link-aware overrides ---
 
-def _do_create(proto, a):
-    db = DB()
-    try:
-        info = xray.create_xray_account(
-            db, proto, a.username, days=a.days, notes=a.notes or "")
-        link = xray.share_link(proto, a.username, info["credential"])
-        print(f"✅ {proto.upper()} account created")
-        print(f"  username   : {info['username']}")
-        print(f"  credential : {info['credential']}")
-        print(f"  xray_id    : {a.username}@{proto}")
-        print(f"  expires    : {info['expires_at']}")
-        print()
-        print("  share_link :")
-        print(f"  {link}")
-        return 0
-    except Exception as e:
-        print(f"❌ {e}"); return 1
-    finally:
-        db.close()
+def _receipt(proto, name, info, link):
+    exp, left=expiry_details(info["expires_at"])
+    host=link.split("@",1)[1].split(":",1)[0] if "@" in link else "—"
+    port=link.split(":",2)[2].split("?",1)[0] if ":" in link else "—"
+    fields=[("Username",name),("Protocol",proto),("Credential/UUID/password",info.get("credential") or "—"),("Xray ID",f"{name}@{proto}"),("Expires",f"{exp} ({left} days)"),("Server",host),("Port",port),("Path",f"/{proto}"),("Transport","ws"),("TLS","tls")]
+    return boxed_receipt(f"{proto.upper()} ACCOUNT RECEIPT",fields,link=link)
 
-def _do_info(proto, a):
-    db = DB()
+def _copy_prompt(link, enabled=False):
+    if enabled: copy_text(link); print("Copied to clipboard (if terminal supports OSC52). Fallback: cat /tmp/deizzen-last-copy.txt"); return
+    try: choice=input("Press C + Enter to copy link (OSC52), Enter to skip").strip()
+    except (EOFError,KeyboardInterrupt): return
+    if choice.lower()=="c": copy_text(link); print("Copied to clipboard (if terminal supports OSC52). Fallback: cat /tmp/deizzen-last-copy.txt")
+
+def _do_create(proto,a):
+    db=DB()
     try:
-        info = xray.account_info(db, proto, a.username)
-        if not info:
-            print(f"❌ account '{a.username}' not found for {proto}"); return 1
-        for k in ("username", "protocol", "status", "created_at",
-                  "expires_at", "notes", "credential", "in_xray_config"):
-            if k in info and info[k] is not None:
-                print(f"  {k:<16}: {info[k]}")
-        print(f"  {'xray_id':<16}: {a.username}@{proto}")
-        if info.get("credential"):
-            try:
-                link = xray.share_link(proto, a.username, info["credential"])
-                print(f"  {'share_link':<16}:")
-                print(f"    {link}")
-            except Exception as e:
-                print(f"  {'share_link':<16}: (error: {e})")
+        info=xray.create_xray_account(db,proto,a.username,days=a.days,notes=a.notes or "")
+        link=xray.share_link(proto,a.username,info["credential"])
+        for line in _receipt(proto,a.username,info,link): print(line)
+        _copy_prompt(link,getattr(a,"copy",False)); return 0
+    except Exception as e: print(f"❌ {e}"); return 1
+    finally: db.close()
+
+def _do_info(proto,a):
+    db=DB()
+    try:
+        info=xray.account_info(db,proto,a.username)
+        if not info: print(f"❌ account '{a.username}' not found for {proto}"); return 1
+        link=xray.share_link(proto,a.username,info["credential"]) if info.get("credential") else ""
+        for line in _receipt(proto,a.username,info,link): print(line)
+        if link: _copy_prompt(link,getattr(a,"copy",False))
         return 0
-    finally:
-        db.close()
+    finally: db.close()

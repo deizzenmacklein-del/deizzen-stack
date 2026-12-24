@@ -68,12 +68,9 @@ def _make_credential(protocol):
     return secrets.token_hex(16)
 
 def _validate_name(name):
-    if not name or not name[0].isalpha():
-        raise ValueError("name must start with a letter")
-    if not (3 <= len(name) <= 32):
-        raise ValueError("name must be 3-32 chars")
-    if not all(c.isalnum() or c in "_-" for c in name):
-        raise ValueError("name may only contain letters, digits, - and _")
+    import re
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}", name) or name in (".", ".."):
+        raise ValueError("name must be 1-32 characters using letters, digits, dot, underscore, or hyphen; spaces, colon, and newline are not allowed")
     return True
 
 def _client_entry(protocol, name, credential):
@@ -86,8 +83,8 @@ def create_xray_account(db, protocol, name, days=30, notes=""):
     if protocol not in PROTOCOLS:
         raise ValueError(f"unsupported protocol: {protocol}")
     _validate_name(name)
-    if days is None or days < 1:
-        raise ValueError("days must be >= 1")
+    from .account_ux import parse_expiry
+    days, expiry_date = parse_expiry(days)
 
     existing = db.conn.execute(
         "SELECT id FROM accounts WHERE username=?", (name,)).fetchone()
@@ -116,7 +113,7 @@ def create_xray_account(db, protocol, name, days=30, notes=""):
         _save_config(cfg, cfg_path)
         raise RuntimeError(f"xray config validation failed: {msg}")
 
-    expires_dt = datetime.now(timezone.utc) + timedelta(days=days)
+    expires_dt = datetime.combine(expiry_date, datetime.min.time(), timezone.utc)
     expires_at = expires_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     db.conn.execute(
@@ -173,6 +170,8 @@ def account_info(db, protocol, name):
     return info
 
 def renew_xray_account(db, protocol, name, days=30):
+    from .account_ux import parse_expiry
+    days, expiry_date = parse_expiry(days)
     row = db.conn.execute(
         "SELECT a.*, pc.credential FROM accounts a "
         "LEFT JOIN protocol_credentials pc ON a.id = pc.account_id "
@@ -199,7 +198,7 @@ def renew_xray_account(db, protocol, name, days=30):
             if not ok:
                 raise RuntimeError(f"xray config validation failed: {msg}")
 
-    expires_dt = datetime.now(timezone.utc) + timedelta(days=days)
+    expires_dt = datetime.combine(expiry_date, datetime.min.time(), timezone.utc)
     expires_at = expires_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     db.conn.execute(
         "UPDATE accounts SET expires_at=?, status='active' WHERE id=?",
@@ -278,8 +277,8 @@ def create_xray_account(db, protocol, name, days=30, notes=""):
     if protocol not in PROTOCOLS:
         raise ValueError(f"unsupported protocol: {protocol}")
     _validate_name(name)
-    if days is None or days < 1:
-        raise ValueError("days must be >= 1")
+    from .account_ux import parse_expiry
+    days, expiry_date = parse_expiry(days)
 
     existing = db.conn.execute(
         "SELECT id, status FROM accounts WHERE username=? AND protocol=?",
@@ -310,7 +309,7 @@ def create_xray_account(db, protocol, name, days=30, notes=""):
         _save_config(cfg, cfg_path)
         raise RuntimeError(f"xray config validation failed: {msg}")
 
-    expires_dt = datetime.now(timezone.utc) + timedelta(days=days)
+    expires_dt = datetime.combine(expiry_date, datetime.min.time(), timezone.utc)
     expires_at = expires_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     if existing:
