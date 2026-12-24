@@ -77,7 +77,7 @@ def dispatch(argv):
     pv.set_defaults(func=_cmd_set_verbs)
 
     ph = sub.add_parser("set-hosts")
-    ph.add_argument("hosts", help="comma-separated, e.g. login.skytrix.co.ke")
+    ph.add_argument("hosts", help="comma-separated hostnames")
     ph.set_defaults(func=_cmd_set_hosts)
 
     sub.add_parser("clear").set_defaults(func=_cmd_clear)

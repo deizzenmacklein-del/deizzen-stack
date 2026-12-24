@@ -51,6 +51,16 @@ def validate(key, value):
             raise ValueError(f"port must be 1..65535, got {n}")
     return v
 
+def _save_config(data, original_domain):
+    new_domain = data.get("DOMAIN", "")
+    if new_domain != original_domain:
+        from types import SimpleNamespace
+        from . import domain_ui
+        if domain_ui._cmd_set(SimpleNamespace(domain=new_domain)):
+            return False
+    state.save(data)
+    return True
+
 def _cmd_show(a):
     data = state.load()
     if not data:
@@ -78,6 +88,10 @@ def _cmd_set(a):
         v = validate(a.key, a.value)
     except ValueError as e:
         print(f"❌ {e}"); return 1
+    if a.key == "DOMAIN":
+        from types import SimpleNamespace
+        from . import domain_ui
+        return domain_ui._cmd_set(SimpleNamespace(domain=v))
     data = state.load()
     old = data.get(a.key)
     data[a.key] = v
@@ -98,6 +112,7 @@ def _cmd_set(a):
 
 def _cmd_edit(a):
     data = state.load()
+    original_domain = data.get("DOMAIN", "")
     print("  Interactive edit — press Enter to keep current value")
     print()
     for key in sorted(KEY_DOCS.keys()):
@@ -114,7 +129,8 @@ def _cmd_edit(a):
             print(f"    ✓ set to {v}")
         except ValueError as e:
             print(f"    ❌ {e} — skipped")
-    state.save(data)
+    if not _save_config(data, original_domain):
+        return 1
     print()
     print(f"✅ saved {state.conf_path()}")
     return 0
@@ -201,13 +217,15 @@ def _set_one():
         key = input(f"  {ui.C}Key: {ui.R}").strip().upper()
         if not key: return
         data = state.load()
+        original_domain = data.get("DOMAIN", "")
         cur = data.get(key, "")
         raw = input(f"  {ui.C}Value [{cur}]: {ui.R}").strip()
         if not raw:
             print(f"  {ui.L}unchanged{ui.R}"); _wait(); return
         v = validate(key, raw)
         data[key] = v
-        state.save(data)
+        if not _save_config(data, original_domain):
+            _wait(); return
         print(f"  {ui.G}✅ {key} = {v}{ui.R}")
     except ValueError as e:
         print(f"  {ui.L}❌ {e}{ui.R}")
@@ -221,6 +239,7 @@ def _edit_all():
     print(f"  {ui.L}Press Enter to keep the current value{ui.R}")
     print()
     data = state.load()
+    original_domain = data.get("DOMAIN", "")
     changed = 0
     for key in sorted(KEY_DOCS.keys()):
         cur = data.get(key, "")
@@ -237,7 +256,8 @@ def _edit_all():
             print(f"    {ui.G}✓ set to {v}{ui.R}")
         except ValueError as e:
             print(f"    {ui.L}❌ {e} — skipped{ui.R}")
-    state.save(data)
+    if not _save_config(data, original_domain):
+        _wait(); return
     print()
     print(f"  {ui.G}✅ saved ({changed} change{'s' if changed != 1 else ''}) → {state.conf_path()}{ui.R}")
     _wait()

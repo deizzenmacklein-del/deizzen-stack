@@ -346,11 +346,10 @@ def share_link(protocol, username, credential, host=None, port=443):
     if protocol not in PROTOCOLS:
         raise ValueError(f"unsupported protocol: {protocol}")
     if host is None:
-        try:
-            from .state import load
-            host = load().get("DOMAIN") or "your.domain"
-        except Exception:
-            host = "your.domain"
+        from .state import load
+        host = (load().get("DOMAIN") or "").strip()
+        if not host:
+            raise ValueError("DOMAIN is not configured in stack.conf; set it with 'menu config set DOMAIN <hostname>'")
     try:
         cfg = _load_config()
         inb = _find_inbound(cfg, protocol)

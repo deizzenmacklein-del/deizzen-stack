@@ -81,6 +81,38 @@ def test_config_validation():
         except ValueError:
             pass
 
+def test_config_domain_edit_sync():
+    from unittest.mock import patch
+    from stack import config_ui, domain_ui
+    data = {"DOMAIN": "new.test", "EMAIL": "ops@new.test"}
+    with patch.object(domain_ui, "_cmd_set", return_value=0) as domain_set, \
+         patch.object(config_ui.state, "save") as save:
+        assert config_ui._save_config(data, "old.test") is True
+        domain_set.assert_called_once()
+        assert domain_set.call_args.args[0].domain == "new.test"
+        save.assert_called_once_with(data)
+    with patch.object(domain_ui, "_cmd_set", return_value=1), \
+         patch.object(config_ui.state, "save") as save:
+        assert config_ui._save_config(data, "old.test") is False
+        save.assert_not_called()
+
+def test_share_link_without_domain_fails_clearly():
+    from stack import state
+    from stack.xray_accounts import share_link
+    original = state.load()
+    try:
+        config = dict(original)
+        config.pop("DOMAIN", None)
+        state.save(config)
+        try:
+            share_link("vless", "alice", "00000000-0000-0000-0000-000000000000")
+            raise AssertionError("missing DOMAIN must not produce a share link")
+        except ValueError as exc:
+            assert "DOMAIN is not configured" in str(exc)
+            assert "your.domain" not in str(exc)
+    finally:
+        state.save(original)
+
 def test_share_link():
     import base64
     from stack.xray_accounts import share_link
@@ -647,6 +679,8 @@ def main():
     run("account_ux_validation_expiry_receipts_clipboard", test_account_ux_validation_expiry_receipts_clipboard)
     run("db_migrations", test_db_migrations)
     run("config_validation", test_config_validation)
+    run("config_domain_edit_sync", test_config_domain_edit_sync)
+    run("share_link_without_domain", test_share_link_without_domain_fails_clearly)
     run("share_link", test_share_link)
     run("vless_crud", test_vless_crud)
     run("multi_protocol_username", test_multi_protocol_username)

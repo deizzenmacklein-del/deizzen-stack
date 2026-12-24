@@ -71,12 +71,13 @@ def _cmd_set(a):
     else:
         print(f"  DNS: {new} → {ip}")
     data = state.load()
+    original = dict(data)
     data["DOMAIN"] = new
     state.save(data)
     print(f"  ✅ stack.conf: DOMAIN {old or '(unset)'} → {new}")
-    # try to regenerate nginx site if parent dir exists and we have sudo/root
     nginx_site = Path("/etc/nginx/sites-available/deizzen-stack.conf")
     if nginx_site.parent.is_dir():
+        prior_site = nginx_site.read_bytes() if nginx_site.exists() else None
         try:
             from .installer import write_nginx_conf
             args = argparse.Namespace(
@@ -86,15 +87,26 @@ def _cmd_set(a):
                 trojan_port=int(data.get("TROJAN_PORT", 10003)),
             )
             write_nginx_conf(args)
-            print(f"  ✅ nginx site rewritten for {new}")
-            rc, _, _ = _run(["nginx", "-t"])
-            if rc == 0:
-                _run(["systemctl", "reload", "nginx"])
-                print(f"  ✅ nginx reloaded")
-            else:
-                print(f"  ⚠ nginx -t failed — check the new site file")
+            rc, _, err = _run(["nginx", "-t"])
+            if rc != 0:
+                raise RuntimeError(f"nginx -t failed: {err}")
+            rc, _, err = _run(["systemctl", "reload", "nginx"])
+            if rc != 0:
+                raise RuntimeError(f"nginx reload failed: {err}")
+            print(f"  ✅ nginx site validated and reloaded for {new}")
         except Exception as e:
-            print(f"  ⚠ could not regenerate nginx site: {e}")
+            state.save(original)
+            try:
+                if prior_site is None:
+                    nginx_site.unlink(missing_ok=True)
+                else:
+                    nginx_site.write_bytes(prior_site)
+                if _run(["nginx", "-t"])[0] == 0:
+                    _run(["systemctl", "reload", "nginx"])
+            except Exception:
+                pass
+            print(f"  ❌ domain change rolled back; could not update Nginx: {e}")
+            return 1
     else:
         print(f"  ⚠ nginx sites dir not present — running outside a VPS?")
     print()

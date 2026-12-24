@@ -814,8 +814,8 @@ def main():
             args.domain = _ask("Server domain", "DEIZZEN_DOMAIN", args.domain or "vps.local", DOMAIN_RE, "a valid hostname such as vps.local")
             args.email = args.email or os.environ.get("DEIZZEN_EMAIL", "test@example.invalid")
         else:
-            args.domain = _ask("Server domain", "DEIZZEN_DOMAIN", args.domain, DOMAIN_RE, "a valid hostname such as vpn.example.com")
-            args.email = _ask("Email for Let's Encrypt", "DEIZZEN_EMAIL", args.email, EMAIL_RE, "name@example.com")
+            args.domain = _ask("Server domain", "DEIZZEN_DOMAIN", args.domain, DOMAIN_RE, "a valid hostname (for example, a public DNS name)")
+            args.email = _ask("Email for Let's Encrypt", "DEIZZEN_EMAIL", args.email, EMAIL_RE, "a valid email address")
     except (ValueError, EOFError) as exc:
         fail(str(exc))
         return 1
