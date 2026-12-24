@@ -18,11 +18,15 @@ Installs and manages:
 
 ## Install
 
-Fresh Ubuntu 22.04 or 24.04 VPS, root access, DNS A record pointing at the VPS.
+Fresh Ubuntu 22.04 or 24.04 VPS and root access. Production installs require a domain with DNS A record pointing at the VPS.
 
     curl -fsSL https://raw.githubusercontent.com/deizzenmacklein-del/deizzen-stack/main/install.sh | sudo bash
 
-The installer prompts for **Server domain** and **Email for Let's Encrypt**. To run non-interactively, pass `--domain your.domain --email you@example.com` (or set `DEIZZEN_DOMAIN` and `DEIZZEN_EMAIL`). Ensure DNS points to the VPS first.
+The normal installer prompts for **Server domain** and **Email for Let's Encrypt**. To run non-interactively, pass `--domain your.domain --email you@example.com` (or set `DEIZZEN_DOMAIN` and `DEIZZEN_EMAIL`). Ensure DNS points to the VPS first.
+
+For a no-public-domain test install, use `sudo bash install.sh --self-signed --domain vps.local` (email is optional in this mode; default test domain is `vps.local`). This creates a local self-signed TLS certificate and skips DNS/Certbot. **Test certificate only:** clients must enable `allowInsecure` / skip TLS certificate verification; do not use that setting with production certificates. Use a real domain and normal Certbot install for production.
+
+Run the end-to-end tunnel test with `sudo menu selftest --protocol all`; add `--insecure` only for a self-signed test install. `menu selftest --protocol all --insecure --json` emits structured results. Each selected protocol passes only if the local WS route upgrades, the temporary Xray client can fetch an internet IP through SOCKS, and that egress IP matches the VPS public IP (or, if public-IP detection is unavailable, differs from the host interface address and is public). Service/port, WS, SSH-HTTP, or tunnel failures produce `FAIL` and exit code 1; a complete pass exits 0.
 
 Port 80 is dedicated to `deizzen-ssh-http`; conflicting nginx `listen 80` sites are disabled before certificate issuance. Regular files are preserved with a `.disabled-by-deizzen-<timestamp>` suffix (files from `sites-enabled` are moved into `/etc/nginx/deizzen-disabled/` so nginx does not still load them); conflicting symlinks are unlinked. To restore a saved regular vhost, move it back to its original name/location in `sites-enabled` or `conf.d`, validate with `sudo nginx -t`, then restart nginx. Revisit port-80 ownership before restoring.
 

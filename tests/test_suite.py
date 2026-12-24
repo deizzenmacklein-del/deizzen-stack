@@ -424,6 +424,127 @@ def test_payload_header_parsing():
     assert payload == b"SSH-2.0-client"
 
 
+def test_selftest_public_ip_parse_and_fallback():
+    from unittest.mock import patch
+    from stack import selftest
+    with patch.object(selftest, "_command", return_value=(0, "203.0.113.9\n", "")):
+        assert selftest._public_ipv4() == ("203.0.113.9", "public")
+    with patch.object(selftest, "_command", side_effect=[(1, "", "offline"), (0, "127.0.0.1 10.0.0.2\n", "")]):
+        assert selftest._public_ipv4() == ("127.0.0.1", "host")
+
+
+def test_selftest_protocol_configs():
+    from stack import selftest
+    vless = selftest._protocol_config("vless", "vpn.example.test", "uuid-v", "default@vpn.example.test", 10808, False)
+    vmess = selftest._protocol_config("vmess", "vpn.example.test", "uuid-m", "default@vpn.example.test", 10809, False)
+    trojan = selftest._protocol_config("trojan", "vpn.example.test", "secret-t", "default@vpn.example.test", 10810, True)
+    assert vless["outbounds"][0]["settings"]["vnext"][0]["users"][0]["encryption"] == "none"
+    assert vless["outbounds"][0]["settings"]["vnext"][0]["users"][0]["flow"] == ""
+    assert vmess["outbounds"][0]["settings"]["vnext"][0]["users"][0]["alterId"] == 0
+    assert trojan["outbounds"][0]["settings"]["servers"][0]["password"] == "secret-t"
+    stream = trojan["outbounds"][0]["streamSettings"]
+    assert stream["wsSettings"]["path"] == "/trojan-ws"
+    assert stream["wsSettings"]["headers"]["Host"] == "vpn.example.test"
+    assert stream["tlsSettings"]["allowInsecure"] is True
+
+
+def test_selftest_websocket_local_resolve():
+    from unittest.mock import patch
+    from stack import selftest
+    with patch.object(selftest, "_command", return_value=(124, "HTTP/1.1 101 Switching Protocols\\r\\n\\r\\n", "timeout")) as command:
+        result = selftest._test_websocket("vps.local", "/trojan-ws", True)
+    assert result["passed"]
+    args = command.call_args.args[0]
+    assert "--resolve" in args and "vps.local:443:127.0.0.1" in args and "-k" in args
+
+
+def test_selftest_protocol_success_mocked():
+    import tempfile
+    from unittest.mock import Mock, patch
+    from stack import selftest
+    tmp = Path(tempfile.mkdtemp(prefix="selftest-fixture-"))
+    (tmp / "credentials").mkdir()
+    (tmp / "credentials" / "vless.txt").write_text("uuid-for-test\n")
+    xcfg = tmp / "xray.json"
+    xcfg.write_text(json.dumps({"inbounds": [{"protocol": "vless", "settings": {"clients": [{"id": "uuid-for-test", "email": "default@vpn.example.test"}]}}]}))
+    proc = Mock()
+    proc.poll.return_value = None
+    with patch.object(selftest, "ETC", tmp), patch.object(selftest, "XRAY_CONFIG", xcfg), \
+         patch.object(selftest.subprocess, "Popen", return_value=proc) as popen, \
+         patch.object(selftest, "_wait_for_port", return_value=(True, "")), \
+         patch.object(selftest, "_tunneled_ip", return_value=("198.51.100.22", "")):
+        result = selftest._run_protocol("vless", "vpn.example.test", "198.51.100.22", "public", False, 8)
+        assert result["passed"] and result["ip"] == "198.51.100.22"
+        proc.terminate.assert_called_once()
+        assert "client.json" in popen.call_args.args[0][-1]
+
+
+def test_selftest_fails_if_services_and_ports_down():
+    from unittest.mock import patch
+    from stack import selftest
+    with patch.object(selftest, "_read_domain", return_value="vpn.example.test"), \
+         patch.object(selftest, "_public_ipv4", return_value=("198.51.100.1", "public")), \
+         patch.object(selftest, "_active_service", return_value=False), \
+         patch.object(selftest, "_port_open", return_value=False):
+        result = selftest.run_selftest(protocols=("vless",), quiet=True)
+    assert not result["passed"]
+    assert not result["protocols"]["vless"]["passed"]
+    assert "inactive services" in result["protocols"]["vless"]["detail"]
+
+
+def test_selftest_cli_exit_code():
+    import contextlib, io
+    from unittest.mock import patch
+    from stack import selftest
+    with patch.object(selftest, "run_selftest", return_value={"passed": False, "protocols": {}}), \
+         contextlib.redirect_stdout(io.StringIO()):
+        assert selftest.cli(["--protocol", "all", "--json"]) == 1
+    with patch.object(selftest, "run_selftest", return_value={"passed": True, "protocols": {}}), \
+         contextlib.redirect_stdout(io.StringIO()):
+        assert selftest.cli(["--protocol", "all"]) == 0
+
+
+def test_installer_self_signed_mode_without_email():
+    import contextlib, io
+    from unittest.mock import patch
+    import installer
+    names = ["setup_dirs", "ensure_users", "copy_repo", "install_menu_launcher",
+             "write_stack_conf", "write_xray_config", "write_xray_unit", "start_xray_and_verify",
+             "create_self_signed_certificate", "write_nginx_conf", "start_nginx_and_verify",
+             "write_ssh_http_unit", "start_ssh_http_and_verify", "write_renewal_hooks",
+             "write_expiry_units", "write_bandwidth_units", "configure_ufw_safely"]
+    with patch.object(installer.sys, "argv", ["installer.py", "--self-signed", "--skip-packages", "--skip-xray"]), \
+         patch.object(installer, "detect_existing_setup", return_value=[]), \
+         patch.object(installer, "preflight", side_effect=lambda a: (assert_selfsigned(a), "198.51.100.10")[1]), \
+         patch.object(installer, "generate_credentials", return_value={"vless":"v", "vmess":"m", "trojan":"t"}), \
+         patch.object(installer, "verify_deployment", return_value=True), \
+         patch.object(installer, "free_port_80_for_cert") as free_port, \
+         patch.object(installer, "obtain_certificate") as certbot, \
+         patch("builtins.open", side_effect=OSError("no tty")), \
+         contextlib.ExitStack() as stack, contextlib.redirect_stdout(io.StringIO()):
+        for name in names:
+            stack.enter_context(patch.object(installer, name))
+        assert installer.main() == 0
+        installer.create_self_signed_certificate.assert_called_once_with("vps.local", "198.51.100.10")
+        free_port.assert_not_called()
+        certbot.assert_not_called()
+
+
+def test_selfsigned_nginx_server_name():
+    import installer
+    rendered = installer.NGINX_SITE_TPL.format(domain="vps.local", server_name_extra=" _",
+                                                vless_port=10001, vmess_port=10002,
+                                                trojan_port=10003)
+    assert "server_name vps.local _;" in rendered
+    assert "listen 443 ssl http2" not in rendered
+
+
+def assert_selfsigned(args):
+    assert args.domain == "vps.local"
+    assert args.email == "test@example.invalid"
+    assert args.skip_dns_check is True
+
+
 def main():
     print(f"Test dir: {TEST_DIR}")
     print()
@@ -456,6 +577,14 @@ def main():
     run("nginx_listen80_scan_disable", test_nginx_listen80_scan_disable)
     run("installer_nonzero_verify_failure", test_installer_returns_nonzero_when_verification_fails)
     run("payload_header_parsing", test_payload_header_parsing)
+    run("selftest_public_ip", test_selftest_public_ip_parse_and_fallback)
+    run("selftest_protocol_configs", test_selftest_protocol_configs)
+    run("selftest_websocket_local_resolve", test_selftest_websocket_local_resolve)
+    run("selftest_protocol_success_mocked", test_selftest_protocol_success_mocked)
+    run("selftest_prerequisite_failure", test_selftest_fails_if_services_and_ports_down)
+    run("selftest_cli_exit_code", test_selftest_cli_exit_code)
+    run("installer_self_signed_mode", test_installer_self_signed_mode_without_email)
+    run("selfsigned_nginx_server_name", test_selfsigned_nginx_server_name)
     print()
     print(f"Result: {PASS} passed, {FAIL} failed")
     if FAILED:

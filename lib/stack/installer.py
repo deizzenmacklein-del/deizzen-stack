@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Deizzen Stack installer — one-command VPS deployment."""
-import argparse, json, os, re, secrets, shutil, socket, subprocess, sys, time, uuid
+import argparse, json, os, re, secrets, shutil, socket, subprocess, sys, tempfile, time, uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -50,7 +50,7 @@ def detect_os():
     return data.get("ID"), data.get("VERSION_ID")
 
 def public_ip():
-    rc, out, _ = run(["curl", "-s", "--max-time", "3", "https://ifconfig.me"])
+    rc, out, _ = run(["curl", "-4", "-s", "--max-time", "3", "https://ifconfig.me"])
     if rc == 0 and re.match(r"^\d+\.\d+\.\d+\.\d+$", out):
         return out
     rc, out, _ = run(["hostname", "-I"])
@@ -302,7 +302,7 @@ def start_xray_and_verify(args):
 NGINX_SITE_TPL = """server {{
     listen 443 ssl;
     listen [::]:443 ssl;
-    server_name {domain};
+    server_name {domain}{server_name_extra};
 
     ssl_certificate     /etc/letsencrypt/live/{domain}/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/{domain}/privkey.pem;
@@ -415,8 +415,10 @@ def write_nginx_conf(args):
     )
     site = Path("/etc/nginx/sites-available/deizzen-stack.conf")
     site.parent.mkdir(parents=True, exist_ok=True)
-    site.write_text(NGINX_SITE_TPL.format(domain=args.domain, vless_port=args.vless_port,
-                                          vmess_port=args.vmess_port, trojan_port=args.trojan_port))
+    site.write_text(NGINX_SITE_TPL.format(domain=args.domain,
+                                          server_name_extra=" _" if getattr(args, "self_signed", False) else "",
+                                          vless_port=args.vless_port, vmess_port=args.vmess_port,
+                                          trojan_port=args.trojan_port))
     enabled = Path("/etc/nginx/sites-enabled")
     enabled.mkdir(parents=True, exist_ok=True)
     link = enabled / "deizzen-stack.conf"
@@ -487,6 +489,31 @@ def obtain_certificate(domain, email):
         fail("certbot succeeded but fullchain.pem not found")
         sys.exit(1)
     ok(f"certificate issued ({live})")
+
+
+def create_self_signed_certificate(domain, ip):
+    live = Path(f"/etc/letsencrypt/live/{domain}")
+    fullchain, privkey = live / "fullchain.pem", live / "privkey.pem"
+    warn("SELF-SIGNED TEST CERTIFICATE ONLY: clients must enable allow-insecure / skip TLS verification; use a real domain and Certbot certificate for production.")
+    if fullchain.exists() and privkey.exists():
+        info(f"reusing existing certificate for {domain}")
+        return
+    live.mkdir(parents=True, exist_ok=True)
+    san = f"DNS:{domain},IP:{ip},IP:127.0.0.1"
+    with tempfile.TemporaryDirectory(prefix="deizzen-cert-") as tmp:
+        staged_cert, staged_key = Path(tmp) / "fullchain.pem", Path(tmp) / "privkey.pem"
+        rc, out, err = run(["openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048",
+                            "-days", "365", "-keyout", str(staged_key), "-out", str(staged_cert),
+                            "-subj", f"/CN={domain}", "-addext", f"subjectAltName={san}"], timeout=90)
+        if rc != 0 or not staged_cert.exists() or not staged_key.exists():
+            fail(f"self-signed certificate generation failed: {(err or out)[-500:]}")
+            sys.exit(1)
+        shutil.copy2(staged_key, privkey)
+        shutil.copy2(staged_cert, fullchain)
+    os.chmod(privkey, 0o600)
+    os.chmod(fullchain, 0o644)
+    ok(f"self-signed TLS certificate created ({live})")
+
 
 def write_renewal_hooks():
     pre = Path("/etc/letsencrypt/renewal-hooks/pre/stop-deizzen-ssh-http.sh")
@@ -661,51 +688,29 @@ WantedBy=timers.target
 
 def verify_deployment(args):
     info("VERIFICATION")
-    checks = []
-    for unit in ("ssh", "nginx", "xray", "deizzen-ssh-http"):
-        _, out, _ = run(["systemctl", "is-active", unit])
-        checks.append((f"service {unit}", out.strip() == "active", out.strip() or "inactive"))
-    _, out, _ = run(["ss", "-tlnp"])
-    for port in (args.ssh_ws_port, 443, args.vless_port, args.vmess_port, args.trojan_port, args.xray_api_port):
-        checks.append((f"port {port}", bool(re.search(rf":{port}\s", out)), ""))
-    cert = Path(f"/etc/letsencrypt/live/{args.domain}/fullchain.pem")
-    checks.append(("TLS cert file", cert.exists(), str(cert)))
-    import secrets as _s
-    for path in ("/vless", "/vmess", "/trojan-ws"):
-        _, response, _ = run(["curl", "-k", "-s", "-i", "-N", "--max-time", "3",
-                              "--resolve", f"{args.domain}:443:127.0.0.1",
-                              "-H", "Connection: Upgrade", "-H", "Upgrade: websocket",
-                              "-H", "Sec-WebSocket-Version: 13",
-                              "-H", f"Sec-WebSocket-Key: {_s.token_urlsafe(12)}",
-                              f"https://{args.domain}{path}"])
-        checks.append((f"LOCAL WS {path}", bool(re.search(r"HTTP/1\.[01] 101\b", response)), ""))
-    try:
-        with socket.create_connection(("127.0.0.1", args.ssh_ws_port), timeout=3) as sock:
-            sock.settimeout(3)
-            sock.sendall(b"CONNECT ignored.example:22 HTTP/1.1\r\nHost: ignored.example\r\n\r\n")
-            response = b""
-            deadline = time.monotonic() + 3
-            while (b"101 Switching Protocols" not in response or b"SSH-" not in response) and time.monotonic() < deadline:
-                chunk = sock.recv(4096)
-                if not chunk:
-                    break
-                response += chunk
-        relay_ok = b"101 Switching Protocols" in response and b"SSH-" in response
-    except OSError:
-        relay_ok = False
-    checks.append(("LOCAL SSH-HTTP CONNECT + SSH banner", relay_ok, ""))
-    all_ok = True
-    for label, passed, detail in checks:
-        if passed: ok(f"{label} {detail}".strip())
-        else:
-            fail(f"{label} — {detail}")
-            all_ok = False
+    from selftest import run_selftest
+    result = run_selftest(args.domain, protocols=("vless", "vmess", "trojan"),
+                          insecure=getattr(args, "self_signed", False), quiet=True)
+    for unit, active in result.get("services", {}).items():
+        if active: ok(f"service {unit} active")
+        else: fail(f"service {unit} inactive — run systemctl status {unit}")
+    for port, active in result.get("ports", {}).items():
+        if active: ok(f"port {port} listening")
+        else: fail(f"port {port} not listening")
+    for proto, ws in result.get("websockets", {}).items():
+        (ok if ws.get("passed") else fail)(f"LOCAL WS /{proto if proto != 'trojan' else 'trojan-ws'}: {ws.get('detail', '')}")
+    for proto, check in result.get("protocols", {}).items():
+        (ok if check.get("passed") else fail)(f"LOCAL tunnel {proto}: {check.get('detail', '')}")
+    relay = result.get("ssh_relay", {})
+    (ok if relay.get("passed") else fail)(f"LOCAL SSH-HTTP CONNECT: {relay.get('detail', '')}")
+    all_ok = bool(result.get("passed"))
     print(f"LOCAL verify: {'PASS' if all_ok else 'FAIL'}")
     external_ok = True
     for url in (f"https://{args.domain}/vless", f"http://{args.domain}/"):
         _, response, _ = run(["curl", "-k", "-s", "-i", "-N", "--max-time", "3",
                               "-H", "Connection: Upgrade", "-H", "Upgrade: websocket", url])
-        if "101 Switching Protocols" not in response: external_ok = False
+        if "101 Switching Protocols" not in response:
+            external_ok = False
     if external_ok: print("EXTERNAL reachability: PASS")
     else: print("EXTERNAL reachability: WARN — External 443/80 unreachable — if VPS is behind NAT/router forward TCP 443 and 80 to this host; check provider firewall.")
     return all_ok
@@ -770,11 +775,18 @@ def main():
     p.add_argument("--skip-packages", action="store_true")
     p.add_argument("--skip-xray", action="store_true")
     p.add_argument("--skip-cert", action="store_true")
+    p.add_argument("--self-signed", "--test-mode", dest="self_signed", action="store_true", help="install with a local self-signed test TLS certificate")
     p.add_argument("--force-if-manual", action="store_true")
     args = p.parse_args()
+    if args.self_signed and args.skip_cert:
+        p.error("--self-signed creates its own test certificate and cannot be combined with --skip-cert")
     try:
-        args.domain = _ask("Server domain", "DEIZZEN_DOMAIN", args.domain, DOMAIN_RE, "a valid hostname such as vpn.example.com")
-        args.email = _ask("Email for Let's Encrypt", "DEIZZEN_EMAIL", args.email, EMAIL_RE, "name@example.com")
+        if args.self_signed:
+            args.domain = _ask("Server domain", "DEIZZEN_DOMAIN", args.domain or "vps.local", DOMAIN_RE, "a valid hostname such as vps.local")
+            args.email = args.email or os.environ.get("DEIZZEN_EMAIL", "test@example.invalid")
+        else:
+            args.domain = _ask("Server domain", "DEIZZEN_DOMAIN", args.domain, DOMAIN_RE, "a valid hostname such as vpn.example.com")
+            args.email = _ask("Email for Let's Encrypt", "DEIZZEN_EMAIL", args.email, EMAIL_RE, "name@example.com")
     except (ValueError, EOFError) as exc:
         fail(str(exc))
         return 1
@@ -794,6 +806,9 @@ def main():
         print(f"Re-run with {CY}--force-if-manual{R} if you're sure.")
         sys.exit(1)
 
+    if args.self_signed:
+        args.skip_dns_check = True
+        warn("SELF-SIGNED TEST MODE: DNS and Let's Encrypt checks are skipped; this is not a production TLS setup.")
     info("STEP 1: preflight")
     ip = preflight(args)
     print()
@@ -801,7 +816,7 @@ def main():
     if args.skip_packages:
         warn("skipped")
     else:
-        apt_install(["nginx", "certbot", "curl", "ufw"])
+        apt_install(["nginx", "certbot", "curl", "ufw", "openssl"])
     print()
     info("STEP 3: xray")
     if args.skip_xray:
@@ -831,6 +846,8 @@ def main():
     info("STEP 9: TLS certificate")
     if args.skip_cert:
         warn("skipped")
+    elif args.self_signed:
+        create_self_signed_certificate(args.domain, ip)
     else:
         free_port_80_for_cert()
         obtain_certificate(args.domain, args.email)

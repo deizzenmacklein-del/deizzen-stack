@@ -115,3 +115,13 @@ Press Ctrl+C, split the block into <200-char chunks, verify with `wc -l`.
 The one-command installer prompts for `Server domain` and `Email for Let's Encrypt`. For non-interactive runs, pass `--domain your.domain --email you@example.com` or set `DEIZZEN_DOMAIN` and `DEIZZEN_EMAIL`. Local verification binds the domain to `127.0.0.1` for TLS/WebSocket checks; external reachability is informational and may fail behind NAT without hairpin NAT.
 
 If this VPS is behind a home router/NAT, forward TCP 80 and TCP 443 from the router public IP to this host's LAN IP, and allow those ports in the provider firewall. From a phone on mobile data, check `curl -I http://your.domain` and `curl -sI https://your.domain`; the WS paths should return `101 Switching Protocols`. Installer output shows LOCAL verification separately from EXTERNAL reachability warnings.
+
+## 10. No-domain test install and self-signed TLS
+
+For a fresh test host without public DNS, run `sudo bash install.sh --self-signed --domain vps.local` (an email is optional). This skips DNS and Let's Encrypt and writes a one-year self-signed certificate with DNS and IP SANs. The installer runs its tunnel checks with insecure TLS enabled only for this mode. This certificate is for testing only; clients must enable `allowInsecure` / skip certificate verification. Never use that option as a substitute for a valid production certificate. Use a real domain and normal Certbot install before production use.
+
+## 11. `menu selftest` reports FAIL
+
+Run `sudo menu selftest --protocol all` (add `--insecure` only for the self-signed test certificate; `--json` prints structured diagnostics). The test checks `xray`, `nginx`, and `deizzen-ssh-http` status and ports 443, 80, 10001-10003, and 10085; validates each local TLS/WebSocket route; starts a temporary Xray client and fetches an external IP through its SOCKS tunnel; and checks for HTTP 101 plus the upstream SSH-2.0 banner. A public egress IP should match the VPS public IP. Failures include actionable service/port details and return exit code 1; all selected protocols plus the SSH relay must pass for exit 0.
+
+If local tests pass but external clients cannot connect, NAT/router deployments must forward TCP 80 and TCP 443 from the router public IP to the VPS LAN IP and permit both ports in the provider firewall. Verify from a phone on mobile data with `curl -I http://your.domain` and `curl -sI https://your.domain`.

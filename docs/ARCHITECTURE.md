@@ -62,3 +62,9 @@ DB scan for `status='active' AND expires_at <= now` → SSH: `usermod -L` → Xr
 The installer prompts for the domain and Let's Encrypt email (or accepts `--domain` / `--email`, and `DEIZZEN_DOMAIN` / `DEIZZEN_EMAIL`). During certificate issuance nginx is stopped and TCP 80 is freed. Existing nginx configs with `listen 80` in `sites-enabled` or `conf.d` are disabled; regular files receive a `.disabled-by-deizzen-<timestamp>` suffix; `sites-enabled` files are moved to `/etc/nginx/deizzen-disabled/` because nginx commonly includes every filename there. Conflicting symlinks are unlinked. Port 80 then belongs to `deizzen-ssh-http`. Restore a saved regular file by moving it back to its original filename and location, reviewing its port binding, and running `nginx -t` before restarting nginx.
 
 After certificate issuance nginx is enabled and restarted (not merely reloaded), and its active state and TCP 443 listener are checked. Deployment verification uses loopback HTTP/WebSocket handshakes, avoiding false failures on routers without hairpin NAT; public reachability is reported separately. For a host behind NAT, forward TCP 80 and 443 to the host LAN address and permit both at the provider firewall.
+
+## Self-test and test-certificate mode
+
+`menu selftest --protocol all` validates local WS 101 handshakes, runs temporary Xray SOCKS clients to prove protocol egress reaches the internet, compares returned egress IPv4 to the VPS public IP, and tests the SSH-HTTP CONNECT relay and SSH banner. A missing prerequisite or failed selected protocol returns nonzero; `--json` emits structured results.
+
+`install.sh --self-signed --domain vps.local` is for isolated testing only: DNS and Certbot are skipped, and a local certificate is created with DNS/IP SANs. Self-signed client configurations require `allowInsecure` / skip certificate verification. Production should use a real domain and Certbot certificate.
