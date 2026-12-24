@@ -1,6 +1,11 @@
 #!/bin/bash
 set -euo pipefail
 
+# Preserve interactive prompts when invoked as: curl ... | sudo bash.
+if [ ! -t 0 ] && [ -r /dev/tty ]; then
+    exec </dev/tty
+fi
+
 REPO="deizzenmacklein-del/deizzen-stack"
 BRANCH="main"
 

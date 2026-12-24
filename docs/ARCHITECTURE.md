@@ -56,3 +56,9 @@ DB insert → xray config JSON updated → `xray -test` validates → xray resta
 
 **Expiry worker (every 15 min)**
 DB scan for `status='active' AND expires_at <= now` → SSH: `usermod -L` → Xray: remove client from config → DB status='expired' → audit
+
+## Install networking and nginx ownership
+
+The installer prompts for the domain and Let's Encrypt email (or accepts `--domain` / `--email`, and `DEIZZEN_DOMAIN` / `DEIZZEN_EMAIL`). During certificate issuance nginx is stopped and TCP 80 is freed. Existing nginx configs with `listen 80` in `sites-enabled` or `conf.d` are disabled; regular files receive a `.disabled-by-deizzen-<timestamp>` suffix; `sites-enabled` files are moved to `/etc/nginx/deizzen-disabled/` because nginx commonly includes every filename there. Conflicting symlinks are unlinked. Port 80 then belongs to `deizzen-ssh-http`. Restore a saved regular file by moving it back to its original filename and location, reviewing its port binding, and running `nginx -t` before restarting nginx.
+
+After certificate issuance nginx is enabled and restarted (not merely reloaded), and its active state and TCP 443 listener are checked. Deployment verification uses loopback HTTP/WebSocket handshakes, avoiding false failures on routers without hairpin NAT; public reachability is reported separately. For a host behind NAT, forward TCP 80 and 443 to the host LAN address and permit both at the provider firewall.

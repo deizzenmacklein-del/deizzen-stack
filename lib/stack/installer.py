@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Deizzen Stack installer — one-command VPS deployment."""
-import argparse, json, os, re, secrets, shutil, subprocess, sys, time, uuid
+import argparse, json, os, re, secrets, shutil, socket, subprocess, sys, time, uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -63,6 +63,29 @@ def resolve_domain(domain):
     if rc == 0 and out:
         return out.split()[0]
     return None
+
+DOMAIN_RE = re.compile(r"(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}\Z")
+EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+
+
+def _ask(label, env_name, flag_value, pattern, example):
+    value = flag_value or os.environ.get(env_name, "").strip()
+    while not value:
+        if sys.stdin.isatty():
+            value = input(f"{label}: ").strip()
+        else:
+            try:
+                with open("/dev/tty", "r", encoding="utf-8") as tty:
+                    print(f"{label}: ", end="", flush=True)
+                    value = tty.readline().strip()
+            except OSError:
+                raise ValueError(f"{label} required; use --{'domain' if label == 'Server domain' else 'email'} or {env_name}")
+            if not value:
+                raise ValueError(f"{label} required; use --{'domain' if label == 'Server domain' else 'email'} or {env_name}")
+    if not pattern.fullmatch(value):
+        raise ValueError(f"Invalid {label.lower()} {value!r}; expected {example}")
+    return value
+
 
 def preflight(args):
     problems = []
@@ -159,6 +182,13 @@ def generate_credentials(domain):
     return creds
 
 def write_stack_conf(args, ip):
+    p = ETC / "stack.conf"
+    existing = {}
+    if p.exists():
+        for line in p.read_text(errors="replace").splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.split("=", 1)
+                existing[k.strip()] = v.strip()
     conf = {
         "DOMAIN": args.domain,
         "EMAIL": args.email,
@@ -168,10 +198,12 @@ def write_stack_conf(args, ip):
         "TROJAN_PORT": str(args.trojan_port),
         "XRAY_API_PORT": str(args.xray_api_port),
         "PUBLIC_IP": ip,
-        "INSTALLED_AT": datetime.utcnow().isoformat() + "Z",
+        "INSTALLED_AT": existing.get("INSTALLED_AT", datetime.utcnow().isoformat() + "Z"),
         "INSTALLER_VERSION": "0.1.0",
     }
-    p = ETC / "stack.conf"
+    for key, value in existing.items():
+        if key not in conf:
+            conf[key] = value
     p.write_text("\n".join(f"{k}={v}" for k, v in conf.items()) + "\n")
     os.chmod(p, 0o600)
     ok(f"stack.conf written ({p})")
@@ -324,46 +356,117 @@ NGINX_SITE_TPL = """server {{
 }}
 """
 
+NGINX_DIRS = (Path("/etc/nginx/sites-enabled"), Path("/etc/nginx/conf.d"))
+NGINX_LISTEN80_RE = re.compile(r"^\s*listen\s+([^\s;]*:)?80\s*(;|\s)", re.MULTILINE)
+
+
+def _nginx_listen80_configs(directories=NGINX_DIRS):
+    found = []
+    for directory in directories:
+        try:
+            paths = sorted(directory.iterdir())
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            continue
+        for path in paths:
+            try:
+                if ".disabled-by-deizzen-" in path.name:
+                    continue
+                if path.is_file() and NGINX_LISTEN80_RE.search(path.read_text(errors="replace")):
+                    found.append(path)
+            except (OSError, UnicodeError):
+                continue
+    return found
+
+
+def _disable_nginx_listen80_configs(directories=NGINX_DIRS):
+    disabled = []
+    stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+    for path in _nginx_listen80_configs(directories):
+        was_symlink = path.is_symlink()
+        if was_symlink:
+            path.unlink()
+        else:
+            target = path.with_name(f"{path.name}.disabled-by-deizzen-{stamp}")
+            n = 1
+            while target.exists():
+                target = path.with_name(f"{path.name}.disabled-by-deizzen-{stamp}-{n}")
+                n += 1
+            if path.parent.name == "sites-enabled":
+                # nginx.conf commonly includes sites-enabled/*, so a renamed
+                # backup left here would still be parsed as an active vhost.
+                backup_dir = path.parent.parent / "deizzen-disabled"
+                backup_dir.mkdir(parents=True, exist_ok=True)
+                target = backup_dir / target.name
+                path.rename(target)
+            else:
+                path.rename(target)
+        disabled.append(path)
+        warn(f"disabled nginx port-80 config: {path}" + (f" (backup: {target})" if not was_symlink else ""))
+    if disabled:
+        warn("To restore a saved regular file, move it from /etc/nginx/deizzen-disabled (sites-enabled backup) or conf.d back to its original name/location; review port 80 ownership first.")
+    return disabled
+
+
 def write_nginx_conf(args):
-    Path("/etc/nginx/conf.d/connection_upgrade.conf").write_text(
+    confd = Path("/etc/nginx/conf.d")
+    confd.mkdir(parents=True, exist_ok=True)
+    (confd / "connection_upgrade.conf").write_text(
         "map $http_upgrade $connection_upgrade {\n    default upgrade;\n    ''      close;\n}\n"
     )
     site = Path("/etc/nginx/sites-available/deizzen-stack.conf")
-    site.write_text(NGINX_SITE_TPL.format(
-        domain=args.domain,
-        vless_port=args.vless_port,
-        vmess_port=args.vmess_port,
-        trojan_port=args.trojan_port,
-    ))
-    link = Path("/etc/nginx/sites-enabled/deizzen-stack.conf")
-    if link.is_symlink() or link.exists():
-        link.unlink()
+    site.parent.mkdir(parents=True, exist_ok=True)
+    site.write_text(NGINX_SITE_TPL.format(domain=args.domain, vless_port=args.vless_port,
+                                          vmess_port=args.vmess_port, trojan_port=args.trojan_port))
+    enabled = Path("/etc/nginx/sites-enabled")
+    enabled.mkdir(parents=True, exist_ok=True)
+    link = enabled / "deizzen-stack.conf"
+    if link.is_symlink() or link.exists(): link.unlink()
     link.symlink_to(site)
-    dflt = Path("/etc/nginx/sites-enabled/default")
+    dflt = enabled / "default"
     if dflt.is_symlink() or dflt.exists():
         dflt.unlink()
         info("removed nginx default site")
+    _disable_nginx_listen80_configs()
+    remaining = _nginx_listen80_configs()
+    if remaining:
+        fail("nginx port-80 configs remain enabled: " + ", ".join(map(str, remaining)))
+        sys.exit(1)
     rc, _, err = run(["nginx", "-t"])
     if rc != 0:
         fail(f"nginx config invalid: {err[-400:]}")
         sys.exit(1)
     ok("nginx config validated")
 
+
 def free_port_80_for_cert():
-    dflt = Path("/etc/nginx/sites-enabled/default")
-    if dflt.is_symlink() or dflt.exists():
-        dflt.unlink()
-    # If our site isn't there yet, nginx has no 80 listener → port 80 free
-    run(["systemctl", "reload", "nginx"])
+    _disable_nginx_listen80_configs()
+    run(["systemctl", "stop", "nginx"])
     time.sleep(1)
-    rc, out, _ = run(["ss", "-tlnp"])
+    _, out, _ = run(["ss", "-tlnp"])
     if re.search(r":80\s", out):
         fail("port 80 still in use by something — cannot proceed")
         for line in out.splitlines():
-            if ":80" in line:
-                fail(f"  {line.strip()}")
+            if ":80" in line: fail(f"  {line.strip()}")
         sys.exit(1)
     ok("port 80 is free for certbot")
+
+
+def start_nginx_and_verify():
+    remaining = _nginx_listen80_configs()
+    if remaining:
+        fail("nginx port-80 configs remain before start: " + ", ".join(map(str, remaining)))
+        sys.exit(1)
+    run(["systemctl", "enable", "nginx"])
+    run(["systemctl", "restart", "nginx"])
+    time.sleep(1)
+    _, active, _ = run(["systemctl", "is-active", "nginx"])
+    _, listeners, _ = run(["ss", "-tlnp"])
+    if active.strip() != "active" or not re.search(r":443\s", listeners):
+        fail("nginx failed to start or has no 443 listener")
+        _, journal, _ = run(["journalctl", "-u", "nginx", "-n", "20", "--no-pager"])
+        print(journal)
+        sys.exit(1)
+    ok("nginx active and listening on 443")
 
 def obtain_certificate(domain, email):
     live = Path(f"/etc/letsencrypt/live/{domain}")
@@ -560,39 +663,60 @@ def verify_deployment(args):
     info("VERIFICATION")
     checks = []
     for unit in ("ssh", "nginx", "xray", "deizzen-ssh-http"):
-        rc, out, _ = run(["systemctl", "is-active", unit])
+        _, out, _ = run(["systemctl", "is-active", unit])
         checks.append((f"service {unit}", out.strip() == "active", out.strip() or "inactive"))
-    rc, out, _ = run(["ss", "-tlnp"])
+    _, out, _ = run(["ss", "-tlnp"])
     for port in (args.ssh_ws_port, 443, args.vless_port, args.vmess_port, args.trojan_port, args.xray_api_port):
-        up = f":{port} " in out or f":{port}\t" in out
-        checks.append((f"port {port}", up, ""))
+        checks.append((f"port {port}", bool(re.search(rf":{port}\s", out)), ""))
     cert = Path(f"/etc/letsencrypt/live/{args.domain}/fullchain.pem")
     checks.append(("TLS cert file", cert.exists(), str(cert)))
-    # WebSocket handshake through nginx
     import secrets as _s
     for path in ("/vless", "/vmess", "/trojan-ws"):
-        rc, out, _ = run(["curl", "-s", "-i", "-N", "--max-time", "3",
-                          "-H", "Connection: Upgrade",
-                          "-H", "Upgrade: websocket",
-                          "-H", "Sec-WebSocket-Version: 13",
-                          "-H", f"Sec-WebSocket-Key: {_s.token_urlsafe(12)}",
-                          f"https://{args.domain}{path}"])
-        checks.append((f"WS {path}", "101" in out, ""))
+        _, response, _ = run(["curl", "-k", "-s", "-i", "-N", "--max-time", "3",
+                              "--resolve", f"{args.domain}:443:127.0.0.1",
+                              "-H", "Connection: Upgrade", "-H", "Upgrade: websocket",
+                              "-H", "Sec-WebSocket-Version: 13",
+                              "-H", f"Sec-WebSocket-Key: {_s.token_urlsafe(12)}",
+                              f"https://{args.domain}{path}"])
+        checks.append((f"LOCAL WS {path}", bool(re.search(r"HTTP/1\.[01] 101\b", response)), ""))
+    try:
+        with socket.create_connection(("127.0.0.1", args.ssh_ws_port), timeout=3) as sock:
+            sock.settimeout(3)
+            sock.sendall(b"CONNECT ignored.example:22 HTTP/1.1\r\nHost: ignored.example\r\n\r\n")
+            response = b""
+            deadline = time.monotonic() + 3
+            while (b"101 Switching Protocols" not in response or b"SSH-" not in response) and time.monotonic() < deadline:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                response += chunk
+        relay_ok = b"101 Switching Protocols" in response and b"SSH-" in response
+    except OSError:
+        relay_ok = False
+    checks.append(("LOCAL SSH-HTTP CONNECT + SSH banner", relay_ok, ""))
     all_ok = True
     for label, passed, detail in checks:
-        if passed:
-            ok(f"{label} {detail}".strip())
+        if passed: ok(f"{label} {detail}".strip())
         else:
             fail(f"{label} — {detail}")
             all_ok = False
+    print(f"LOCAL verify: {'PASS' if all_ok else 'FAIL'}")
+    external_ok = True
+    for url in (f"https://{args.domain}/vless", f"http://{args.domain}/"):
+        _, response, _ = run(["curl", "-k", "-s", "-i", "-N", "--max-time", "3",
+                              "-H", "Connection: Upgrade", "-H", "Upgrade: websocket", url])
+        if "101 Switching Protocols" not in response: external_ok = False
+    if external_ok: print("EXTERNAL reachability: PASS")
+    else: print("EXTERNAL reachability: WARN — External 443/80 unreachable — if VPS is behind NAT/router forward TCP 443 and 80 to this host; check provider firewall.")
     return all_ok
 
-def print_summary(args, creds, ip):
+def print_summary(args, creds, ip, all_ok=True):
     import base64
     dom = args.domain
     print()
     print(f"{CY}══════════════════════════════════════════════════════════{R}")
-    print(f"{CY}  DEIZZEN STACK — INSTALL COMPLETE{R}")
+    title = "DEIZZEN STACK — INSTALL COMPLETE" if all_ok else "INSTALL COMPLETE WITH ERRORS — see FAIL rows above"
+    print(f"{CY}  {title}{R}")
     print(f"{CY}══════════════════════════════════════════════════════════{R}")
     print()
     print(f"  {BL}Domain    {R}: {dom}")
@@ -629,12 +753,13 @@ def print_summary(args, creds, ip):
     print(f"  {CY}NEXT{R}")
     print(f"  • Type `menu` to open the dashboard")
     print(f"  • Cert auto-renewal: certbot.timer (twice daily)")
+    print("  • If this VPS is behind a home router/NAT: forward TCP 80 and TCP 443 from your router public IP to this host LAN IP; verify from a phone (mobile data): curl -I http://<domain> and curl -sI https://<domain>.")
     print()
 
 def main():
     p = argparse.ArgumentParser(description="Deizzen Stack installer")
-    p.add_argument("--domain", required=True)
-    p.add_argument("--email", required=True)
+    p.add_argument("--domain")
+    p.add_argument("--email")
     p.add_argument("--ssh-ws-port", type=int, default=80)
     p.add_argument("--vless-port", type=int, default=10001)
     p.add_argument("--vmess-port", type=int, default=10002)
@@ -647,6 +772,12 @@ def main():
     p.add_argument("--skip-cert", action="store_true")
     p.add_argument("--force-if-manual", action="store_true")
     args = p.parse_args()
+    try:
+        args.domain = _ask("Server domain", "DEIZZEN_DOMAIN", args.domain, DOMAIN_RE, "a valid hostname such as vpn.example.com")
+        args.email = _ask("Email for Let's Encrypt", "DEIZZEN_EMAIL", args.email, EMAIL_RE, "name@example.com")
+    except (ValueError, EOFError) as exc:
+        fail(str(exc))
+        return 1
 
     print(f"{BL}══════════════════════════════════════════════════════════{R}")
     print(f"{BL}  DEIZZEN STACK INSTALLER{R}")
@@ -706,8 +837,7 @@ def main():
     print()
     info("STEP 10: nginx site")
     write_nginx_conf(args)
-    run(["systemctl", "reload", "nginx"], check=True)
-    ok("nginx reloaded (443 live)")
+    start_nginx_and_verify()
     print()
     info("STEP 11: deizzen-ssh-http service")
     write_ssh_http_unit(args)
@@ -722,10 +852,10 @@ def main():
     configure_ufw_safely()
     print()
     info("STEP 14: verify")
-    verify_deployment(args)
+    all_ok = verify_deployment(args)
     print()
-    print_summary(args, creds, ip)
-    return 0
+    print_summary(args, creds, ip, all_ok)
+    return 0 if all_ok else 1
 
 
 

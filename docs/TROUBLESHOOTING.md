@@ -31,9 +31,14 @@ Something other than the installer is on port 80.
     sudo ss -tlnp | grep ':80 '
     sudo nginx -T 2>/dev/null | grep 'listen 80'
 
-**Fix:** remove the conflicting `listen 80` server block, or stop the
-other process. The installer's certbot runs `--standalone` and needs
-port 80 to itself for ~10 seconds.
+**Fix:** the installer detects nginx `listen 80` configs in both
+`/etc/nginx/sites-enabled` and `/etc/nginx/conf.d` and disables them before
+Certbot; ordinary files are preserved with `.disabled-by-deizzen-<timestamp>` (files
+from `sites-enabled` are moved into `/etc/nginx/deizzen-disabled/` so nginx
+does not load the backup) and symlinks are unlinked. Port 80 belongs to `deizzen-ssh-http` after install.
+Restore a saved ordinary vhost from `/etc/nginx/deizzen-disabled/` or its `conf.d` backup by moving it back to its original name/location,
+reviewing its port binding, running `sudo nginx -t`, and restarting nginx. Do
+not restore another port-80 server while the relay owns port 80.
 
 ## 3. Xray fails to start — permission denied
 
@@ -104,3 +109,9 @@ Older gh versions don't have this flag. Just drop it:
 
 **Long heredoc pastes get truncated** (stuck at `>` prompt)
 Press Ctrl+C, split the block into <200-char chunks, verify with `wc -l`.
+
+## 9. Install prompt, local verification, and NAT/router forwarding
+
+The one-command installer prompts for `Server domain` and `Email for Let's Encrypt`. For non-interactive runs, pass `--domain your.domain --email you@example.com` or set `DEIZZEN_DOMAIN` and `DEIZZEN_EMAIL`. Local verification binds the domain to `127.0.0.1` for TLS/WebSocket checks; external reachability is informational and may fail behind NAT without hairpin NAT.
+
+If this VPS is behind a home router/NAT, forward TCP 80 and TCP 443 from the router public IP to this host's LAN IP, and allow those ports in the provider firewall. From a phone on mobile data, check `curl -I http://your.domain` and `curl -sI https://your.domain`; the WS paths should return `101 Switching Protocols`. Installer output shows LOCAL verification separately from EXTERNAL reachability warnings.

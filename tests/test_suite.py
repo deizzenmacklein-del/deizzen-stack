@@ -16,6 +16,7 @@ os.environ["DEIZZEN_CONFIG_PATH"] = str(TEST_DIR / "stack.conf")
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
+sys.path.insert(0, str(REPO / "lib" / "stack"))
 
 (TEST_DIR / "xray.json").write_text(json.dumps({
     "log": {"loglevel": "warning"},
@@ -350,6 +351,79 @@ def test_header_end_crlf_and_lf():
     assert h3 is None and e3 is None
 
 
+def test_installer_prompt_fallback():
+    import io
+    from unittest.mock import patch
+    import installer
+    with patch.object(installer.sys, "stdin", io.StringIO("")), patch("builtins.open", side_effect=OSError("no tty")), patch.dict(
+        os.environ, {"DEIZZEN_DOMAIN": "vpn.example.com", "DEIZZEN_EMAIL": "ops@example.com"}, clear=False
+    ):
+        assert installer._ask("Server domain", "DEIZZEN_DOMAIN", None, installer.DOMAIN_RE, "hostname") == "vpn.example.com"
+        assert installer._ask("Email for Let's Encrypt", "DEIZZEN_EMAIL", None, installer.EMAIL_RE, "email") == "ops@example.com"
+        try:
+            installer._ask("Server domain", "MISSING_DOMAIN", None, installer.DOMAIN_RE, "hostname")
+            raise AssertionError("non-tty missing domain should fail")
+        except ValueError as exc:
+            assert "--domain" in str(exc)
+
+
+def test_nginx_listen80_scan_disable():
+    import installer
+    base = TEST_DIR / "nginx-temp"
+    sites, confd = base / "sites-enabled", base / "conf.d"
+    sites.mkdir(parents=True)
+    confd.mkdir(parents=True)
+    conflicting = sites / "other-site.conf"
+    conflicting.write_text("server {\n    listen 80;\n}")
+    safe = confd / "safe.conf"
+    safe.write_text("server { listen 8080; }")
+    real = base / "available.conf"
+    real.write_text("server {\n    listen 0.0.0.0:80 default_server;\n}")
+    link = confd / "linked.conf"
+    link.symlink_to(real)
+    found = installer._nginx_listen80_configs((sites, confd))
+    assert conflicting in found and link in found and safe not in found
+    disabled = installer._disable_nginx_listen80_configs((sites, confd))
+    assert set(disabled) == {conflicting, link}
+    assert not conflicting.exists()
+    backups = list((base / "deizzen-disabled").iterdir())
+    assert len(backups) == 1 and ".disabled-by-deizzen-" in backups[0].name
+    assert not link.is_symlink() and real.exists()
+    assert safe.exists()
+    assert installer._nginx_listen80_configs((sites, confd)) == []
+
+
+def test_installer_returns_nonzero_when_verification_fails():
+    import contextlib, io
+    from unittest.mock import patch
+    import installer
+    mocked = ["detect_existing_setup", "preflight", "apt_install", "install_xray_if_missing",
+              "setup_dirs", "ensure_users", "copy_repo", "install_menu_launcher",
+              "generate_credentials", "write_stack_conf", "write_xray_config", "write_xray_unit",
+              "start_xray_and_verify", "free_port_80_for_cert", "obtain_certificate",
+              "write_nginx_conf", "start_nginx_and_verify", "write_ssh_http_unit",
+              "start_ssh_http_and_verify", "write_renewal_hooks", "write_expiry_units",
+              "write_bandwidth_units", "configure_ufw_safely"]
+    with patch.object(installer.sys, "argv", ["installer.py", "--domain", "vpn.example.com", "--email", "a@example.com", "--skip-packages", "--skip-xray", "--skip-cert"]), \
+         patch.object(installer, "verify_deployment", return_value=False), \
+         patch.object(installer, "generate_credentials", return_value={"vless":"v", "vmess":"m", "trojan":"t"}), \
+         patch.object(installer, "preflight", return_value="203.0.113.10"), \
+         patch.object(installer, "detect_existing_setup", return_value=[]), \
+         contextlib.ExitStack() as stack, contextlib.redirect_stdout(io.StringIO()):
+        for name in mocked:
+            if name not in ("detect_existing_setup", "preflight", "generate_credentials"):
+                stack.enter_context(patch.object(installer, name))
+        assert installer.main() == 1
+
+
+def test_payload_header_parsing():
+    from stack.ssh_http import _header_end, _parse_header
+    hdr, payload = _header_end(b"CONNECT whatever:22 HTTP/1.1\nHost: ignored\nX-Test: yes\n\nSSH-2.0-client")
+    parsed = _parse_header(hdr)
+    assert parsed["host"] == "ignored" and parsed["x-test"] == "yes"
+    assert payload == b"SSH-2.0-client"
+
+
 def main():
     print(f"Test dir: {TEST_DIR}")
     print()
@@ -378,6 +452,10 @@ def main():
     run("switch_response_with_ws_key", test_switch_response_with_ws_key)
     run("switch_response_no_key", test_switch_response_no_key)
     run("header_end_crlf_and_lf", test_header_end_crlf_and_lf)
+    run("installer_prompt_fallback", test_installer_prompt_fallback)
+    run("nginx_listen80_scan_disable", test_nginx_listen80_scan_disable)
+    run("installer_nonzero_verify_failure", test_installer_returns_nonzero_when_verification_fails)
+    run("payload_header_parsing", test_payload_header_parsing)
     print()
     print(f"Result: {PASS} passed, {FAIL} failed")
     if FAILED:
