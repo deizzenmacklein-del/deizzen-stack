@@ -384,6 +384,54 @@ def test_installer_prompt_fallback():
             assert "--domain" in str(exc)
 
 
+def test_installer_dns_accepts_matching_multi_a_record():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import installer
+    with patch.object(installer, "run", return_value=(0, "198.51.100.20 STREAM host\n203.0.113.8 STREAM host\n", "")):
+        assert installer.resolve_domain("vpn.example.test") == ["198.51.100.20", "203.0.113.8"]
+    with patch.object(installer.os, "geteuid", return_value=0), \
+         patch.object(installer, "public_ip", return_value="203.0.113.8"), \
+         patch.object(installer, "resolve_domain", return_value=["198.51.100.20", "203.0.113.8"]):
+        assert installer.preflight(SimpleNamespace(skip_dns_check=False, domain="vpn.example.test")) == "203.0.113.8"
+
+
+def test_installer_xray_config_permissions():
+    from unittest.mock import patch
+    import installer
+    target=TEST_DIR / "xray-permissions"
+    with patch.object(installer, "XRAY_ETC", target), \
+         patch.object(installer, "XRAY_BIN", Path("/bin/true")), \
+         patch.object(installer, "run", return_value=(0,"","")), \
+         patch("pwd.getpwnam", return_value=type("P",(),{"pw_uid":1234})()), \
+         patch("grp.getgrnam", return_value=type("G",(),{"gr_gid":1234})()), \
+         patch.object(installer.os,"chown") as chown, patch.object(installer.os,"chmod") as chmod:
+        args=type("Args",(),{"domain":"vpn.example.test","vless_port":10001,"vmess_port":10002,"trojan_port":10003,"xray_api_port":10085})()
+        installer.write_xray_config(args,{"vless":"v","vmess":"m","trojan":"t"})
+        assert (target/"config.json").exists()
+        assert chown.call_args_list[0].args == (target/"config.json",1234,1234)
+        assert chown.call_args_list[1].args == (target,1234,1234)
+        assert chmod.call_args_list[0].args[1] == 0o640
+        assert chmod.call_args_list[1].args[1] == 0o750
+
+
+def test_installer_stops_and_restores_active_relay_for_cert():
+    from unittest.mock import patch
+    import installer
+    calls=[]
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        if command[:3] == ["systemctl","is-active","deizzen-ssh-http.service"]:
+            return 0,"active",""
+        if command[:2] == ["ss","-tlnp"]:
+            return 0,"State Recv-Q Send-Q Local Address:Port\n",""
+        return 0,"",""
+    with patch.object(installer,"_disable_nginx_listen80_configs"), patch.object(installer,"run",side_effect=fake_run), patch.object(installer.time,"sleep"):
+        assert installer.free_port_80_for_cert() is True
+    stop=calls.index(["systemctl","stop","deizzen-ssh-http.service"])
+    assert stop < calls.index(["systemctl","stop","nginx"])
+
+
 def test_nginx_listen80_scan_disable():
     import installer
     base = TEST_DIR / "nginx-temp"
@@ -624,6 +672,9 @@ def main():
     run("switch_response_no_key", test_switch_response_no_key)
     run("header_end_crlf_and_lf", test_header_end_crlf_and_lf)
     run("installer_prompt_fallback", test_installer_prompt_fallback)
+    run("installer_dns_multi_a", test_installer_dns_accepts_matching_multi_a_record)
+    run("installer_xray_permissions", test_installer_xray_config_permissions)
+    run("installer_certbot_relay_lifecycle", test_installer_stops_and_restores_active_relay_for_cert)
     run("nginx_listen80_scan_disable", test_nginx_listen80_scan_disable)
     run("installer_nonzero_verify_failure", test_installer_returns_nonzero_when_verification_fails)
     run("payload_header_parsing", test_payload_header_parsing)

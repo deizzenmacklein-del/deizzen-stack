@@ -59,10 +59,10 @@ def public_ip():
     return None
 
 def resolve_domain(domain):
-    rc, out, _ = run(["getent", "hosts", domain])
+    rc, out, _ = run(["getent", "ahostsv4", domain])
     if rc == 0 and out:
-        return out.split()[0]
-    return None
+        return sorted({line.split()[0] for line in out.splitlines() if line.split()})
+    return []
 
 DOMAIN_RE = re.compile(r"(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}\Z")
 EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
@@ -105,11 +105,11 @@ def preflight(args):
     if args.skip_dns_check:
         warn("DNS check skipped (--skip-dns-check)")
     else:
-        res = resolve_domain(args.domain)
-        if res is None:
-            problems.append(f"DNS: {args.domain} does not resolve — create an A record to {ip}")
-        elif res != ip:
-            problems.append(f"DNS: {args.domain} → {res}, expected {ip}")
+        addresses = resolve_domain(args.domain)
+        if not addresses:
+            problems.append(f"DNS: {args.domain} does not resolve — create an A record to {ip}; set Cloudflare to DNS-only (grey cloud) and wait for TTL propagation.")
+        elif ip not in addresses:
+            problems.append(f"DNS: {args.domain} → {', '.join(addresses)}, expected public IPv4 {ip}; update its A record, disable Cloudflare proxy (grey cloud), then wait for TTL propagation.")
         else:
             ok(f"DNS: {args.domain} → {ip}")
     if problems:
@@ -251,10 +251,16 @@ def write_xray_config(args, creds):
     if rc != 0:
         fail(f"xray config invalid: {err[-400:]}")
         sys.exit(1)
-    os.chown(path, 0, 0)
-    os.chmod(path, 0o644)
-    os.chown(XRAY_ETC, 0, 0)
-    os.chmod(XRAY_ETC, 0o755)
+    try:
+        xray_uid = __import__("pwd").getpwnam(XRAY_USER).pw_uid
+        xray_gid = __import__("grp").getgrnam(XRAY_USER).gr_gid
+    except KeyError as exc:
+        fail(f"Xray service account missing: {exc}")
+        sys.exit(1)
+    os.chown(path, xray_uid, xray_gid)
+    os.chmod(path, 0o640)
+    os.chown(XRAY_ETC, xray_uid, xray_gid)
+    os.chmod(XRAY_ETC, 0o750)
     ok(f"xray config written + validated ({path})")
 
 def write_xray_unit():
@@ -442,6 +448,13 @@ def write_nginx_conf(args):
 
 def free_port_80_for_cert():
     _disable_nginx_listen80_configs()
+    _, relay_state, _ = run(["systemctl", "is-active", "deizzen-ssh-http.service"])
+    relay_was_active = relay_state.strip() == "active"
+    if relay_was_active:
+        rc, _, err = run(["systemctl", "stop", "deizzen-ssh-http.service"])
+        if rc != 0:
+            fail(f"could not stop deizzen-ssh-http before Certbot: {err}")
+            sys.exit(1)
     run(["systemctl", "stop", "nginx"])
     time.sleep(1)
     _, out, _ = run(["ss", "-tlnp"])
@@ -449,8 +462,11 @@ def free_port_80_for_cert():
         fail("port 80 still in use by something — cannot proceed")
         for line in out.splitlines():
             if ":80" in line: fail(f"  {line.strip()}")
+        if relay_was_active:
+            run(["systemctl", "start", "deizzen-ssh-http.service"])
         sys.exit(1)
     ok("port 80 is free for certbot")
+    return relay_was_active
 
 
 def start_nginx_and_verify():
@@ -704,6 +720,19 @@ def verify_deployment(args):
     relay = result.get("ssh_relay", {})
     (ok if relay.get("passed") else fail)(f"LOCAL SSH-HTTP CONNECT: {relay.get('detail', '')}")
     all_ok = bool(result.get("passed"))
+    domain = args.domain
+    cert = Path(f"/etc/letsencrypt/live/{domain}/fullchain.pem")
+    key = Path(f"/etc/letsencrypt/live/{domain}/privkey.pem")
+    stack_conf = ETC / "stack.conf"
+    for label, passed in (("TLS certificate", cert.is_file() and key.is_file()),
+                          ("stack.conf", stack_conf.is_file())):
+        (ok if passed else fail)(f"{label} {'present' if passed else 'missing'}")
+        all_ok = all_ok and passed
+    for timer in ("deizzen-stack-expiry.timer", "deizzen-stack-bandwidth.timer"):
+        _, active, err = run(["systemctl", "is-active", timer])
+        passed = active.strip() == "active"
+        (ok if passed else fail)(f"timer {timer} {'active' if passed else 'inactive'}{'' if passed else ' — ' + (err or active).strip()}")
+        all_ok = all_ok and passed
     print(f"LOCAL verify: {'PASS' if all_ok else 'FAIL'}")
     external_ok = True
     for url in (f"https://{args.domain}/vless", f"http://{args.domain}/"):
@@ -849,8 +878,14 @@ def main():
     elif args.self_signed:
         create_self_signed_certificate(args.domain, ip)
     else:
-        free_port_80_for_cert()
-        obtain_certificate(args.domain, args.email)
+        relay_was_active = free_port_80_for_cert()
+        try:
+            obtain_certificate(args.domain, args.email)
+        finally:
+            if relay_was_active:
+                rc, _, err = run(["systemctl", "start", "deizzen-ssh-http.service"])
+                if rc != 0:
+                    fail(f"could not restore deizzen-ssh-http after Certbot: {err}")
     print()
     info("STEP 10: nginx site")
     write_nginx_conf(args)
