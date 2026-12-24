@@ -162,6 +162,23 @@ def domain():
     except Exception:
         return "—"
 
+def database_status():
+    """Return OK only when an existing Deizzen SQLite DB passes quick_check."""
+    try:
+        from .db import _default_db_path
+        db_path = Path(_default_db_path())
+        if not db_path.is_file():
+            return "MISSING"
+        import sqlite3
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1)
+        try:
+            result = conn.execute("PRAGMA quick_check").fetchone()
+            return "OK" if result and result[0] == "ok" else "ERROR"
+        finally:
+            conn.close()
+    except Exception:
+        return "ERROR"
+
 def collect():
     model, cores = cpu_info()
     ram_pct, ram_used, ram_total = memory()
@@ -175,7 +192,7 @@ def collect():
         "ram_total_gb": ram_total, "disk_pct": disk_pct,
         "disk_used_gb": disk_used, "disk_total_gb": disk_total,
         "download_today": "—", "upload_today": "—", "monthly_total": "—",
-        "interface": get_interface(), "protocols": protocols(), "tz": tz(),
+        "interface": get_interface(), "protocols": protocols(), "db_status": database_status(), "tz": tz(),
     }
 
 def ssh_port():
@@ -246,6 +263,7 @@ def protocols():
 
 def protocols():
     pin = _proto_inbounds()
+    xray_on = _run(["systemctl", "is-active", "xray"]) == "active"
     ssh_on = _run(["systemctl", "is-active", "ssh"]) == "active"
     relay_on = any(
         _run(["systemctl", "is-active", u]) == "active"
@@ -259,7 +277,7 @@ def protocols():
     ]
     for key, label in [("trojan", "Trojan"), ("vless", "VLESS"), ("vmess", "VMess")]:
         if key in pin:
-            out.append({"name": label, "status": "ACTIVE",
+            out.append({"name": label, "status": "ACTIVE" if xray_on else "DOWN",
                         "accounts": pin[key]["accounts"],
                         "port": pin[key]["port"], "online": 0})
     return out

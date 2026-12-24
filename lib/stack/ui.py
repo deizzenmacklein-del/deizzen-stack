@@ -164,7 +164,9 @@ def render_dashboard(snap, screen="main", w=None):
     lines.extend(render_network(snap, w))
     lines.extend(render_protocols(snap, w))
     lines.extend(render_menu(screen, w))
-    lines.append(f"  {C}👑 Powered by DEIZZEN {D}┃ {L}DB: {G}OK {D}┃ {L}TZ: {C}{snap.get('tz','—')}{R}")
+    db_status = snap.get("db_status", "UNKNOWN")
+    db_color = G if db_status == "OK" else L
+    lines.append(f"  {C}👑 Powered by DEIZZEN {D}┃ {L}DB: {db_color}{db_status} {D}┃ {L}TZ: {C}{snap.get('tz','—')}{R}")
     return lines
 
 def fit(s, width):
@@ -476,7 +478,8 @@ def render_dashboard(snap, screen="main", w=None):
     lines.extend(render_network(snap, w))
     lines.extend(render_protocols(snap, w))
     lines.extend(render_menu(screen, w))
-    footer = f"  👑 Powered by DEIZZEN │ DB: OK │ TZ: {snap.get('tz','—')}"
+    db_status = snap.get("db_status", "UNKNOWN")
+    footer = f"  👑 Powered by DEIZZEN │ DB: {db_status} │ TZ: {snap.get('tz','—')}"
     maxw = min(term_width(), w + 2)
     lines.append(f"{C}{fit(footer, maxw)}{R}")
     return lines
@@ -507,7 +510,8 @@ def render_dashboard(snap, screen="main", w=None):
     lines.extend(render_health(snap, w))
     lines.extend(render_protocols(snap, w))
     lines.extend(render_menu(screen, w))
-    footer = f"  👑 Powered by DEIZZEN │ DB: OK │ TZ: {snap.get('tz','—')}"
+    db_status = snap.get("db_status", "UNKNOWN")
+    footer = f"  👑 Powered by DEIZZEN │ DB: {db_status} │ TZ: {snap.get('tz','—')}"
     maxw = min(term_width(), w + 2)
     lines.append(f"{C}{fit(footer, maxw)}{R}")
     return lines

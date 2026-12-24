@@ -159,6 +159,40 @@ def test_xray_cli_receipt_has_complete_endpoint_fields():
                   "Expires", "Server", "Port", "Path", "Transport", "TLS", "vmess://base64link"):
         assert field in receipt, field
 
+def test_dashboard_protocol_and_database_status_are_real():
+    import sqlite3
+    from unittest.mock import patch
+    from stack import sysinfo, ui
+    with patch.object(sysinfo, "_proto_inbounds", return_value={
+        "vless": {"port": 10001, "accounts": 1},
+        "vmess": {"port": 10002, "accounts": 2},
+        "trojan": {"port": 10003, "accounts": 3},
+    }), patch.object(sysinfo, "_run", side_effect=lambda cmd, default="": {
+        ("systemctl", "is-active", "xray"): "inactive",
+        ("systemctl", "is-active", "ssh"): "active",
+        ("systemctl", "is-active", "deizzen-ssh-http"): "inactive",
+        ("systemctl", "is-active", "neverbandits-ssh-http"): "inactive",
+    }.get(tuple(cmd), default)), patch.object(sysinfo, "ssh_port", return_value="22"), \
+         patch.object(sysinfo, "relay_port", return_value="80"):
+        rows = sysinfo.protocols()
+    assert all(row["status"] == "DOWN" for row in rows if row["name"] in ("VLESS", "VMess", "Trojan"))
+    assert next(r for r in rows if r["name"] == "SSH")["status"] == "ACTIVE"
+    missing = TEST_DIR / "missing-dashboard.db"
+    with patch("stack.db._default_db_path", return_value=str(missing)):
+        assert sysinfo.database_status() == "MISSING"
+    valid = TEST_DIR / "dashboard.db"
+    conn = sqlite3.connect(valid); conn.execute("CREATE TABLE t(x)"); conn.close()
+    with patch("stack.db._default_db_path", return_value=str(valid)):
+        assert sysinfo.database_status() == "OK"
+    lines = ui.render_dashboard({"protocols": [], "db_status": "ERROR", "tz": "UTC"}, w=70)
+    assert any("DB: ERROR" in line for line in lines)
+
+def test_smoke_checks_are_reachable():
+    text = (REPO / "tests" / "smoke.sh").read_text()
+    assert text.rfind("exit ") > text.find("bandwidth timer active")
+    assert "local WS handshake" in text and "CONNECT handshake" in text
+    assert "--protocol all" in text and "no hardcoded runtime domains" in text
+
 def test_share_link():
     import base64
     from stack.xray_accounts import share_link
@@ -729,6 +763,8 @@ def main():
     run("share_link_without_domain", test_share_link_without_domain_fails_clearly)
     run("ssh_mapping_and_password", test_ssh_mapping_commands_and_password_preservation)
     run("xray_cli_receipt_fields", test_xray_cli_receipt_has_complete_endpoint_fields)
+    run("dashboard_live_status", test_dashboard_protocol_and_database_status_are_real)
+    run("smoke_checks_reachable", test_smoke_checks_are_reachable)
     run("share_link", test_share_link)
     run("vless_crud", test_vless_crud)
     run("multi_protocol_username", test_multi_protocol_username)
