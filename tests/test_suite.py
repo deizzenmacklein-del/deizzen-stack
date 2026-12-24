@@ -266,6 +266,23 @@ Share results: http://www.speedtest.net/my-result/123456789
     assert r["upload_mbps"] == 45.32
     assert "speedtest.net" in (r["result_url"] or "")
 
+def test_speedtest_json_parse():
+    from stack.speedtest_ui import parse_json
+    result=parse_json(json.dumps({"ping":12.5,"download":12500000,"upload":2500000,
+                                  "share":"https://www.speedtest.net/result/123",
+                                  "server":{"name":"Test Server"}}))
+    assert result["ping_ms"] == 12.5
+    assert result["download_mbps"] == 100.0
+    assert result["upload_mbps"] == 20.0
+    assert result["result_url"] == "https://www.speedtest.net/result/123"
+    assert result["server_name"] == "Test Server"
+
+def test_speedtest_simple_parse_sample():
+    from stack.speedtest_ui import _parse
+    result=_parse("Ping: 9.25 ms\nDownload: 76.40 Mbit/s\nUpload: 18.20 Mbit/s\nShare results: https://www.speedtest.net/result/456")
+    assert result["ping_ms"] == 9.25 and result["download_mbps"] == 76.4
+    assert result["upload_mbps"] == 18.2 and result["result_url"].endswith("/456")
+
 def test_limits_module():
     from stack import limits as lm
     st = lm.status()
@@ -596,6 +613,8 @@ def main():
     run("services_module", test_services_module)
     run("services_has_timers", test_services_has_timers)
     run("speedtest_parse", test_speedtest_parse)
+    run("speedtest_json_parse", test_speedtest_json_parse)
+    run("speedtest_simple_parse_sample", test_speedtest_simple_parse_sample)
     run("limits_module", test_limits_module)
     run("more_menu_extended", test_more_menu_extended)
     run("rate_limit_column", test_rate_limit_column)

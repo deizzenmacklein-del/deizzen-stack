@@ -1,64 +1,91 @@
+"""Interactive speedtest submenu."""
 import sys
 from . import speedtest_ui as st
 from . import ui
+
 CLEAR = "\033[2J\033[H"
+
+
 def _c(): sys.stdout.write(CLEAR); sys.stdout.flush()
-def _p(ls):
-    for l in ls: print(l)
-def _w(m="Press Enter..."):
-    try: input(f"  {ui.C}{m}{ui.R}")
+def _p(lines):
+    for line in lines: print(line)
+def _w(message="Press Enter..."):
+    try: input(f"  {ui.C}{message}{ui.R}")
     except (KeyboardInterrupt, EOFError): print()
-def _h(w, t):
-    return [ui.box_top(w), ui.row(f"{ui.H}🚀 DEIZZEN STACK  ┃ {t}{ui.R}", w), ui.box_bot(w)]
+def _h(width, title):
+    return [ui.box_top(width), ui.row(f"{ui.H}🚀 DEIZZEN STACK  ┃ {title}{ui.R}", width), ui.box_bot(width)]
+
+
+def _copy_prompt(url):
+    if not url: return
+    try: answer=input("Press C + Enter to copy results URL (OSC52), Enter to skip").strip()
+    except (KeyboardInterrupt, EOFError): return
+    if answer.lower()=="c":
+        try:
+            from .clipboard import copy_text
+            copy_text(url)
+            print("Copied to clipboard (if terminal supports OSC52). Fallback: cat /tmp/deizzen-last-copy.txt")
+        except Exception: print(url)
+
+
 def show_main():
-    _c(); w = ui.box_w()
-    ls = _h(w, "⚡ SPEED TEST")
-    ls.extend(ui.section("⚡ SPEED TEST ACTIONS", w))
-    rows = st.history(3)
+    _c(); width=ui.box_w(); lines=_h(width,"⚡ SPEED TEST")
+    lines.extend(ui.section("⚡ SPEED TEST ACTIONS",width))
+    try: rows=st.history(3)
+    except Exception: rows=[]
     if rows:
-        for r in rows:
-            ls.append(ui.row(f"  {ui.L}{r['ts'][:16]} {ui.C}↓{r['download_mbps'] or 0:.1f} ↑{r['upload_mbps'] or 0:.1f}{ui.R}", w))
-    else:
-        ls.append(ui.row(f"{ui.L}No tests yet{ui.R}", w))
-    ls.append(ui.divider(w))
-    for n, l in [("01","🚀 Run speed test now"),("02","📋 History"),("03","🔙 Back")]:
-        ls.append(ui.row(f"{ui.K}{n}{ui.R} {ui.V}{l}{ui.R}", w))
-    ls.append(ui.box_bot(w)); _p(ls)
+        for row in rows:
+            lines.append(ui.row(f"  {ui.L}{row['ts'][:16]} {ui.C}↓{row['download_mbps'] or 0:.1f} ↑{row['upload_mbps'] or 0:.1f}{ui.R}",width))
+    else: lines.append(ui.row(f"{ui.L}No tests yet{ui.R}",width))
+    lines.append(ui.divider(width))
+    for number,label in [("01","🚀 Run speed test now"),("02","📋 History"),("03","🔙 Back")]:
+        lines.append(ui.row(f"{ui.K}{number}{ui.R} {ui.V}{label}{ui.R}",width))
+    lines.append(ui.box_bot(width)); _p(lines)
+
+
 def _run():
-    _c(); w = ui.box_w()
-    _p(_h(w, "🚀 RUNNING SPEED TEST")); print()
-    print(f"  {ui.L}This takes ~30s...{ui.R}")
+    _c(); width=ui.box_w(); _p(_h(width,"🚀 RUNNING SPEED TEST")); print(f"  {ui.L}This can take up to 180 seconds...{ui.R}")
     try:
-        r = st.run_test(); rid = st.save_result(r)
-        _c(); w = ui.box_w()
-        ls = [ui.box_top(w), ui.row(f"{ui.G}✅ SPEED TEST COMPLETE{ui.R}", w), ui.divider(w)]
-        ls.append(ui.kv("⬇️","Download",f"{r['download_mbps']} Mbps",w,12,ui.C))
-        ls.append(ui.kv("⬆️","Upload",f"{r['upload_mbps']} Mbps",w,12,ui.C))
-        ls.append(ui.kv("📡","Ping",f"{r['ping_ms']} ms",w,12,ui.C))
-        if r.get("result_url"):
-            ls.append(ui.divider(w))
-            ls.append(ui.row(f"{ui.H}🔗 Results URL:{ui.R}", w))
-            ls.append(ui.row(f"{ui.C}{r['result_url']}{ui.R}", w))
-        ls.append(ui.box_bot(w)); _p(ls)
-    except Exception as e: print(f"  {ui.L}❌ {e}{ui.R}")
+        result=st.run_test(); rid=st.save_result(result)
+        _c(); width=ui.box_w()
+        lines=[ui.box_top(width),ui.row(f"{ui.G}✅ SPEED TEST COMPLETE{ui.R}",width),ui.divider(width),
+               ui.kv("⬇️","Download Mbps",f"{result['download_mbps']:.2f}",width,16,ui.C),
+               ui.kv("⬆️","Upload Mbps",f"{result['upload_mbps']:.2f}",width,16,ui.C),
+               ui.kv("📡","Ping ms",f"{result['ping_ms']:.2f}",width,16,ui.C),
+               ui.kv("🔗","Results URL",result.get("result_url") or "—",width,16,ui.V),
+               ui.divider(width),ui.row(f"Saved result id={rid}",width),ui.box_bot(width)]
+        _p(lines); _copy_prompt(result.get("result_url"))
+    except Exception as exc:
+        print(f"  {ui.L}❌ {exc}{ui.R}")
     _w()
+
+
 def _hist():
-    _c(); w = ui.box_w()
-    rows = st.history(20)
-    ls = [ui.box_top(w), ui.row(f"{ui.H}📋 HISTORY{ui.R}", w), ui.divider(w)]
-    for r in rows:
-        dl = f"{r['download_mbps']:.1f}" if r["download_mbps"] else "—"
-        ul = f"{r['upload_mbps']:.1f}" if r["upload_mbps"] else "—"
-        ls.append(ui.row(f"  {ui.L}{r['ts'][:16]} {ui.C}↓{dl} ↑{ul}{ui.R}", w))
-    if not rows: ls.append(ui.row(f"{ui.L}No history{ui.R}", w))
-    ls.append(ui.box_bot(w)); _p(ls); _w()
+    _c(); width=ui.box_w(); rows=st.history(20)
+    lines=[ui.box_top(width),ui.row(f"{ui.H}📋 SPEEDTEST HISTORY{ui.R}",width),ui.divider(width)]
+    for row in rows:
+        dl=f"{row['download_mbps']:.1f}" if row["download_mbps"] is not None else "—"
+        ul=f"{row['upload_mbps']:.1f}" if row["upload_mbps"] is not None else "—"
+        ping=f"{row['ping_ms']:.1f}" if row["ping_ms"] is not None else "—"
+        lines.append(ui.kv("🕒","Time",row["ts"],width,16,ui.V))
+        lines.append(ui.kv("⬇️","Download Mbps",dl,width,16,ui.C))
+        lines.append(ui.kv("⬆️","Upload Mbps",ul,width,16,ui.C))
+        lines.append(ui.kv("📡","Ping ms",ping,width,16,ui.C))
+        lines.append(ui.kv("🔗","Results URL",row.get("result_url") or "—",width,16,ui.V))
+        lines.append(ui.divider(width))
+    if not rows: lines.append(ui.row(f"{ui.L}No history{ui.R}",width))
+    lines.append(ui.box_bot(width)); _p(lines)
+    if rows: _copy_prompt(next((r.get("result_url") for r in rows if r.get("result_url")),None))
+    _w()
+
+
 def interactive_speedtest():
     while True:
         show_main()
-        try: c = input(f"\n  {ui.C}Select (03=back): {ui.R}").strip().lower()
-        except (KeyboardInterrupt, EOFError): print(); break
-        if not c: continue
-        if c in ("3","03","b","back","q"): break
-        if c in ("1","01"): _run()
-        elif c in ("2","02"): _hist()
+        try: choice=input(f"\n  {ui.C}Select (03=back): {ui.R}").strip().lower()
+        except (KeyboardInterrupt,EOFError): print(); break
+        if not choice: continue
+        if choice in ("3","03","b","back","q"): break
+        if choice in ("1","01"): _run()
+        elif choice in ("2","02"): _hist()
         else: print(f"  {ui.L}Unknown{ui.R}"); _w()

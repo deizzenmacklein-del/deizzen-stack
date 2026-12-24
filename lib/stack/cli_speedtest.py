@@ -1,38 +1,73 @@
+"""CLI for speedtest execution and history."""
 import argparse
 from . import speedtest_ui as st
+from . import ui
 
-def _cmd_run(a):
-    print("  Running speed test (~30s)...")
+
+def _copy(url):
+    if not url:
+        print("No results URL is available to copy.")
+        return
     try:
-        r = st.run_test()
-    except Exception as e:
-        print(f"❌ {e}"); return 1
-    rid = st.save_result(r)
-    print()
-    print(f"  download : {r['download_mbps']} Mbps")
-    print(f"  upload   : {r['upload_mbps']} Mbps")
-    print(f"  ping     : {r['ping_ms']} ms")
-    if r.get("result_url"):
-        print(f"  results  : {r['result_url']}")
-    print(f"  saved    : id={rid}")
+        from .clipboard import copy_text
+        copy_text(url)
+        print("Copied to clipboard (if terminal supports OSC52). Fallback: cat /tmp/deizzen-last-copy.txt")
+    except Exception:
+        print(url)
+
+
+def _cmd_run(args):
+    print("  Running speed test (up to 180 seconds)...")
+    try:
+        result = st.run_test()
+        rid = st.save_result(result)
+    except Exception as exc:
+        print(f"❌ {exc}")
+        return 1
+    width = ui.box_w()
+    fields = [ui.box_top(width), ui.row(f"{ui.G}SPEED TEST RESULT{ui.R}", width), ui.divider(width),
+              ui.kv("⬇️", "Download Mbps", f"{result['download_mbps']:.2f}", width, 16, ui.C),
+              ui.kv("⬆️", "Upload Mbps", f"{result['upload_mbps']:.2f}", width, 16, ui.C),
+              ui.kv("📡", "Ping ms", f"{result['ping_ms']:.2f}", width, 16, ui.C),
+              ui.kv("🔗", "Results URL", result.get("result_url") or "—", width, 16, ui.V),
+              ui.divider(width), ui.row(f"Saved result id={rid}", width), ui.box_bot(width)]
+    for line in fields:
+        print(line)
+    if args.copy:
+        _copy(result.get("result_url"))
     return 0
 
-def _cmd_history(a):
-    rows = st.history(a.limit)
-    if not rows: print("  (no results yet)"); return 0
-    print(f"  {'ID':<5} {'TIME':<22} {'DL':<8} {'UL':<8} {'PING':<8} URL")
-    print(f"  {'-'*5} {'-'*22} {'-'*8} {'-'*8} {'-'*8} {'-'*40}")
-    for r in rows:
-        dl = f"{r['download_mbps']:.1f}" if r["download_mbps"] else "—"
-        ul = f"{r['upload_mbps']:.1f}" if r["upload_mbps"] else "—"
-        pg = f"{r['ping_ms']:.1f}" if r["ping_ms"] else "—"
-        print(f"  {r['id']:<5} {r['ts']:<22} {dl:<8} {ul:<8} {pg:<8} {(r.get('result_url') or '—')[:45]}")
+
+def _cmd_history(args):
+    rows = st.history(args.limit)
+    if not rows:
+        print("  (no results yet)")
+        return 0
+    width = ui.box_w()
+    lines = [ui.box_top(width), ui.row(f"{ui.H}SPEEDTEST HISTORY{ui.R}", width), ui.divider(width)]
+    for row in rows:
+        lines.append(ui.kv("⬇️", "Download Mbps", f"{row['download_mbps']:.2f}" if row['download_mbps'] is not None else "—", width, 16, ui.C))
+        lines.append(ui.kv("⬆️", "Upload Mbps", f"{row['upload_mbps']:.2f}" if row['upload_mbps'] is not None else "—", width, 16, ui.C))
+        lines.append(ui.kv("📡", "Ping ms", f"{row['ping_ms']:.2f}" if row['ping_ms'] is not None else "—", width, 16, ui.C))
+        lines.append(ui.kv("🔗", "Results URL", row.get("result_url") or "—", width, 16, ui.V))
+        lines.append(ui.divider(width))
+    lines.append(ui.box_bot(width))
+    for line in lines:
+        print(line)
+    if args.copy:
+        _copy(next((row.get("result_url") for row in rows if row.get("result_url")), None))
     return 0
+
 
 def dispatch(argv):
-    p = argparse.ArgumentParser(prog="menu speedtest")
-    sub = p.add_subparsers(dest="subcommand", required=True)
-    sub.add_parser("run").set_defaults(func=_cmd_run)
-    ph = sub.add_parser("history"); ph.add_argument("--limit", type=int, default=10); ph.set_defaults(func=_cmd_history)
-    args = p.parse_args(argv)
+    parser = argparse.ArgumentParser(prog="menu speedtest")
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+    run = sub.add_parser("run")
+    run.add_argument("--copy", action="store_true", help="copy results URL using OSC52")
+    run.set_defaults(func=_cmd_run)
+    history = sub.add_parser("history")
+    history.add_argument("--limit", type=int, default=10)
+    history.add_argument("--copy", action="store_true", help="copy newest available results URL")
+    history.set_defaults(func=_cmd_history)
+    args = parser.parse_args(argv)
     return args.func(args) or 0
