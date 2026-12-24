@@ -182,6 +182,20 @@ def restore_backup(filename, restart_services=True):
             with tarfile.open(p, "r:gz") as tf:
                 tf.extractall(tmpdir)
 
+        xray_rel = "usr/local/etc/xray/config.json"
+        xray_src = tmpdir / xray_rel
+        if xray_src.exists():
+            try:
+                staged = json.loads(xray_src.read_text(encoding="utf-8"))
+                if not isinstance(staged, dict) or not isinstance(staged.get("inbounds"), list):
+                    raise ValueError("expected a JSON object with an inbounds list")
+                from . import xray_accounts as xa
+                valid, detail = xa._validate_config(xray_src)
+                if not valid:
+                    raise ValueError(detail or "xray -test rejected staged config")
+            except Exception as e:
+                raise RuntimeError(f"backup Xray config invalid: {e}")
+
         db_rel = "var/lib/deizzen-stack/deizzen.db"
         db_src = tmpdir / db_rel
         if db_src.exists():

@@ -110,18 +110,45 @@ def check_quotas(db):
                 cfg_path = xa.xray_config_path()
                 cfg = xa._load_config(cfg_path)
                 inb = xa._find_inbound(cfg, protocol)
-                if inb:
-                    email = f"{username}@{protocol}"
-                    clients = inb.get("settings", {}).get("clients", [])
-                    inb["settings"]["clients"] = [
-                        c for c in clients if c.get("email") != email]
-                    xa._save_config(cfg, cfg_path)
-                    ok, msg = xa._validate_config(cfg_path)
-                    if not ok:
-                        results.append({"username": username, "protocol": protocol,
-                                        "used": used, "quota": quota, "ok": False,
-                                        "detail": f"xray config invalid: {msg}"})
-                        continue
+                if not inb:
+                    raise RuntimeError(f"no {protocol} inbound in xray config")
+                email = f"{username}@{protocol}"
+                clients = inb.get("settings", {}).get("clients", [])
+                prior_cfg = xa._load_config(cfg_path)
+                inb["settings"]["clients"] = [
+                    c for c in clients if c.get("email") != email]
+                xa._save_config(cfg, cfg_path)
+                ok, msg = xa._validate_config(cfg_path)
+                if not ok:
+                    xa._save_config(prior_cfg, cfg_path)
+                    results.append({"username": username, "protocol": protocol,
+                                    "used": used, "quota": quota, "ok": False,
+                                    "detail": f"xray config invalid: {msg}"})
+                    continue
+                rc, out, err = xa._run(["systemctl", "restart", "xray"], timeout=30)
+                if rc != 0:
+                    xa._save_config(prior_cfg, cfg_path)
+                    rollback_rc, rollback_out, rollback_err = xa._run(
+                        ["systemctl", "restart", "xray"], timeout=30)
+                    detail = f"xray restart failed: {err or out}"
+                    if rollback_rc != 0:
+                        detail += f"; rollback restart failed: {rollback_err or rollback_out}"
+                    results.append({"username": username, "protocol": protocol,
+                                    "used": used, "quota": quota, "ok": False,
+                                    "detail": detail})
+                    continue
+                rc, out, err = xa._run(["systemctl", "is-active", "xray"])
+                if rc != 0 or out.strip() != "active":
+                    xa._save_config(prior_cfg, cfg_path)
+                    rollback_rc, rollback_out, rollback_err = xa._run(
+                        ["systemctl", "restart", "xray"], timeout=30)
+                    detail = f"xray did not become active: {err or out}"
+                    if rollback_rc != 0:
+                        detail += f"; rollback restart failed: {rollback_err or rollback_out}"
+                    results.append({"username": username, "protocol": protocol,
+                                    "used": used, "quota": quota, "ok": False,
+                                    "detail": detail})
+                    continue
             except Exception as e:
                 results.append({"username": username, "protocol": protocol,
                                 "used": used, "quota": quota, "ok": False,

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Deizzen Stack test suite — self-contained, no network, no root, no xray."""
+import io
 import json
 import os
 import shutil
@@ -192,6 +193,92 @@ def test_smoke_checks_are_reachable():
     assert text.rfind("exit ") > text.find("bandwidth timer active")
     assert "local WS handshake" in text and "CONNECT handshake" in text
     assert "--protocol all" in text and "no hardcoded runtime domains" in text
+
+def test_quota_enforcement_restarts_xray_and_rolls_back_on_failure():
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import bandwidth, xray_accounts as xa
+    db = DB(); cfg_path = xa.xray_config_path()
+    original_bytes = cfg_path.read_bytes()
+    try:
+        cfg = json.loads(original_bytes)
+        inbound = next(i for i in cfg["inbounds"] if i["protocol"] == "vless")
+        clients = inbound.setdefault("settings", {}).setdefault("clients", [])
+        clients.extend([{"id": "quota-ok-id", "email": "quota_ok_2@vless"},
+                        {"id": "quota-fail-id", "email": "quota_fail_2@vless"}])
+        xa._save_config(cfg, cfg_path)
+        db.conn.execute("INSERT INTO accounts(username,protocol,status,created_at,expires_at,used_bytes,quota_bytes) VALUES('quota_ok_2', 'vless','active','2020-01-01','2030-01-01',100,100)")
+        db.conn.execute("INSERT INTO accounts(username,protocol,status,created_at,expires_at,used_bytes,quota_bytes) VALUES('quota_fail_2', 'vless','active','2020-01-01','2030-01-01',0,100)")
+        db.conn.commit()
+        calls=[]
+        def success(cmd, timeout=10):
+            calls.append(cmd)
+            return (0, "active", "") if cmd[-2:] == ["is-active", "xray"] else (0, "", "")
+        with patch.object(xa, "_validate_config", return_value=(True, "")), patch.object(xa, "_run", side_effect=success):
+            result=bandwidth.check_quotas(db)
+        ok=next(r for r in result if r["username"] == "quota_ok_2")
+        assert ok["ok"] and ["systemctl", "restart", "xray"] in calls
+        assert db.conn.execute("SELECT status FROM accounts WHERE username='quota_ok_2'").fetchone()[0] == "suspended"
+        current=json.loads(cfg_path.read_text())
+        assert not any(c.get("email") == "quota_ok_2@vless" for c in next(i for i in current["inbounds"] if i["protocol"] == "vless")["settings"]["clients"])
+
+        db.conn.execute("UPDATE accounts SET used_bytes=100 WHERE username='quota_fail_2'"); db.conn.commit()
+        before=json.loads(cfg_path.read_text()); restarts=[0]
+        with patch.object(xa, "_validate_config", return_value=(False, "bad filtered config")), patch.object(xa, "_run") as run_mock:
+            invalid=bandwidth.check_quotas(db)
+        invalid_result=next(r for r in invalid if r["username"] == "quota_fail_2")
+        assert not invalid_result["ok"] and "config invalid" in invalid_result["detail"]
+        run_mock.assert_not_called()
+        assert json.loads(cfg_path.read_text()) == before
+        assert db.conn.execute("SELECT status FROM accounts WHERE username='quota_fail_2'").fetchone()[0] == "active"
+
+        def fail_restart(cmd, timeout=10):
+            if cmd == ["systemctl", "restart", "xray"]:
+                restarts[0]+=1
+                return (1, "", "controlled restart failure") if restarts[0] == 1 else (0, "", "")
+            return (0, "active", "")
+        with patch.object(xa, "_validate_config", return_value=(True, "")), patch.object(xa, "_run", side_effect=fail_restart):
+            failed=bandwidth.check_quotas(db)
+        failure=next(r for r in failed if r["username"] == "quota_fail_2")
+        assert not failure["ok"] and "restart failed" in failure["detail"]
+        assert json.loads(cfg_path.read_text()) == before
+        assert db.conn.execute("SELECT status FROM accounts WHERE username='quota_fail_2'").fetchone()[0] == "active"
+    finally:
+        cfg_path.write_bytes(original_bytes)
+        db.close()
+
+def test_backup_rejects_invalid_staged_xray_before_restore():
+    import tarfile
+    from unittest.mock import patch
+    from stack import backup_manager as bm
+    bdir=bm.backups_dir(); path=bdir/"backup-invalid-staged.tar.gz"
+    try:
+        with tarfile.open(path,"w:gz") as tf:
+            manifest=json.dumps({"version":"1","kind":"backup"}).encode()
+            mi=tarfile.TarInfo("manifest.json"); mi.size=len(manifest); tf.addfile(mi,io.BytesIO(manifest))
+            payload=b"{not valid json"
+            xi=tarfile.TarInfo("usr/local/etc/xray/config.json"); xi.size=len(payload); tf.addfile(xi,io.BytesIO(payload))
+        with patch.object(bm,"create_backup",return_value={"filename":"safety.tar.gz"}):
+            try:
+                bm.restore_backup(path.name,restart_services=False)
+                raise AssertionError("invalid staged Xray config must abort restore")
+            except RuntimeError as exc:
+                assert "Xray config invalid" in str(exc)
+    finally:
+        path.unlink(missing_ok=True)
+
+def test_diagnostics_report_dns_failure_cert_disk_and_memory():
+    from unittest.mock import patch
+    from stack import actions
+    with patch.object(actions,"_run",side_effect=lambda cmd,timeout=5: (1,"","DNS lookup failed") if cmd[:2]==["getent","ahostsv4"] else (3,"inactive","inactive")), \
+         patch.object(actions.state,"load",return_value={"DOMAIN":"missing.invalid","PUBLIC_IP":"203.0.113.4"}), \
+         patch("stack.domain_ui._cert_info",return_value={"exists":False}), \
+         patch.object(actions.sysinfo,"public_ipv4",return_value="203.0.113.4"), \
+         patch.object(actions.sysinfo,"disk",return_value=(30,3.0,10.0)), \
+         patch.object(actions.sysinfo,"memory",return_value=(40,2.0,5.0)):
+        text="\\n".join(actions.act_diagnostics(70))
+    for marker in ("NOT RESOLVED", "MISSING for missing.invalid", "Disk", "Memory", "inactive"):
+        assert marker in text, marker
 
 def test_share_link():
     import base64
@@ -765,6 +852,9 @@ def main():
     run("xray_cli_receipt_fields", test_xray_cli_receipt_has_complete_endpoint_fields)
     run("dashboard_live_status", test_dashboard_protocol_and_database_status_are_real)
     run("smoke_checks_reachable", test_smoke_checks_are_reachable)
+    run("quota_restart_rollback", test_quota_enforcement_restarts_xray_and_rolls_back_on_failure)
+    run("backup_rejects_invalid_staged_xray", test_backup_rejects_invalid_staged_xray_before_restore)
+    run("diagnostics_dns_cert_resources", test_diagnostics_report_dns_failure_cert_disk_and_memory)
     run("share_link", test_share_link)
     run("vless_crud", test_vless_crud)
     run("multi_protocol_username", test_multi_protocol_username)

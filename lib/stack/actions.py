@@ -531,22 +531,53 @@ ACTIONS["services"] = act_services
 
 def act_diagnostics(w):
     lines = ui.section("🔧 SERVER DIAGNOSTICS", w)
-    for label, unit in [("SSH","ssh"),("Nginx","nginx"),("Xray","xray"),
-                        ("Deizzen SSH-HTTP","deizzen-ssh-http"),("Certbot","certbot.timer")]:
-        rc, out, _ = _run(["systemctl", "is-active", unit])
+    for label, unit in [("SSH", "ssh"), ("Nginx", "nginx"), ("Xray", "xray"),
+                        ("Deizzen SSH-HTTP", "deizzen-ssh-http"), ("Certbot", "certbot.timer")]:
+        rc, out, err = _run(["systemctl", "is-active", unit])
         st = out.strip() or "inactive"
-        dot = "🟢" if st == "active" else "🔴"
-        col = ui.G if st == "active" else ui.L
+        dot = "🟢" if rc == 0 and st == "active" else "🔴"
+        col = ui.G if rc == 0 and st == "active" else ui.L
         lines.append(ui.row(f"{dot} {ui.L}{label:<18}{ui.R} {col}{st}{ui.R}", w))
+
     conf = state.load()
-    dom = conf.get("DOMAIN")
+    dom = conf.get("DOMAIN", "").strip()
     if dom:
-        rc, out, _ = _run(["getent", "hosts", dom])
-        if out:
-            ip = out.split()[0]
-            expected = sysinfo.public_ipv4()
-            dot = "🟢" if ip == expected else "🔴"
-            lines.append(ui.row(f"{dot} {ui.L}DNS {dom}{ui.R} → {ui.C}{ip}{ui.R}", w))
+        rc, out, err = _run(["getent", "ahostsv4", dom])
+        addresses = sorted({row.split()[0] for row in out.splitlines() if row.split()})
+        expected = sysinfo.public_ipv4()
+        if not addresses:
+            lines.append(ui.row(f"🔴 {ui.L}DNS {dom}{ui.R} → {ui.C}NOT RESOLVED ({err or 'no A record'}){ui.R}", w))
+        else:
+            matches = expected in addresses
+            dot = "🟢" if matches else "🔴"
+            status = ", ".join(addresses)
+            note = "matches public IP" if matches else f"expected {expected}"
+            lines.append(ui.row(f"{dot} {ui.L}DNS {dom}{ui.R} → {ui.C}{status} ({note}){ui.R}", w))
+        try:
+            from .domain_ui import _cert_info
+            cert = _cert_info(dom)
+            if not cert.get("exists"):
+                lines.append(ui.row(f"🔴 {ui.L}TLS certificate{ui.R} → {ui.C}MISSING for {dom}{ui.R}", w))
+            else:
+                status = cert.get("notAfter", "expiry unknown")
+                good = cert.get("valid_7d", False)
+                dot = "🟢" if good else "🔴"
+                lines.append(ui.row(f"{dot} {ui.L}TLS certificate{ui.R} → {ui.C}{status}{ui.R}", w))
+        except Exception as e:
+            lines.append(ui.row(f"🔴 {ui.L}TLS certificate{ui.R} → {ui.C}check failed: {e}{ui.R}", w))
+    else:
+        lines.append(ui.row(f"🔴 {ui.L}DNS / TLS{ui.R} → {ui.C}DOMAIN not configured{ui.R}", w))
+
+    try:
+        pct, used, total = sysinfo.disk()
+        lines.append(ui.row(f"{ui.L}Disk{ui.R} → {ui.C}{pct}% used ({used}/{total} GiB){ui.R}", w))
+    except Exception as e:
+        lines.append(ui.row(f"🔴 {ui.L}Disk{ui.R} → {ui.C}unavailable: {e}{ui.R}", w))
+    try:
+        pct, used, total = sysinfo.memory()
+        lines.append(ui.row(f"{ui.L}Memory{ui.R} → {ui.C}{pct}% used ({used}/{total} GiB){ui.R}", w))
+    except Exception as e:
+        lines.append(ui.row(f"🔴 {ui.L}Memory{ui.R} → {ui.C}unavailable: {e}{ui.R}", w))
     lines.append(ui.box_bot(w))
     return lines
 
