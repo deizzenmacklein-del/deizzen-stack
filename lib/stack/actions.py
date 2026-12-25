@@ -390,7 +390,7 @@ def act_http_custom(w):
     host = conf.get("DOMAIN") or "<your-host>"
 
     active_unit = None
-    for unit in ("deizzen-stack-bridge", "neverbandits-ssh-http"):
+    for unit in ("deizzen-stack-bridge"):
         rc, out, _ = _run(["systemctl", "is-active", unit])
         if out.strip() == "active":
             active_unit = unit
@@ -428,7 +428,7 @@ def act_http_custom(w):
     host = conf.get("DOMAIN") or "<your-host>"
 
     active_unit = None
-    for unit in ("deizzen-stack-relay", "neverbandits-ssh-http"):
+    for unit in ("deizzen-stack-relay"):
         rc, out, _ = _run(["systemctl", "is-active", unit])
         if out.strip() == "active":
             active_unit = unit
@@ -503,7 +503,7 @@ def act_http_custom(w):
     host = conf.get("DOMAIN") or "<your-host>"
 
     active_unit = None
-    for unit in ("deizzen-ssh-http", "neverbandits-ssh-http"):
+    for unit in ("deizzen-ssh-http"):
         rc, out, _ = _run(["systemctl", "is-active", unit])
         if out.strip() == "active":
             active_unit = unit
@@ -907,10 +907,10 @@ def act_http_custom(w):
         ws_port = cfg.get("SSH_WS_PORT", "80")
         host = cfg.get("DOMAIN") or "<your-host>"
     except Exception:
-        ws_port, host = "80", "<your-host>"
+        ws_port, host, cfg = "80", "<your-host>", {}
 
     active_unit = None
-    for unit in ("deizzen-ssh-http", "neverbandits-ssh-http"):
+    for unit in ("deizzen-ssh-http"):
         rc, out, _ = _run(["systemctl", "is-active", unit])
         if out.strip() == "active":
             active_unit = unit
@@ -944,9 +944,10 @@ def act_http_custom(w):
 
     lines.append(ui.divider(w))
     lines.append(ui.row(f"{ui.H}Examples (host is user-configurable){ui.R}", w))
-    lines.append(ui.row(f"{ui.C}CONNECT [host]:GET HTTP/1.1{ui.R}", w))
-    lines.append(ui.row(f"{ui.C}[crlf][Host]: [host_port][crlf][crlf]{ui.R}", w))
-    lines.append(ui.row(f"{ui.C}GET / HTTP/1.1 [crlf] Host: [host] [crlf] Upgrade: websocket{ui.R}", w))
+    builtin = cfg.get("PAYLOAD_BUILTIN_HOST") or host
+    lines.append(ui.row(f"{ui.C}CONNECT {host}:GET HTTP/1.1[crlf]Host: {builtin}[crlf][crlf]{ui.R}", w))
+    lines.append(ui.row(f"{ui.C}GET / HTTP/1.1[crlf]Host: {builtin}[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]{ui.R}", w))
+    lines.append(ui.row(f"{ui.L}Set builtin host: menu config set PAYLOAD_BUILTIN_HOST your.builtin.host{ui.R}", w))
 
     lines.append(ui.divider(w))
     lines.append(ui.row(f"{ui.L}CLI: menu payloads show | set-verbs | set-hosts | test{ui.R}", w))

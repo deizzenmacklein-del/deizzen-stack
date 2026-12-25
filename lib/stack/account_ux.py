@@ -60,3 +60,96 @@ def boxed_receipt(title, fields, width=None, link=None):
 def expiry_arg(value):
     """Convert accepted expiry input to days for current account APIs."""
     return parse_expiry(value)[0]
+
+
+def _strip_ansi(text):
+    import re
+    return re.sub(r"\033\[[0-9;]*m", "", str(text))
+
+
+def ssh_receipt_fields(info, cfg=None, quota_bytes=None):
+    """Build the standard SSH account receipt fields from live config + account data.
+
+    Nothing about the server is hardcoded here: host, IP, ports and the
+    payload's builtin host all come from stack.conf (DOMAIN, PUBLIC_IP,
+    SSH_WS_PORT, PAYLOAD_BUILTIN_HOST). Username, password, expiry and
+    quota come from the account record / DB. Quota is resolved by the
+    caller from accounts.quota_bytes (0 = Unlimited) when not passed.
+    """
+    if cfg is None:
+        from . import state
+        cfg = state.load()
+    host = cfg.get("DOMAIN") or cfg.get("PUBLIC_IP") or "—"
+    ip = cfg.get("PUBLIC_IP") or host
+    ws_port = cfg.get("SSH_WS_PORT") or "80"
+    builtin = cfg.get("PAYLOAD_BUILTIN_HOST") or host
+    linux_user = info.get("linux_username") or info.get("username") or "—"
+    payload_lines = [
+        f"CONNECT {host}:GET HTTP/1.1[crlf]Host: {builtin}[crlf][crlf]",
+        f"GET / HTTP/1.1[crlf]Host: {builtin}[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]",
+    ]
+    if quota_bytes is None:
+        quota_bytes = info.get("quota_bytes") or 0
+    try:
+        quota_bytes = int(quota_bytes or 0)
+    except (TypeError, ValueError):
+        quota_bytes = 0
+    if quota_bytes and quota_bytes > 0:
+        quota_text = f"{quota_bytes / (1024 ** 3):g} GB"
+    else:
+        quota_text = "Unlimited"
+    exp_date, _remaining = expiry_details(info["expires_at"])
+    return [
+        ("Username", info.get("username") or "—"),
+        ("Password", info.get("password") or "—"),
+        ("Expired On", exp_date),
+        ("Bandwidth quota", quota_text),
+        ("IP Address", ip),
+        ("Host", host),
+        ("SSH-WS", ws_port),
+        ("SSH", f"{host}:{ws_port}@{linux_user}:{info.get('password') or '—'}"),
+        ("Payload (copy into HTTP Custom)", "\n".join(payload_lines)),
+    ]
+
+
+def ssh_receipt_text(info, cfg=None, quota_bytes=None):
+    """Plain-text (ANSI-free) version of the standard SSH receipt, for copy/print."""
+    fields = ssh_receipt_fields(info, cfg=cfg, quota_bytes=quota_bytes)
+    lines = []
+    for key, value in fields:
+        if key.startswith("Payload"):
+            lines.append(f"{key} :")
+            lines.extend(str(value).splitlines())
+        else:
+            lines.append(f"{key} : {value}")
+    return "\n".join(lines)
+
+
+def ssh_receipt_lines(info, cfg=None, quota_bytes=None, width=None):
+    """Boxed terminal lines for the standard SSH receipt (menu + CLI)."""
+    width = width or ui.box_w()
+    fields = ssh_receipt_fields(info, cfg=cfg, quota_bytes=quota_bytes)
+    lines = [ui.box_top(width), ui.row(f"{ui.H}SSH ACCOUNT{ui.R}", width), ui.divider(width)]
+    for key, value in fields:
+        if key.startswith("Payload"):
+            lines.append(ui.row(f"{ui.H}{key} :{ui.R}", width))
+            inner = max(20, width - 4)
+            for payload_line in str(value).splitlines():
+                chunk = ""
+                for char in payload_line:
+                    if ui.vlen(chunk + char) > inner:
+                        lines.append(ui.row(f"{ui.C}{chunk}{ui.R}", width))
+                        chunk = char
+                    else:
+                        chunk += char
+                if chunk:
+                    lines.append(ui.row(f"{ui.C}{chunk}{ui.R}", width))
+        else:
+            lines.append(ui.kv("•", key, str(value), width, max(12, len(key)), ui.V))
+    lines.append(ui.box_bot(width))
+    return lines
+
+
+def plain_receipt_text(lines):
+    """Strip ANSI codes from boxed receipt lines so P/C copy plain text."""
+    return "\n".join(_strip_ansi(line).rstrip() for line in lines)

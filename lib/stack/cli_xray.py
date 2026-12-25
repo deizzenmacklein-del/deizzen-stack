@@ -2,8 +2,8 @@
 import argparse
 from .db import DB
 from . import xray_accounts as xray
-from .account_ux import boxed_receipt, expiry_details
-from .clipboard import prompt_copy
+from .account_ux import boxed_receipt, expiry_details, plain_receipt_text
+from .clipboard import prompt_copy_full
 
 PROTOS = ("vless", "vmess", "trojan")
 
@@ -62,8 +62,15 @@ def _do_renew(proto, a):
     db = DB()
     try:
         r = xray.renew_xray_account(db, proto, a.username, days=a.days)
-        print(f"✅ renewed {a.username} ({proto})")
-        print(f"  new expires: {r['expires_at']}")
+        info = xray.account_info(db, proto, a.username) or {}
+        info.update(r)
+        try:
+            link = xray.share_link(proto, a.username, info["credential"]) if info.get("credential") else ""
+        except Exception:
+            link = ""
+        lines = _receipt(proto, a.username, info, link)
+        for line in lines: print(line)
+        _copy_prompt(plain_receipt_text(lines), getattr(a, "copy", False))
         return 0
     except Exception as e:
         print(f"❌ {e}"); return 1
@@ -126,6 +133,7 @@ def dispatch(argv):
         p = argparse.ArgumentParser(prog=f"menu {proto} renew")
         p.add_argument("username")
         p.add_argument("--days", default="30")
+        p.add_argument("--copy", action="store_true")
         return _do_renew(proto, p.parse_args(rest))
     if subcmd == "delete":
         p = argparse.ArgumentParser(prog=f"menu {proto} delete")
@@ -148,23 +156,24 @@ def _receipt(proto, name, info, link):
     fields=[("Username",name),("Protocol",proto),("Credential/UUID/password",info.get("credential") or "—"),("Xray ID",f"{name}@{proto}"),("Expires",f"{exp} ({left} days)"),("Server",host),("Port",port),("Path",path),("Transport","ws"),("TLS","tls")]
     return boxed_receipt(f"{proto.upper()} ACCOUNT RECEIPT",fields,link=link)
 
-def _copy_prompt(link, enabled=False):
+def _copy_prompt(text, enabled=False):
     if enabled:
         from .clipboard import copy_text, FALLBACK
-        if copy_text(link):
+        if copy_text(text):
             print(f"Clipboard request sent; if your terminal blocks OSC 52, the value is saved on the VPS at {FALLBACK}")
         else:
             print(f"No interactive clipboard available; the value is saved on the VPS at {FALLBACK}")
         return
-    prompt_copy(link, "share link")
+    prompt_copy_full(text, "account receipt")
 
 def _do_create(proto,a):
     db=DB()
     try:
         info=xray.create_xray_account(db,proto,a.username,days=a.days,notes=a.notes or "")
         link=xray.share_link(proto,a.username,info["credential"])
-        for line in _receipt(proto,a.username,info,link): print(line)
-        _copy_prompt(link,getattr(a,"copy",False)); return 0
+        lines=_receipt(proto,a.username,info,link)
+        for line in lines: print(line)
+        _copy_prompt(plain_receipt_text(lines),getattr(a,"copy",False)); return 0
     except Exception as e: print(f"❌ {e}"); return 1
     finally: db.close()
 
@@ -174,7 +183,8 @@ def _do_info(proto,a):
         info=xray.account_info(db,proto,a.username)
         if not info: print(f"❌ account '{a.username}' not found for {proto}"); return 1
         link=xray.share_link(proto,a.username,info["credential"]) if info.get("credential") else ""
-        for line in _receipt(proto,a.username,info,link): print(line)
-        if link: _copy_prompt(link,getattr(a,"copy",False))
+        lines=_receipt(proto,a.username,info,link)
+        for line in lines: print(line)
+        _copy_prompt(plain_receipt_text(lines),getattr(a,"copy",False))
         return 0
     finally: db.close()

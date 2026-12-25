@@ -3,8 +3,8 @@ import sys
 from .db import DB
 from . import ssh_accounts as ssh
 from . import ui
-from .account_ux import boxed_receipt, expiry_details
-from .clipboard import prompt_copy
+from .account_ux import expiry_details, ssh_receipt_lines, ssh_receipt_text
+from .clipboard import prompt_copy_full
 
 CLEAR = "\033[2J\033[H"
 
@@ -80,6 +80,7 @@ def _create():
         days_s = input(f"  {ui.C}Expiry (days or YYYY-MM-DD) [30]: {ui.R}").strip()
         days = days_s or "30"
         pw = _read_password()
+        quota_s = input(f"  {ui.C}Bandwidth quota (GB, lifetime; 0 = unlimited) [0]: {ui.R}").strip()
         notes = input(f"  {ui.C}Notes (optional): {ui.R}").strip()
     except (KeyboardInterrupt, EOFError):
         print(); return
@@ -90,24 +91,28 @@ def _create():
     db = DB()
     try:
         info = ssh.create_ssh_account(db, username, days=days, password=pw, notes=notes)
+        quota_bytes = 0
+        try:
+            quota_gb = float(quota_s) if str(quota_s).strip() else 0
+        except ValueError:
+            quota_gb = 0
+        if quota_gb and quota_gb > 0:
+            quota_bytes = int(quota_gb * (1024 ** 3))
+            try:
+                from .bandwidth import set_quota
+                set_quota(db, "ssh", username, quota_bytes)
+            except Exception:
+                quota_bytes = 0
         _clear()
         w = ui.box_w()
-        lines = [ui.box_top(w), ui.row(f"{ui.G}✅ SSH ACCOUNT CREATED{ui.R}", w),
-                 ui.divider(w)]
-        lines.append(ui.kv("👤", "Username", info["username"], w, 12, ui.V))
-        lines.append(ui.kv("🔑", "Password", info["password"], w, 12, ui.V))
-        lines.append(ui.kv("📅", "Expires", info["expires_at"], w, 12, ui.C))
-        lines.append(ui.kv("🆔", "UID", str(info["uid"]), w, 12, ui.V))
-        # Rich receipt below replaces the abbreviated legacy display.
-        _ssh_details = info
+        info["quota_bytes"] = quota_bytes
+        receipt_lines = ssh_receipt_lines(info)
+        for receipt_line in receipt_lines:
+            print(receipt_line)
         try:
-            snap = __import__("stack.state", fromlist=["load"]).load()
-            host = snap.get("DOMAIN") or snap.get("PUBLIC_IP") or "—"
-            exp, rem = expiry_details(info["expires_at"])
-            login = f"ssh {info.get('linux_username', info['username'])}@{host}"
-            for receipt_line in boxed_receipt("SSH ACCOUNT RECEIPT", [("Username",info["username"]),("Password",info["password"]),("Expired On",f"{exp} ({rem} days)"),("Bandwidth quota","Unlimited"),("Status","Active"),("IP Address",snap.get("PUBLIC_IP") or "—"),("Host",host),("SSH Port",snap.get("SSH_PORT","22")),("SSH-WS Port",snap.get("SSH_WS_PORT","80")),("Payload","CONNECT [host]:GET HTTP/1.1[crlf][Host]: [host_port][crlf][crlf]"),("Share/login command",login)]): print(receipt_line)
-            prompt_copy(login, "SSH login command")
-        except (EOFError, KeyboardInterrupt): pass
+            prompt_copy_full(ssh_receipt_text(info, quota_bytes=quota_bytes), "SSH account receipt")
+        except (EOFError, KeyboardInterrupt):
+            pass
     except Exception as e:
         print(f"  {ui.L}❌ {e}{ui.R}")
     finally:
@@ -166,25 +171,15 @@ def _info():
                     lines.append(ui.kv("•", k, str(info[k]), w, 15, ui.V))
             lines.append(ui.box_bot(w))
             _print(lines)
-            from . import state
-            snap = state.load()
-            host = snap.get("DOMAIN") or snap.get("PUBLIC_IP") or "—"
-            link = f"ssh {info.get('linux_username') or username}@{host}"
             info["password"] = ssh.get_ssh_password(db, username)
-            expires, remaining = expiry_details(info.get("expires_at"))
-            receipt = [
-                ("Username", username), ("Password", info.get("password") or "—"),
-                ("Expired On", f"{expires} ({remaining} days)"),
-                ("Bandwidth quota", "Unlimited"), ("Status", info.get("status", "—")),
-                ("IP Address", snap.get("PUBLIC_IP") or "—"), ("Host", host),
-                ("SSH Port", snap.get("SSH_PORT", "22")),
-                ("SSH-WS Port", snap.get("SSH_WS_PORT", "80")),
-                ("Payload", "CONNECT [host]:GET HTTP/1.1[crlf][Host]: [host_port][crlf][crlf]"),
-                ("Share/login command", link),
-            ]
-            for receipt_line in boxed_receipt("SSH ACCOUNT RECEIPT", receipt):
+            try:
+                quota_bytes = int(info.get("quota_bytes") or 0)
+            except (TypeError, ValueError):
+                quota_bytes = 0
+            info["quota_bytes"] = quota_bytes
+            for receipt_line in ssh_receipt_lines(info, quota_bytes=quota_bytes):
                 print(receipt_line)
-            prompt_copy(link, "SSH login command")
+            prompt_copy_full(ssh_receipt_text(info, quota_bytes=quota_bytes), "SSH account receipt")
     finally:
         db.close()
     _wait()
@@ -207,8 +202,17 @@ def _renew():
     try:
         r = ssh.renew_ssh_account(db, username, days=days)
         _clear()
-        print(f"  {ui.G}✅ renewed {username}{ui.R}")
-        print(f"  {ui.L}new expires: {ui.C}{r['expires_at']}{ui.R}")
+        info = ssh.account_info(db, username) or {}
+        info.update(r)
+        info["password"] = ssh.get_ssh_password(db, username)
+        try:
+            quota_bytes = int(info.get("quota_bytes") or 0)
+        except (TypeError, ValueError):
+            quota_bytes = 0
+        info["quota_bytes"] = quota_bytes
+        for receipt_line in ssh_receipt_lines(info, quota_bytes=quota_bytes):
+            print(receipt_line)
+        prompt_copy_full(ssh_receipt_text(info, quota_bytes=quota_bytes), "SSH account receipt")
     except Exception as e:
         print(f"  {ui.L}❌ {e}{ui.R}")
     finally:

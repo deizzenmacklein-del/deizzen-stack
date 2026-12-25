@@ -4,8 +4,8 @@ import sys
 from .db import DB
 from . import ssh_accounts as ssh
 from . import ui
-from .account_ux import boxed_receipt, expiry_details
-from .clipboard import prompt_copy
+from .account_ux import ssh_receipt_lines, ssh_receipt_text
+from .clipboard import prompt_copy_full
 
 
 def _fmt_table(accounts):
@@ -21,32 +21,39 @@ def _fmt_table(accounts):
         print(f"  {a['username']:<20} {a['status']:<10} {exp:<22} {str(uid):<6} {notes}")
 
 
-def _ssh_receipt(info, link=None):
-    from . import state
-    snap=state.load(); host=snap.get("DOMAIN") or snap.get("PUBLIC_IP") or "—"
-    exp, remaining=expiry_details(info["expires_at"])
-    payload=f"CONNECT [host]:GET HTTP/1.1[crlf][Host]: [host_port][crlf][crlf]"
-    fields=[("Username", info["username"]),("Password",info.get("password") or "—"),("Expired On",f"{exp} ({remaining} days)"),("Bandwidth quota","Unlimited"),("Status","Active"),("IP Address",snap.get("PUBLIC_IP") or "—"),("Host",host),("SSH Port",snap.get("SSH_PORT","22")),("SSH-WS Port",snap.get("SSH_WS_PORT","80")),("Payload",payload),("Share / login command",link or f"ssh {info.get('linux_username') or info['username']}@{host}")]
-    return boxed_receipt("SSH ACCOUNT RECEIPT",fields)
+def _ssh_receipt(info, quota_bytes=None):
+    return ssh_receipt_lines(info, quota_bytes=quota_bytes)
 
-def _copy_prompt(link, enabled=False):
+def _copy_prompt(text, enabled=False):
     if enabled:
         from .clipboard import copy_text, FALLBACK
-        if copy_text(link):
+        if copy_text(text):
             print(f"Clipboard request sent; if your terminal blocks OSC 52, the value is saved on the VPS at {FALLBACK}")
         else:
             print(f"No interactive clipboard available; the value is saved on the VPS at {FALLBACK}")
         return
-    prompt_copy(link, "SSH login command")
+    prompt_copy_full(text, "SSH account receipt")
 
 def cmd_create(args):
     db=DB()
     try:
         info=ssh.create_ssh_account(db,args.username,days=args.days,password=args.password,notes=args.notes or "")
-        host=__import__('stack.state',fromlist=['load']).load().get("DOMAIN") or "—"
-        link=f"ssh {info.get('linux_username',info['username'])}@{host}"
-        for line in _ssh_receipt(info,link): print(line)
-        _copy_prompt(link,args.copy); return 0
+        quota_bytes = 0
+        quota_gb = getattr(args, "quota_gb", 0) or 0
+        try:
+            quota_gb = float(quota_gb)
+        except (TypeError, ValueError):
+            quota_gb = 0
+        if quota_gb and quota_gb > 0:
+            quota_bytes = int(quota_gb * (1024 ** 3))
+            try:
+                from .bandwidth import set_quota
+                set_quota(db, "ssh", args.username, quota_bytes)
+            except Exception:
+                quota_bytes = 0
+        info["quota_bytes"] = quota_bytes
+        for line in _ssh_receipt(info, quota_bytes=quota_bytes): print(line)
+        _copy_prompt(ssh_receipt_text(info, quota_bytes=quota_bytes), getattr(args, "copy", False)); return 0
     except Exception as e: print(f"❌ {e}"); return 1
     finally: db.close()
 
@@ -66,10 +73,13 @@ def cmd_info(args):
         info=ssh.account_info(db,args.username)
         if not info: print(f"❌ account '{args.username}' not found"); return 1
         info["password"]=ssh.get_ssh_password(db,args.username)
-        host=__import__('stack.state',fromlist=['load']).load().get("DOMAIN") or "—"
-        link=f"ssh {info.get('linux_username') or args.username}@{host}"
-        for line in _ssh_receipt(info,link): print(line)
-        _copy_prompt(link,args.copy); return 0
+        try:
+            quota_bytes = int(info.get("quota_bytes") or 0)
+        except (TypeError, ValueError):
+            quota_bytes = 0
+        info["quota_bytes"] = quota_bytes
+        for line in _ssh_receipt(info, quota_bytes=quota_bytes): print(line)
+        _copy_prompt(ssh_receipt_text(info, quota_bytes=quota_bytes), getattr(args, "copy", False)); return 0
     finally: db.close()
 
 def cmd_delete(args):
@@ -90,8 +100,16 @@ def cmd_renew(args):
     db = DB()
     try:
         r = ssh.renew_ssh_account(db, args.username, days=args.days)
-        print(f"✅ renewed {args.username}")
-        print(f"  new expires: {r['expires_at']}")
+        info = ssh.account_info(db, args.username) or {}
+        info.update(r)
+        info["password"] = ssh.get_ssh_password(db, args.username)
+        try:
+            quota_bytes = int(info.get("quota_bytes") or 0)
+        except (TypeError, ValueError):
+            quota_bytes = 0
+        info["quota_bytes"] = quota_bytes
+        for line in _ssh_receipt(info, quota_bytes=quota_bytes): print(line)
+        _copy_prompt(ssh_receipt_text(info, quota_bytes=quota_bytes), getattr(args, "copy", False))
         return 0
     except ValueError as e:
         print(f"❌ {e}"); return 1
@@ -126,6 +144,7 @@ def dispatch(argv):
     pc.add_argument("--days", default="30")
     pc.add_argument("--password", default=None, help="auto-generated if omitted")
     pc.add_argument("--notes", default="")
+    pc.add_argument("--quota-gb", type=float, default=0, help="lifetime bandwidth quota in GB (0 = unlimited)")
     pc.add_argument("--copy", action="store_true")
     pc.set_defaults(func=cmd_create)
 
@@ -146,6 +165,7 @@ def dispatch(argv):
     pr = sub.add_parser("renew", help="extend expiry")
     pr.add_argument("username")
     pr.add_argument("--days", default="30")
+    pr.add_argument("--copy", action="store_true")
     pr.set_defaults(func=cmd_renew)
 
     pe = sub.add_parser("expire", help="run expiry worker now")

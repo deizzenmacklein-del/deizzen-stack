@@ -20,6 +20,7 @@ KEY_DOCS = {
     "TROJAN_PORT":    "Internal Xray Trojan WS port (loopback)",
     "XRAY_API_PORT":  "Internal Xray stats API port (loopback)",
     "PUBLIC_IP":      "Public IPv4 of this server",
+    "PAYLOAD_BUILTIN_HOST": "Builtin Host used in SSH-WS payloads (blank = DOMAIN)",
 }
 
 def validate(key, value):

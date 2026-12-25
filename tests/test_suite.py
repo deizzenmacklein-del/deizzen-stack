@@ -175,7 +175,7 @@ def test_dashboard_protocol_and_database_status_are_real():
         ("systemctl", "is-active", "xray"): "inactive",
         ("systemctl", "is-active", "ssh"): "active",
         ("systemctl", "is-active", "deizzen-ssh-http"): "inactive",
-        ("systemctl", "is-active", "neverbandits-ssh-http"): "inactive",
+        ("systemctl", "is-active", "deizzen-ssh-http"): "inactive",
     }.get(tuple(cmd), default)), patch.object(sysinfo, "ssh_port", return_value="22"), \
          patch.object(sysinfo, "relay_port", return_value="80"):
         rows = sysinfo.protocols()
@@ -1258,11 +1258,67 @@ def test_account_ux_validation_expiry_receipts_clipboard():
     assert "request sent" in output.getvalue()
 
 
+def test_no_foreign_brand_names():
+    import re
+    banned = re.compile(r"godslov[e]|ispbandi[t]|neverbandi[t]", re.I)
+    roots = [REPO / "lib", REPO / "bin", REPO / "tests", REPO / "docs"]
+    files = [REPO / "install.sh", REPO / "README.md", REPO / "CHANGELOG.md"]
+    for root in roots:
+        files.extend(p for p in root.rglob("*") if p.is_file())
+    for path in files:
+        if path.name == "test_suite.py":
+            continue
+        text = path.read_text(errors="ignore")
+        assert not banned.search(text), f"foreign brand name in {path.relative_to(REPO)}"
+
+
+def test_ssh_receipt_template_dynamic():
+    from stack.account_ux import ssh_receipt_text, ssh_receipt_fields
+    from stack.clipboard import prompt_copy_full
+    info = {"username": "Deizzen", "password": "1234",
+            "expires_at": "2027-01-01T00:00:00Z", "linux_username": "Deizzen"}
+    cfg = {"DOMAIN": "node.example.com", "PUBLIC_IP": "203.0.113.10",
+           "SSH_WS_PORT": "80", "PAYLOAD_BUILTIN_HOST": "builtin.example.net"}
+    text = ssh_receipt_text(info, cfg=cfg)
+    assert "Username : Deizzen" in text
+    assert "Password : 1234" in text
+    assert "Expired On : 2027-01-01" in text
+    assert "Bandwidth quota : Unlimited" in text
+    assert "IP Address : 203.0.113.10" in text
+    assert "Host : node.example.com" in text
+    assert "SSH-WS : 80" in text
+    assert "SSH : node.example.com:80@Deizzen:1234" in text
+    assert "CONNECT node.example.com:GET HTTP/1.1[crlf]Host: builtin.example.net[crlf][crlf]" in text
+    assert "GET / HTTP/1.1[crlf]Host: builtin.example.net[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]" in text
+    # Nothing hardcoded: different config produces different receipt.
+    other = ssh_receipt_text(info, cfg={"DOMAIN": "other.example.com", "PUBLIC_IP": "203.0.113.9", "SSH_WS_PORT": "8080"})
+    assert "Host : other.example.com" in other
+    assert "SSH-WS : 8080" in other
+    assert "CONNECT other.example.com:GET HTTP/1.1[crlf]Host: other.example.com[crlf][crlf]" in other
+    assert "node.example.com" not in other
+    # Quota renders in GB when set, Unlimited when 0.
+    fields = dict(ssh_receipt_fields(info, cfg=cfg, quota_bytes=5 * 1024 ** 3))
+    assert fields["Bandwidth quota"] == "5 GB"
+    # P prints the full receipt text.
+    import io
+    from unittest.mock import patch
+    class InputTTY(io.StringIO):
+        def isatty(self): return True
+    output = io.StringIO()
+    with patch("stack.clipboard.sys.stdin", InputTTY()), \
+         patch("stack.clipboard._read_key", return_value="p"), \
+         patch("sys.stdout", output):
+        assert prompt_copy_full(text, "SSH account receipt") == "printed"
+    assert "CONNECT node.example.com:GET" in output.getvalue()
+
+
 def main():
     print(f"Test dir: {TEST_DIR}")
     print()
     print("=== Deizzen Stack test suite ===")
     run("account_ux_validation_expiry_receipts_clipboard", test_account_ux_validation_expiry_receipts_clipboard)
+    run("no_foreign_brand_names", test_no_foreign_brand_names)
+    run("ssh_receipt_template_dynamic", test_ssh_receipt_template_dynamic)
     run("db_migrations", test_db_migrations)
     run("config_validation", test_config_validation)
     run("config_domain_edit_sync", test_config_domain_edit_sync)

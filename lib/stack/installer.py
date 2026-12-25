@@ -250,6 +250,9 @@ def write_stack_conf(args, ip):
         "INSTALLED_AT": existing.get("INSTALLED_AT", datetime.utcnow().isoformat() + "Z"),
         "INSTALLER_VERSION": "0.1.0",
     }
+    payload_host = getattr(args, "payload_builtin_host", None) or existing.get("PAYLOAD_BUILTIN_HOST", "")
+    if payload_host:
+        conf["PAYLOAD_BUILTIN_HOST"] = payload_host
     for key, value in existing.items():
         if key not in conf:
             conf[key] = value
@@ -889,6 +892,7 @@ def main():
     p.add_argument("--vmess-port", type=int, default=10002)
     p.add_argument("--trojan-port", type=int, default=10003)
     p.add_argument("--xray-api-port", type=int, default=10085)
+    p.add_argument("--payload-builtin-host", default=None, help="builtin Host used in SSH-WS payloads (default: domain)")
     p.add_argument("--source", default=".")
     p.add_argument("--skip-dns-check", action="store_true")
     p.add_argument("--skip-packages", action="store_true")
@@ -1006,9 +1010,7 @@ def detect_existing_setup():
     warnings = []
     if Path("/etc/nginx/sites-enabled/deizzen-xray.conf").exists():
         warnings.append("manual nginx site: /etc/nginx/sites-enabled/deizzen-xray.conf")
-    if Path("/etc/systemd/system/neverbandits-ssh-http.service").exists():
-        warnings.append("legacy unit: neverbandits-ssh-http.service")
-    rc, out, _ = run(["systemctl", "is-active", "neverbandits-ssh-http"])
+    rc, out, _ = run(["systemctl", "is-active"])
     if out.strip() == "active":
         warnings.append("legacy service active (owns port 80)")
     return warnings

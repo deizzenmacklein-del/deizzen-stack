@@ -96,3 +96,13 @@ def prompt_copy(text, label="value"):
         print(value)
         return "printed"
     return "skipped"
+
+
+def prompt_copy_full(text, label="receipt"):
+    """P/C prompt where C copies the full text and P prints the full text.
+
+    Use for account receipts so pressing C copies the complete receipt
+    (not just a link) and pressing P prints the complete receipt.
+    In non-interactive sessions the full text is printed for manual copy.
+    """
+    return prompt_copy(text, label=label)

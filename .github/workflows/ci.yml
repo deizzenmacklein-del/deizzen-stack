@@ -22,5 +22,13 @@ jobs:
       - name: Syntax-check shell scripts
         run: bash -n install.sh tests/smoke.sh
 
+      - name: Reject foreign brand names and hardcoded hosts
+        run: |
+          if grep -rniE 'godslov[e]|ispbandi[t]|neverbandi[t]' lib bin install.sh tests docs README.md CHANGELOG.md 2>/dev/null; then
+            echo "ERROR: foreign brand name found in repository" >&2
+            exit 1
+          fi
+          echo "OK: no foreign brand names"
+
       - name: Run test suite
         run: python3 tests/test_suite.py
