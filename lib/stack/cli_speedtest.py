@@ -88,16 +88,17 @@ def _cmd_history(args):
         lines.append(ui.kv("🔼", "Upload", f"{row['upload_mbps']:.2f} Mbps" if row['upload_mbps'] is not None else "—", width, 16, ui.C))
         lines.append(ui.kv("📡", "Ping", f"{row['ping_ms']:.2f} ms" if row['ping_ms'] is not None else "—", width, 16, ui.C))
         lines.append(ui.kv("💻", "Test server", row.get("server_name") or "Not reported", width, 16, ui.V))
-        if row.get("result_url"):
-            lines.append(ui.kv("🔗", "Result link", row["result_url"], width, 16, ui.C))
+        link = st.result_link(row)  # normalizes old .png share URLs to the page
+        if link:
+            lines.append(ui.kv("🔗", "Result link", link, width, 16, ui.C))
         else:
-            lines.append(ui.kv("🔗", "Result link", "Not available (older result)", width, 16, ui.V))
+            lines.append(ui.kv("🔗", "Result link", "No share link for this run", width, 16, ui.V))
         lines.append(ui.divider(width))
     lines.append(ui.box_bot(width))
     for line in lines:
         print(line)
     if args.copy:
-        _copy_link(next((row.get("result_url") for row in rows if row.get("result_url")), None))
+        _copy_link(next((st.result_link(row) for row in rows if st.result_link(row)), None))
     return 0
 
 

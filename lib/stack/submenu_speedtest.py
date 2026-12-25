@@ -129,18 +129,18 @@ def _hist():
         lines.append(ui.kv("🔼", "Upload", _metric(row["upload_mbps"], " Mbps"), width, 16, ui.C))
         lines.append(ui.kv("📡", "Ping", _metric(row["ping_ms"], " ms"), width, 16, ui.C))
         lines.append(ui.kv("💻", "Test server", row.get("server_name") or "Not reported", width, 16, ui.V))
-        link = row.get("result_url")
+        link = st.result_link(row)  # normalizes old .png share URLs to the page
         if link:
             lines.append(ui.kv("🔗", "Result link", link, width, 16, ui.C))
         else:
-            lines.append(ui.kv("🔗", "Result link", "Not available (older result)", width, 16, ui.V))
+            lines.append(ui.kv("🔗", "Result link", "No share link for this run", width, 16, ui.V))
         lines.append(ui.divider(width))
     if not rows:
         lines.append(ui.row(f"{ui.L}No history{ui.R}", width))
     lines.append(ui.box_bot(width))
     _p(lines)
     if rows:
-        _copy_prompt(next((row.get("result_url") for row in rows if row.get("result_url")), None))
+        _copy_prompt(next((st.result_link(row) for row in rows if st.result_link(row)), None))
     _w()
 
 

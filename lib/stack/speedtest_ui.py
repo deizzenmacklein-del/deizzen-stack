@@ -36,16 +36,36 @@ def report_parts(path):
 
 
 def result_link(result):
-    """Official share link for a run, or None if the CLI gave none."""
+    """Official Speedtest.net RESULT PAGE link for a run, or None.
+
+    The Ubuntu/sivel `speedtest-cli --share` returns an *image* URL
+    (`https://www.speedtest.net/result/<id>.png`) — opening it in a
+    browser shows only the cropped result picture, not the result
+    page. The same result's real page is the URL without `.png`.
+    Always normalize to the page so users get the real Ookla result
+    (measured download/upload/ping, server, time) when they open it.
+    """
     if not result:
         return None
     url = result.get("result_url")
     if url:
-        return url
+        return _page_url(url)
     test_id = result.get("test_id")
     if test_id is not None:
         return f"https://www.speedtest.net/result/{test_id}"
     return None
+
+def _page_url(url):
+    """Convert a speedtest share-image URL to the result page URL."""
+    if not url:
+        return None
+    u = str(url).strip()
+    # sivel --share: .../result/<id>.png  ->  .../result/<id>
+    if u.lower().endswith(".png"):
+        u = u[:-4]
+    # Old sivel text format: .../my-result/<id> -> .../result/<id>
+    u = re.sub(r"/my-result/", "/result/", u)
+    return u or None
 
 
 def wrap_link(url, width=44):
@@ -134,9 +154,9 @@ def parse_json(output):
         "download_mbps": download,
         "upload_mbps": upload,
         "ping_ms": ping,
-        # Official share link when the CLI provides one (Ookla result.url,
-        # or result.id below). This is what the user copies/shares.
-        "result_url": (data.get("result") or {}).get("url") if isinstance(data.get("result"), dict) else None,
+        # Official result PAGE when the CLI provides one (Ookla
+        # result.url; sivel share is a .png image -> normalized to page).
+        "result_url": _page_url((data.get("result") or {}).get("url")) if isinstance(data.get("result"), dict) else None,
         "server_name": server.get("name"),
         "server_id": server.get("id"),
         "server_location": ", ".join(str(v) for v in (location, country) if v) or None,
@@ -150,7 +170,7 @@ def parse_json(output):
     if not result["result_url"] and result.get("test_id") is not None:
         result["result_url"] = f"https://www.speedtest.net/result/{result['test_id']}"
     if not result["result_url"] and data.get("share"):
-        result["result_url"] = data["share"]
+        result["result_url"] = _page_url(data["share"])
     return result
 
 
@@ -175,7 +195,7 @@ def _parse(output):
         # Retained for legacy API parsing tests; run_test never emits this.
         match = re.search(r"https?://[^\s]+speedtest[^\s]*", text, re.IGNORECASE)
         if match:
-            result["result_url"] = match.group(0).rstrip(".,)")
+            result["result_url"] = _page_url(match.group(0).rstrip(".,)"))
     return result
 
 
@@ -429,6 +449,8 @@ def save_artifacts(result):
 
 def save_result(result):
     result = save_artifacts(result)
+    # Never store the sivel share-image URL; store the real result page.
+    result["result_url"] = _page_url(result.get("result_url")) or result.get("result_url")
     db = DB()
     try:
         db.conn.execute(

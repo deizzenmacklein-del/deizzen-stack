@@ -1474,6 +1474,32 @@ def test_speedtest_artifact_is_unique_to_each_run():
     assert json.loads(Path(second["json_path"]).read_text())["download_mbps"] == 250.0
 
 
+def test_speedtest_share_png_normalizes_to_result_page():
+    # Bug (user, 2026-12-25): sivel `speedtest-cli --share` returns an
+    # IMAGE url (http://www.speedtest.net/result/<id>.png); opening it in
+    # Chrome showed only a cropped screenshot instead of the real result
+    # page. The real page is the same URL without `.png`.
+    from stack import speedtest_ui as st
+    from stack.speedtest_ui import parse_json, _parse
+    assert st.result_link({"result_url": "https://www.speedtest.net/result/123.png"}) == "https://www.speedtest.net/result/123"
+    assert st.result_link({"result_url": "http://www.speedtest.net/result/123.png"}) == "http://www.speedtest.net/result/123"
+    assert st.result_link({"result_url": "https://www.speedtest.net/my-result/123"}) == "https://www.speedtest.net/result/123"
+    assert st.result_link({"result_url": "https://www.speedtest.net/result/c/abc"}) == "https://www.speedtest.net/result/c/abc"
+    assert st.result_link({"result_url": "https://www.speedtest.net/result/123"}) == "https://www.speedtest.net/result/123"
+    assert st.result_link({"test_id": "999"}) == "https://www.speedtest.net/result/999"
+    assert st.result_link({}) is None and st.result_link(None) is None
+    # Parsers normalize at the source so new rows never store .png.
+    parsed = parse_json(json.dumps({"ping": 12.5, "download": 12500000, "upload": 2500000,
+                                    "share": "https://www.speedtest.net/result/777.png",
+                                    "server": {"name": "Test Server"}}))
+    assert parsed["result_url"] == "https://www.speedtest.net/result/777", parsed
+    assert not parsed["result_url"].endswith(".png")
+    legacy = _parse("Ping: 9 ms\nDownload: 10 Mbit/s\nUpload: 5 Mbit/s\nShare results: http://www.speedtest.net/my-result/42")
+    assert legacy["result_url"] == "http://www.speedtest.net/result/42", legacy
+    # Old DB rows (stored .png) display/copy as the page via result_link.
+    assert st.result_link({"result_url": "https://www.speedtest.net/result/old.png", "ts": "2026-01-01"}) == "https://www.speedtest.net/result/old"
+
+
 def test_limits_module():
     from stack import limits as lm
     st = lm.status()
@@ -2517,6 +2543,7 @@ def main():
     run("speedtest_ookla_nested_json", test_speedtest_ookla_nested_json)
     run("speedtest_run_share_link_local_backup", test_speedtest_run_uses_json_with_share_link_and_local_backup)
     run("speedtest_artifacts_unique", test_speedtest_artifact_is_unique_to_each_run)
+    run("speedtest_share_png_to_page", test_speedtest_share_png_normalizes_to_result_page)
     run("limits_module", test_limits_module)
     run("more_menu_extended", test_more_menu_extended)
     run("rate_limit_column", test_rate_limit_column)
