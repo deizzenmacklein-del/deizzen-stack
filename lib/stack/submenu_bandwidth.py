@@ -31,13 +31,20 @@ def show_main():
             "SELECT COALESCE(SUM(used_bytes),0) FROM accounts").fetchone()[0]
         n_active = db.conn.execute(
             "SELECT COUNT(*) FROM accounts WHERE status='active'").fetchone()[0]
+        usage = bandwidth.usage_summary(db)
     except Exception:
         total_used, n_active = 0, 0
+        usage = {"download_today": 0, "upload_today": 0, "monthly_total": 0}
     finally:
         db.close()
     lines.append(ui.row(
         f"{ui.L}Total used {ui.C}{bandwidth.format_bytes(total_used)}"
         f"{ui.L}   Active {ui.C}{n_active}{ui.R}", w))
+    lines.append(ui.row(
+        f"{ui.L}Today ↓{ui.C}{bandwidth.format_bytes(usage['download_today'])} "
+        f"{ui.L}↑{ui.C}{bandwidth.format_bytes(usage['upload_today'])} "
+        f"{ui.L}   Month-to-date {ui.C}{bandwidth.format_bytes(usage['monthly_total'])}{ui.R}", w))
+    lines.append(ui.row(f"{ui.L}Xray accounts only; SSH traffic is not tracked.{ui.R}", w))
     lines.append(ui.divider(w))
     for num, label in [
         ("01", "📊 Top consumers"),
@@ -99,6 +106,8 @@ def _detail():
             lines.append(ui.kv("•", "lifetime ↓", bandwidth.format_bytes(info["lifetime_downlink"]), w, 14, ui.C))
             lines.append(ui.kv("•", "last 24h ↑", bandwidth.format_bytes(info["last_24h_uplink"]), w, 14, ui.C))
             lines.append(ui.kv("•", "last 24h ↓", bandwidth.format_bytes(info["last_24h_downlink"]), w, 14, ui.C))
+            lines.append(ui.kv("•", "this month ↑", bandwidth.format_bytes(info["month_uplink"]), w, 14, ui.C))
+            lines.append(ui.kv("•", "this month ↓", bandwidth.format_bytes(info["month_downlink"]), w, 14, ui.C))
             if not info["tracked"]:
                 lines.append(ui.row(f"{ui.L}note: SSH per-user bandwidth not tracked{ui.R}", w))
             lines.append(ui.box_bot(w))

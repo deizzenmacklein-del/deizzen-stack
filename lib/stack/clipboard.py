@@ -50,14 +50,36 @@ def copy_text(text):
         return False
 
 
+def _read_key(prompt):
+    """Read one key immediately in a TTY, without requiring Enter."""
+    if not sys.stdin.isatty():
+        return ""
+    import termios
+    import tty
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        key = sys.stdin.read(1)
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+    return key.lower()
+
+
 def prompt_copy(text, label="value"):
-    """Offer OSC 52 copy, visible manual-copy output, or skip."""
+    """Offer one-key clipboard request, manual print, or skip."""
     value = str(text)
     try:
-        choice = input(
-            f"Copy {label}: [1/C] send clipboard request, [2/P] print for manual selection, Enter to skip: "
-        ).strip().lower()
-    except (EOFError, KeyboardInterrupt):
+        if not sys.stdin.isatty():
+            print(f"Interactive copy unavailable; select this {label} manually:")
+            print(value)
+            return "printed"
+        choice = _read_key(f"{label}: press C to request copy, P to print, Enter to skip: ")
+    except (EOFError, KeyboardInterrupt, OSError):
         return "skipped"
 
     if choice in ("1", "c", "copy", "y", "yes"):

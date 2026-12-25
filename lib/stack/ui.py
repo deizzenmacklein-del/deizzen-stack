@@ -85,10 +85,11 @@ def render_system_perf(snap, w):
 
 def render_network(snap, w):
     lines = section("📡 NETWORK PERFORMANCE", w)
-    lines.append(kv("📥", "Download Today", snap.get("download_today", "—"), w, 15, C))
-    lines.append(kv("📤", "Upload Today", snap.get("upload_today", "—"), w, 15, C))
-    lines.append(kv("📊", "Monthly Total", snap.get("monthly_total", "—"), w, 15, C))
-    lines.append(kv("🔌", "Interface", snap.get("interface", "—"), w, 15, C))
+    lines.append(kv("📥", "Xray download today", snap.get("download_today", "—"), w, 20, C))
+    lines.append(kv("📤", "Xray upload today", snap.get("upload_today", "—"), w, 20, C))
+    lines.append(kv("📊", "Xray month-to-date", snap.get("monthly_total", "—"), w, 20, C))
+    lines.append(row(f"{L}Tracked Xray only; SSH excluded; periods in UTC.{R}", w))
+    lines.append(kv("🔌", "Interface", snap.get("interface", "—"), w, 20, C))
     lines.append(box_bot(w))
     return lines
 

@@ -199,6 +199,21 @@ def collect():
     ram_pct, ram_used, ram_total = memory()
     disk_pct, disk_used, disk_total = disk()
     cpu_p, load = cpu_pct(cores)
+    network = {"download_today": "—", "upload_today": "—", "monthly_total": "—"}
+    db = None
+    try:
+        from .db import DB
+        from .bandwidth import usage_summary, format_bytes
+        db = DB()
+        usage = usage_summary(db)
+        network = {key: format_bytes(usage[key]) for key in
+                   ("download_today", "upload_today", "monthly_total")}
+        network["network_scope"] = "Xray accounts only; SSH is not included"
+    except Exception:
+        network["network_scope"] = "Xray account usage not available"
+    finally:
+        if db is not None:
+            db.close()
     return {
         "os": os_release(), "kernel": kernel(), "cpu_model": model,
         "domain": domain(), "ipv4": public_ipv4(), "ipv6": public_ipv6(),
@@ -206,7 +221,7 @@ def collect():
         "cpu_cores": cores, "ram_pct": ram_pct, "ram_used_gb": ram_used,
         "ram_total_gb": ram_total, "disk_pct": disk_pct,
         "disk_used_gb": disk_used, "disk_total_gb": disk_total,
-        "download_today": "—", "upload_today": "—", "monthly_total": "—",
+        **network,
         "interface": get_interface(), "protocols": protocols(), "db_status": database_status(), "tz": tz(),
     }
 

@@ -77,6 +77,20 @@ def collect_and_update(db):
     return {"updated": updated, "unmatched": unmatched,
             "total_uplink": total_up, "total_downlink": total_dn}
 
+def usage_summary(db, day=None, month=None):
+    """Aggregate recorded Xray account traffic for a UTC day and month."""
+    now = datetime.now(timezone.utc)
+    day = day or now.strftime("%Y-%m-%d")
+    month = month or now.strftime("%Y-%m")
+    today = db.conn.execute(
+        "SELECT COALESCE(SUM(uplink_bytes),0), COALESCE(SUM(downlink_bytes),0) "
+        "FROM usage_samples WHERE substr(ts,1,10)=?", (day,)).fetchone()
+    monthly = db.conn.execute(
+        "SELECT COALESCE(SUM(uplink_bytes + downlink_bytes),0) "
+        "FROM usage_samples WHERE substr(ts,1,7)=?", (month,)).fetchone()[0]
+    return {"upload_today": int(today[0]), "download_today": int(today[1]),
+            "monthly_total": int(monthly), "period_timezone": "UTC"}
+
 def check_quotas(db):
     """Suspend accounts that have reached their quota.
     
@@ -212,11 +226,17 @@ def account_usage(db, protocol, username):
     day_dn = db.conn.execute(
         "SELECT COALESCE(SUM(downlink_bytes), 0) FROM usage_samples "
         "WHERE account_id=? AND ts >= datetime('now', '-1 day')", (aid,)).fetchone()[0]
+    month = datetime.now(timezone.utc).strftime("%Y-%m")
+    month_up, month_dn = db.conn.execute(
+        "SELECT COALESCE(SUM(uplink_bytes),0), COALESCE(SUM(downlink_bytes),0) "
+        "FROM usage_samples WHERE account_id=? AND substr(ts,1,7)=?",
+        (aid, month)).fetchone()
     return {
         "username": username, "protocol": protocol,
         "used_bytes": row["used_bytes"], "quota_bytes": row["quota_bytes"],
         "lifetime_uplink": up, "lifetime_downlink": dn,
         "last_24h_uplink": day_up, "last_24h_downlink": day_dn,
+        "month_uplink": month_up, "month_downlink": month_dn,
         "tracked": protocol != "ssh",
     }
 

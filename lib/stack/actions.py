@@ -77,6 +77,15 @@ def act_server(w):
 
 def act_online(w):
     lines = ui.section("👥 ONLINE DEVICES / CONNECTIONS", w)
+    lines.append(ui.row(f"{ui.H}LIVE PROTOCOL CONNECTIONS{ui.R}", w))
+    lines.append(ui.divider(w))
+    for item in sysinfo.protocols():
+        lines.append(ui.row(
+            f"  {ui.C}{item['name']:<8}{ui.R} "
+            f"{ui.L}{item['online']} connection(s){ui.R} "
+            f"{ui.D}(port {item['port']}){ui.R}", w))
+    lines.append(ui.row(f"{ui.L}Live TCP connections, refreshed each time this screen opens.{ui.R}", w))
+    lines.append(ui.divider(w))
     rc, out, _ = _run(["who"])
     sessions = [l for l in out.splitlines() if l.strip()]
     if sessions:

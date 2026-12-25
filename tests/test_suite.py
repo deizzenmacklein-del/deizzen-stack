@@ -187,6 +187,11 @@ def test_dashboard_protocol_and_database_status_are_real():
         assert sysinfo.database_status() == "OK"
     lines = ui.render_dashboard({"protocols": [], "db_status": "ERROR", "tz": "UTC"}, w=70)
     assert any("DB: ERROR" in line for line in lines)
+    network = "\n".join(ui.render_network({
+        "download_today": "300 B", "upload_today": "100 B",
+        "monthly_total": "430 B", "interface": "eth0"}, w=70))
+    assert "Xray download today" in network and "Xray month-to-date" in network
+    assert "SSH excluded" in network and "430 B" in network
 
 def test_protocol_online_counts_use_established_local_ports():
     from unittest.mock import patch
@@ -244,6 +249,35 @@ def test_xray_bandwidth_stats_are_mapped_to_accounts():
         samples = db.conn.execute(
             "SELECT COUNT(*) FROM usage_samples WHERE email LIKE 'bwtest@%'").fetchone()[0]
         assert samples == 3
+    finally:
+        db.close()
+
+def test_bandwidth_daily_and_monthly_summary():
+    from stack.db import DB
+    from stack import bandwidth
+    db = DB()
+    try:
+        db.conn.execute(
+            "INSERT INTO accounts(username,protocol,status,created_at,expires_at) "
+            "VALUES('periodtest','vless','active','2026-01-01',NULL)")
+        account_id = db.conn.execute(
+            "SELECT id FROM accounts WHERE username='periodtest'").fetchone()[0]
+        before = bandwidth.usage_summary(db, day="2026-12-25", month="2026-12")
+        rows = [
+            ("2026-12-25T10:00:00Z", 100, 300),
+            ("2026-12-02T10:00:00Z", 10, 20),
+            ("2026-11-30T23:59:00Z", 900, 900),
+        ]
+        db.conn.executemany(
+            "INSERT INTO usage_samples(ts,account_id,protocol,email,uplink_bytes,downlink_bytes) "
+            "VALUES(?,?,'vless','periodtest@vless',?,?)",
+            [(ts, account_id, up, down) for ts, up, down in rows])
+        db.conn.commit()
+        summary = bandwidth.usage_summary(db, day="2026-12-25", month="2026-12")
+        assert summary["upload_today"] == before["upload_today"] + 100
+        assert summary["download_today"] == before["download_today"] + 300
+        assert summary["monthly_total"] == before["monthly_total"] + 430
+        assert summary["period_timezone"] == "UTC"
     finally:
         db.close()
 
@@ -957,9 +991,19 @@ def test_account_ux_validation_expiry_receipts_clipboard():
     assert "sensitive-value" not in output.getvalue()
     assert FALLBACK.read_text(encoding="utf-8") == "sensitive-value"
     output=io.StringIO()
-    with patch("builtins.input", return_value="2"), patch("sys.stdout", output):
+    class InputTTY(io.StringIO):
+        def isatty(self): return True
+    with patch("stack.clipboard.sys.stdin", InputTTY()), \
+         patch("stack.clipboard._read_key", return_value="p"), \
+         patch("sys.stdout", output):
         assert prompt_copy("vmess://manual-selection", "share link") == "printed"
     assert "vmess://manual-selection" in output.getvalue()
+    output=TTY()
+    with patch("stack.clipboard.sys.stdin", InputTTY()), \
+         patch("stack.clipboard._read_key", return_value="c"), \
+         patch("stack.clipboard.sys.stdout", output):
+        assert prompt_copy("vless://one-key", "share link") == "requested"
+    assert "request sent" in output.getvalue()
 
 
 def main():
@@ -976,6 +1020,7 @@ def main():
     run("dashboard_live_status", test_dashboard_protocol_and_database_status_are_real)
     run("protocol_online_counts", test_protocol_online_counts_use_established_local_ports)
     run("xray_bandwidth_stats", test_xray_bandwidth_stats_are_mapped_to_accounts)
+    run("bandwidth_daily_monthly", test_bandwidth_daily_and_monthly_summary)
     run("smoke_checks_reachable", test_smoke_checks_are_reachable)
     run("menu_launcher_stack_path", test_menu_launcher_checks_for_stack_package)
     run("xray_account_activation_rollback", test_xray_account_change_restarts_service_and_rolls_back_on_failure)
