@@ -1599,6 +1599,31 @@ def test_nginx_listen80_scan_disable():
     assert installer._nginx_listen80_configs((sites, confd)) == []
 
 
+def test_installer_run_live_never_blocks_on_stdin():
+    """Regression: the one-command install 'hung with nothing
+    happening' because long steps (apt/certbot/xray download) ran
+    captured+buffered, and children inherited stdin so a prompt
+    could block forever invisibly. run_live must stream output,
+    pin stdin to DEVNULL, and return promptly with tail text."""
+    import sys
+    import installer
+    assert hasattr(installer, "run_live"), "run_live helper missing"
+    # A command that would block forever reading stdin must not:
+    # with stdin=DEVNULL it sees EOF immediately.
+    rc, tail = installer.run_live(
+        [sys.executable, "-c", "import sys; data=sys.stdin.read(); print('stdin-eof-len', len(data))"],
+        timeout=15)
+    assert rc == 0, (rc, tail)
+    assert "stdin-eof-len 0" in tail, tail
+    # Missing command fails fast and loudly, never hangs.
+    rc, tail = installer.run_live(["definitely-not-a-real-command-deizzen"], timeout=15)
+    assert rc != 0 and "not found" in tail, (rc, tail)
+    # run() must also pin stdin so no child can await a prompt.
+    import inspect
+    src = inspect.getsource(installer.run)
+    assert "DEVNULL" in src, "run() must pass stdin=subprocess.DEVNULL"
+
+
 def test_installer_returns_nonzero_when_verification_fails():
     import contextlib, io
     from unittest.mock import patch
@@ -2019,6 +2044,7 @@ def main():
     run("installer_certbot_relay_lifecycle", test_installer_stops_and_restores_active_relay_for_cert)
     run("nginx_listen80_scan_disable", test_nginx_listen80_scan_disable)
     run("installer_nonzero_verify_failure", test_installer_returns_nonzero_when_verification_fails)
+    run("installer_run_live_no_hang", test_installer_run_live_never_blocks_on_stdin)
     run("payload_header_parsing", test_payload_header_parsing)
     run("selftest_public_ip", test_selftest_public_ip_parse_and_fallback)
     run("selftest_protocol_configs", test_selftest_protocol_configs)

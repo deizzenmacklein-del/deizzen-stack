@@ -21,13 +21,14 @@ BL = "\033[1;38;2;0;136;255m"
 YL = "\033[1;38;2;250;204;21m"
 
 def ok(m):    print(f"{G}  OK  {R} {m}")
-def fail(m):  print(f"{RD}  FAIL{R} {m}")
-def info(m):  print(f"{CY}  ..  {R} {m}")
-def warn(m):  print(f"{YL}  WARN{R} {m}")
+def ok(m):    print(f"{G}  OK  {R} {m}", flush=True)
+def fail(m):  print(f"{RD}  FAIL{R} {m}", flush=True)
+def info(m):  print(f"{CY}  ..  {R} {m}", flush=True)
+def warn(m):  print(f"{YL}  WARN{R} {m}", flush=True)
 
 def run(cmd, check=False, timeout=60, env=None):
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env, stdin=subprocess.DEVNULL)
         if check and r.returncode != 0:
             raise RuntimeError(f"cmd failed: {' '.join(cmd)}\n  {r.stderr.strip()}")
         return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
@@ -37,6 +38,27 @@ def run(cmd, check=False, timeout=60, env=None):
         return 124, "", f"timeout: {' '.join(cmd)}"
     except Exception as e:
         return 1, "", str(e)
+
+def run_live(cmd, timeout=600):
+    """Run a long command with output streamed live (never silent).
+
+    stdin is /dev/null so no child can block forever waiting for a
+    prompt on a terminal the user cannot see — the classic
+    'installer hangs with nothing happening' failure.
+    """
+    label = " ".join(cmd)
+    info(f"running: {label}")
+    try:
+        r = subprocess.run(cmd, timeout=timeout, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        tail = (r.stdout or "")[-1500:]
+        return r.returncode, tail
+    except subprocess.TimeoutExpired:
+        return 124, f"timeout after {timeout}s: {label}"
+    except FileNotFoundError:
+        return 127, f"command not found: {cmd[0]}"
+    except Exception as e:
+        return 1, str(e)
 
 def detect_os():
     p = Path("/etc/os-release")
@@ -168,11 +190,16 @@ def preflight(args):
     return ip
 
 def apt_install(pkgs):
-    info(f"installing: {' '.join(pkgs)}")
-    run(["apt-get", "update"], timeout=180)
-    rc, out, err = run(["apt-get", "install", "-y"] + pkgs, timeout=300)
+    info(f"installing: {' '.join(pkgs)} (output streams live — this step can take a few minutes)")
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    rc, tail = run_live(["apt-get", "update"], timeout=300)
     if rc != 0:
-        fail(f"apt install failed: {err[-400:]}")
+        fail(f"apt-get update failed:\n{tail[-800:]}")
+        sys.exit(1)
+    rc, tail = run_live(["apt-get", "install", "-y", "-o", "Dpkg::Options::=--force-confdef",
+                         "-o", "Dpkg::Options::=--force-confold"] + pkgs, timeout=600)
+    if rc != 0:
+        fail(f"apt install failed:\n{tail[-800:]}")
         sys.exit(1)
     ok("packages installed")
 
@@ -183,11 +210,11 @@ def install_xray_if_missing():
         info(f"xray already installed: {line}")
         return
     info("installing Xray (official script)")
-    rc, out, err = run(["bash", "-c",
-        "curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh | bash -s -- install"],
-        timeout=180)
+    rc, tail = run_live(["bash", "-c",
+        "curl -fsSL --retry 3 --connect-timeout 15 https://github.com/XTLS/Xray-install/raw/main/install-release.sh | bash -s -- install"],
+        timeout=300)
     if rc != 0:
-        fail(f"xray install failed: {err[-400:]}")
+        fail(f"xray install failed:\n{tail[-800:]}")
         sys.exit(1)
     ok(f"xray installed ({XRAY_BIN})")
 
@@ -549,14 +576,14 @@ def obtain_certificate(domain, email):
         info(f"certificate already exists for {domain}")
         return
     info(f"requesting Let's Encrypt certificate for {domain}")
-    rc, out, err = run([
+    rc, tail = run_live([
         "certbot", "certonly", "--standalone",
         "-d", domain,
         "--email", email,
         "--agree-tos", "--non-interactive", "--no-eff-email",
-    ], timeout=180)
+    ], timeout=300)
     if rc != 0:
-        fail(f"certbot failed: {(err or out)[-500:]}")
+        fail(f"certbot failed:\n{tail[-800:]}")
         sys.exit(1)
     if not (live / "fullchain.pem").exists():
         fail("certbot succeeded but fullchain.pem not found")
@@ -901,6 +928,12 @@ def main():
     p.add_argument("--self-signed", "--test-mode", dest="self_signed", action="store_true", help="install with a local self-signed test TLS certificate")
     p.add_argument("--force-if-manual", action="store_true")
     args = p.parse_args()
+    # Banner FIRST, flushed: the user must always see that the
+    # installer is alive before any prompt or long step.
+    print(f"{BL}══════════════════════════════════════════════════════════{R}", flush=True)
+    print(f"{BL}  DEIZZEN STACK INSTALLER{R}", flush=True)
+    print(f"{BL}══════════════════════════════════════════════════════════{R}", flush=True)
+    print(flush=True)
     if args.self_signed and args.skip_cert:
         p.error("--self-signed creates its own test certificate and cannot be combined with --skip-cert")
     try:
@@ -914,9 +947,6 @@ def main():
         fail(str(exc))
         return 1
 
-    print(f"{BL}══════════════════════════════════════════════════════════{R}")
-    print(f"{BL}  DEIZZEN STACK INSTALLER{R}")
-    print(f"{BL}══════════════════════════════════════════════════════════{R}")
     print()
 
     existing = detect_existing_setup()

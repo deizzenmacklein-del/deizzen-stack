@@ -22,7 +22,9 @@ Fresh Ubuntu 22.04, 24.04, or 26.04 VPS and root access. Production installs req
 
     curl -fsSL https://raw.githubusercontent.com/deizzenmacklein-del/deizzen-stack/main/install.sh | sudo bash
 
-The normal installer prompts for **Server domain** and **Email for Let's Encrypt**. To run non-interactively, pass `--domain your.domain --email you@example.com` (or set `DEIZZEN_DOMAIN` and `DEIZZEN_EMAIL`). Ensure DNS points to the VPS first.
+The bootstrap prints live progress at every step (download with retries, package install, Xray, certificate) — if it ever appears silent for more than a minute, press Ctrl+C and re-run; no step can block on a hidden prompt. The installer then prompts for **Server domain** and **Email for Let's Encrypt**. To run non-interactively, pass `--domain your.domain --email you@example.com` (or set `DEIZZEN_DOMAIN` and `DEIZZEN_EMAIL`). Ensure DNS points to the VPS first.
+
+    curl -fsSL https://raw.githubusercontent.com/deizzenmacklein-del/deizzen-stack/main/install.sh | sudo bash -s -- --domain your.domain --email you@example.com
 
 For a no-public-domain test install, use `sudo bash install.sh --self-signed --domain vps.local` (email is optional in this mode; default test domain is `vps.local`). This creates a local self-signed TLS certificate and skips DNS/Certbot. **Test certificate only:** clients must enable `allowInsecure` / skip TLS certificate verification; do not use that setting with production certificates. Use a real domain and normal Certbot install for production.
 
