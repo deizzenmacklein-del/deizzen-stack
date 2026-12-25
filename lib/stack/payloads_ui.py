@@ -55,12 +55,16 @@ def _cmd_test(a):
         print(f"  got {len(response)} bytes")
         first_line = response.split(b"\r\n", 1)[0] if response else b""
         print(f"  status line: {first_line.decode(errors='replace')}")
-        if b"101" in response:
+        if b"200 OK" in response:
+            print("  ✅ 200 OK — tunnel opened (HTTP Custom / Injector style)")
+            if b"SSH-2.0" in response:
+                print("  ✅ SSH banner received")
+        elif b"101" in response:
             print("  ✅ 101 Switching Protocols")
             if b"Sec-WebSocket-Accept" in response:
                 print("  ✅ Sec-WebSocket-Accept present")
         else:
-            print(f"  ❌ not 101; response: {response[:200]!r}")
+            print(f"  ❌ expected 200 OK tunnel or 101 upgrade; response: {response[:200]!r}")
             return 1
         return 0
     except Exception as e:

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Deizzen Stack SSH-over-HTTP relay with flexible payload support."""
-import argparse, asyncio, base64, hashlib, logging, os
+import argparse, asyncio, base64, hashlib, logging, os, socket
 from pathlib import Path
 
 WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -74,6 +74,7 @@ def _parse_header(header_bytes):
     return out
 
 def _switch_response(headers):
+    """101 response, used ONLY for real WebSocket upgrades (Upgrade: websocket)."""
     lines = [b"HTTP/1.1 101 Switching Protocols",
              b"Upgrade: websocket",
              b"Connection: Upgrade"]
@@ -87,39 +88,84 @@ def _switch_response(headers):
             pass
     return b"\r\n".join(lines) + b"\r\n\r\n"
 
+def _tunnel_response(headers):
+    """200 response for CONNECT/GET-style tunnel payloads (HTTP Custom/Injector).
+
+    These apps expect `HTTP/1.1 200 OK` followed immediately by the raw
+    SSH stream. Sending 101 here makes them treat the handshake as
+    failed, close, and retry — the 10-30s delay users see.
+
+    Deliberately no Content-Length: this is not a finite HTTP body, it
+    is an upgraded raw tunnel. `Content-Length: 0` makes strict parsers
+    treat the response as complete/empty and close the socket right
+    after the banner, again forcing a reconnect/retry delay.
+    """
+    lines = [b"HTTP/1.1 200 OK",
+             b"Connection: keep-alive"]
+    if headers.get("sec-websocket-key", "").strip():
+        lines.append(b"Upgrade: websocket")
+    return b"\r\n".join(lines) + b"\r\n\r\n"
+
+def _is_websocket_upgrade(headers):
+    return headers.get("upgrade", "").strip().lower() == "websocket"
+
 async def _relay(src, dst):
+    """Copy src -> dst until EOF, then half-close dst's write side.
+
+    Half-close (not full close) is essential: when the client pauses
+    during SSH key exchange, the reverse direction must stay alive.
+    Cancelling both directions on first EOF caused the
+    'Premature connection close' failures.
+    """
     try:
         while True:
             chunk = await src.read(65536)
-            if not chunk: return
+            if not chunk:
+                break
             dst.write(chunk)
             await dst.drain()
+    except (ConnectionError, asyncio.CancelledError):
+        pass
     except Exception:
         pass
+    finally:
+        try:
+            if dst.can_write_eof():
+                dst.write_eof()
+        except Exception:
+            pass
 
 async def _pump(cr, cw, br, bw):
-    ts = [asyncio.create_task(_relay(cr, bw)),
-          asyncio.create_task(_relay(br, cw))]
+    """Run both directions independently until BOTH finish."""
+    t1 = asyncio.create_task(_relay(cr, bw))
+    t2 = asyncio.create_task(_relay(br, cw))
     try:
-        done, pending = await asyncio.wait(ts, return_when=asyncio.FIRST_COMPLETED)
-        for t in pending: t.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.gather(t1, t2, return_exceptions=True)
     finally:
-        for t in ts:
+        for t in (t1, t2):
             if not t.done(): t.cancel()
 
 async def _handle(cr, cw, th, tp):
     bw = None
     try:
+        # Low-latency handshake: small SSH banners/key exchanges must
+        # not wait on Nagle or delayed ACKs.
+        for w in (cw,):
+            try:
+                sock = w.get_extra_info("socket")
+                if sock is not None:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except Exception:
+                pass
         try:
-            buf = await asyncio.wait_for(cr.read(8192), 8.0)
+            buf = await asyncio.wait_for(cr.read(8192), 5.0)
         except asyncio.TimeoutError:
             return
         if not buf: return
         while _partial(buf):
             if len(buf) >= CAP: return
             try:
-                more = await asyncio.wait_for(cr.read(8192), 8.0)
+                more = await asyncio.wait_for(cr.read(8192), 5.0)
             except asyncio.TimeoutError:
                 return
             if not more: return
@@ -132,7 +178,7 @@ async def _handle(cr, cw, th, tp):
             while header_bytes is None:
                 if len(buf) >= CAP: return
                 try:
-                    more = await asyncio.wait_for(cr.read(8192), 8.0)
+                    more = await asyncio.wait_for(cr.read(8192), 5.0)
                 except asyncio.TimeoutError:
                     return
                 if not more: return
@@ -152,8 +198,18 @@ async def _handle(cr, cw, th, tp):
             if http:
                 cw.write(BAD); await cw.drain()
             return
+        try:
+            sock = bw.get_extra_info("socket")
+            if sock is not None:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
         if http:
-            cw.write(_switch_response(headers)); await cw.drain()
+            if _is_websocket_upgrade(headers):
+                cw.write(_switch_response(headers))
+            else:
+                cw.write(_tunnel_response(headers))
+            await cw.drain()
             if extra:
                 bw.write(extra); await bw.drain()
         else:

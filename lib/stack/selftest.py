@@ -213,14 +213,14 @@ def _test_ssh_relay(domain, timeout):
             sock.sendall(request)
             response = b""
             deadline = time.monotonic() + min(timeout, 3)
-            while (b"101 Switching Protocols" not in response or b"SSH-2.0" not in response) and time.monotonic() < deadline:
+            while (b"200 OK" not in response or b"SSH-2.0" not in response) and time.monotonic() < deadline:
                 block = sock.recv(4096)
                 if not block:
                     break
                 response += block
-        passed = response.startswith(b"HTTP/1.1 101") and b"SSH-2.0" in response
-        return {"passed": passed, "detail": "CONNECT upgraded and SSH banner received" if passed else
-                "relay did not return HTTP 101 plus an SSH-2.0 banner; verify sshd is active on 127.0.0.1:22"}
+        passed = response.startswith(b"HTTP/1.1 200") and b"SSH-2.0" in response
+        return {"passed": passed, "detail": "CONNECT tunnel opened (200 OK) and SSH banner received" if passed else
+                "relay did not return HTTP 200 plus an SSH-2.0 banner; verify sshd is active on 127.0.0.1:22"}
     except OSError as exc:
         return {"passed": False, "detail": f"SSH relay check failed (is sshd active?): {exc}"}
 

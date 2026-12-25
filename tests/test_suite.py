@@ -919,10 +919,10 @@ def test_payload_hosts_config():
     old = state.load()
     try:
         cfg = dict(old)
-        cfg["PAYLOAD_ALLOWED_HOSTS"] = "login.skytrix.co.ke,fake.host"
+        cfg["PAYLOAD_ALLOWED_HOSTS"] = "login.example.com,fake.host"
         state.save(cfg)
         hs = _allowed_hosts()
-        assert "login.skytrix.co.ke" in hs
+        assert "login.example.com" in hs
         assert "fake.host" in hs
     finally:
         state.save(old)
@@ -941,6 +941,63 @@ def test_switch_response_no_key():
     r = _switch_response({})
     assert b"101 Switching Protocols" in r
     assert b"Sec-WebSocket-Accept" not in r
+
+def test_tunnel_response_200_for_connect_payloads():
+    from stack.ssh_http import _tunnel_response, _is_websocket_upgrade
+    r = _tunnel_response({})
+    assert r.startswith(b"HTTP/1.1 200 OK"), r
+    # Raw tunnel: no Content-Length, otherwise strict VPN-app parsers
+    # treat the reply as a finished empty body and close after the banner.
+    assert b"Content-Length" not in r, r
+    assert b"Connection: keep-alive" in r
+    assert not _is_websocket_upgrade({})
+    assert _is_websocket_upgrade({"upgrade": "websocket"})
+    assert _is_websocket_upgrade({"upgrade": "WebSocket"})
+
+def test_relay_survives_pause_and_200_first_try():
+    import asyncio
+    from stack.ssh_http import _handle
+    async def fake_ssh(reader, writer):
+        writer.write(b"SSH-2.0-OpenSSH_test\r\n")
+        await writer.drain()
+        await asyncio.sleep(0.4)
+        try:
+            while True:
+                data = await reader.read(4096)
+                if not data:
+                    break
+                writer.write(b"ECHO:" + data)
+                await writer.drain()
+        except Exception:
+            pass
+        finally:
+            writer.close()
+    async def run_case():
+        ssh_srv = await asyncio.start_server(fake_ssh, "127.0.0.1", 0)
+        ssh_port = ssh_srv.sockets[0].getsockname()[1]
+        relay = await asyncio.start_server(lambda r, w: _handle(r, w, "127.0.0.1", ssh_port), "127.0.0.1", 0)
+        relay_port = relay.sockets[0].getsockname()[1]
+        try:
+            r, w = await asyncio.open_connection("127.0.0.1", relay_port)
+            w.write(b"CONNECT login.example:GET HTTP/1.1\r\nHost: node.example.com\r\n\r\n")
+            await w.drain()
+            buf = b""
+            while b"SSH-2.0" not in buf:
+                chunk = await asyncio.wait_for(r.read(4096), 3)
+                if not chunk:
+                    break
+                buf += chunk
+            assert buf.startswith(b"HTTP/1.1 200"), buf[:80]
+            assert b"SSH-2.0" in buf
+            w.write(b"hello-after-pause")
+            await w.drain()
+            echo = await asyncio.wait_for(r.read(4096), 3)
+            assert echo.startswith(b"ECHO:hello-after-pause"), echo
+            w.close()
+        finally:
+            ssh_srv.close(); relay.close()
+            await ssh_srv.wait_closed(); await relay.wait_closed()
+    asyncio.run(run_case())
 
 def test_header_end_crlf_and_lf():
     from stack.ssh_http import _header_end
@@ -1375,6 +1432,8 @@ def main():
     run("payload_hosts_config", test_payload_hosts_config)
     run("switch_response_with_ws_key", test_switch_response_with_ws_key)
     run("switch_response_no_key", test_switch_response_no_key)
+    run("tunnel_response_200_for_connect_payloads", test_tunnel_response_200_for_connect_payloads)
+    run("relay_survives_pause_and_200_first_try", test_relay_survives_pause_and_200_first_try)
     run("header_end_crlf_and_lf", test_header_end_crlf_and_lf)
     run("installer_prompt_fallback", test_installer_prompt_fallback)
     run("installer_dns_multi_a", test_installer_dns_accepts_matching_multi_a_record)
