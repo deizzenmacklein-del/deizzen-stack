@@ -5,7 +5,7 @@ from .db import DB
 from . import ssh_accounts as ssh
 from . import ui
 from .account_ux import boxed_receipt, expiry_details
-from .clipboard import copy_text
+from .clipboard import prompt_copy
 
 
 def _fmt_table(accounts):
@@ -31,12 +31,13 @@ def _ssh_receipt(info, link=None):
 
 def _copy_prompt(link, enabled=False):
     if enabled:
-        copy_text(link); print("Copied to clipboard (if terminal supports OSC52). Fallback: cat /tmp/deizzen-last-copy.txt")
+        from .clipboard import copy_text, FALLBACK
+        if copy_text(link):
+            print(f"Clipboard request sent; if your terminal blocks OSC 52, the value is saved on the VPS at {FALLBACK}")
+        else:
+            print(f"No interactive clipboard available; the value is saved on the VPS at {FALLBACK}")
         return
-    try: choice=input("Press C + Enter to copy link (OSC52), Enter to skip").strip()
-    except (EOFError,KeyboardInterrupt): return
-    if choice.lower()=="c":
-        copy_text(link); print("Copied to clipboard (if terminal supports OSC52). Fallback: cat /tmp/deizzen-last-copy.txt")
+    prompt_copy(link, "SSH login command")
 
 def cmd_create(args):
     db=DB()

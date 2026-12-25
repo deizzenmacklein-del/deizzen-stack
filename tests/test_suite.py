@@ -188,6 +188,64 @@ def test_dashboard_protocol_and_database_status_are_real():
     lines = ui.render_dashboard({"protocols": [], "db_status": "ERROR", "tz": "UTC"}, w=70)
     assert any("DB: ERROR" in line for line in lines)
 
+def test_protocol_online_counts_use_established_local_ports():
+    from unittest.mock import patch
+    from stack import sysinfo
+    sockets = ("ESTAB 0 0 127.0.0.1:22 198.51.100.4:51000\n"
+               "ESTAB 0 0 127.0.0.1:80 198.51.100.4:51001\n"
+               "ESTAB 0 0 127.0.0.1:10002 127.0.0.1:53000\n"
+               "ESTAB 0 0 127.0.0.1:10002 127.0.0.1:53001\n")
+    def fake_run(cmd, default=""):
+        if cmd[:3] == ["systemctl", "is-active", "ssh"] or cmd[:3] == ["systemctl", "is-active", "xray"]:
+            return "active"
+        if cmd[:2] == ["systemctl", "is-active"]:
+            return "active" if cmd[2] == "deizzen-ssh-http" else "inactive"
+        if cmd == ["ss", "-Htn", "state", "established"]:
+            return sockets
+        return default
+    with patch.object(sysinfo, "_proto_inbounds", return_value={
+        "vless": {"port": 10001, "accounts": 1},
+        "vmess": {"port": 10002, "accounts": 2},
+        "trojan": {"port": 10003, "accounts": 3},
+    }), patch.object(sysinfo, "_run", side_effect=fake_run), \
+         patch.object(sysinfo, "ssh_port", return_value="22"), \
+         patch.object(sysinfo, "relay_port", return_value="80"):
+        rows = {row["name"]: row for row in sysinfo.protocols()}
+    assert rows["SSH"]["online"] == 1
+    assert rows["SSH-WS"]["online"] == 1
+    assert rows["VMess"]["online"] == 2
+    assert rows["VLESS"]["online"] == rows["Trojan"]["online"] == 0
+
+def test_xray_bandwidth_stats_are_mapped_to_accounts():
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import bandwidth, xray_stats
+    db = DB()
+    try:
+        for proto in ("vless", "vmess", "trojan"):
+            db.conn.execute(
+                "INSERT INTO accounts(username,protocol,status,created_at,expires_at) "
+                "VALUES(?,?,'active','2026-01-01',NULL)", ("bwtest", proto))
+        db.conn.commit()
+        raw = '{"stat":[' \
+              '{"name":"user>>>bwtest@vless>>>traffic>>>uplink","value":"120"},' \
+              '{"name":"user>>>bwtest@vless>>>traffic>>>downlink","value":"880"},' \
+              '{"name":"user>>>bwtest@vmess>>>traffic>>>uplink","value":"50"},' \
+              '{"name":"user>>>bwtest@trojan>>>traffic>>>downlink","value":"400"}]}'
+        stats = xray_stats.parse_stats(raw)
+        with patch.object(bandwidth.xray_stats, "query_stats", return_value=stats):
+            result = bandwidth.collect_and_update(db)
+        assert len(result["updated"]) == 3
+        assert result["total_uplink"] == 170 and result["total_downlink"] == 1280
+        used = {r["protocol"]: r["used_bytes"] for r in db.conn.execute(
+            "SELECT protocol,used_bytes FROM accounts WHERE username='bwtest'")}
+        assert used == {"vless": 1000, "vmess": 50, "trojan": 400}
+        samples = db.conn.execute(
+            "SELECT COUNT(*) FROM usage_samples WHERE email LIKE 'bwtest@%'").fetchone()[0]
+        assert samples == 3
+    finally:
+        db.close()
+
 def test_smoke_checks_are_reachable():
     text = (REPO / "tests" / "smoke.sh").read_text()
     assert text.rfind("exit ") > text.find("bandwidth timer active")
@@ -649,8 +707,11 @@ def test_installer_xray_config_permissions():
          patch("grp.getgrnam", return_value=type("G",(),{"gr_gid":1234})()), \
          patch.object(installer.os,"chown") as chown, patch.object(installer.os,"chmod") as chmod:
         args=type("Args",(),{"domain":"vpn.example.test","vless_port":10001,"vmess_port":10002,"trojan_port":10003,"xray_api_port":10085})()
-        installer.write_xray_config(args,{"vless":"v","vmess":"m","trojan":"t"})
+        installer.write_xray_config(args,{"vless":"v", "vmess":"m", "trojan":"t"})
         assert (target/"config.json").exists()
+        generated=json.loads((target/"config.json").read_text())
+        level=generated["policy"]["levels"]["0"]
+        assert level["statsUserUplink"] and level["statsUserDownlink"] and level["statsUserOnline"]
         assert chown.call_args_list[0].args == (target/"config.json",1234,1234)
         assert chown.call_args_list[1].args == (target,1234,1234)
         assert chmod.call_args_list[0].args[1] == 0o640
@@ -863,7 +924,7 @@ def test_account_ux_validation_expiry_receipts_clipboard():
     from unittest.mock import patch
     from stack import ssh_accounts as ssh, xray_accounts as xa
     from stack.account_ux import parse_expiry, boxed_receipt
-    from stack.clipboard import copy_text, FALLBACK
+    from stack.clipboard import copy_text, prompt_copy, FALLBACK
     for name in ("Alice", "Deizzen", "test_user"):
         assert ssh._validate_username(name)
         assert xa._validate_name(name)
@@ -880,12 +941,24 @@ def test_account_ux_validation_expiry_receipts_clipboard():
     rendered="\n".join(lines)
     assert "Username" in rendered and "Expired On" in rendered
     assert "your.domain" not in rendered
-    output=io.StringIO()
+    class TTY(io.StringIO):
+        def isatty(self): return True
+    output=TTY()
     with patch("stack.clipboard.sys.stdout", output):
         assert copy_text("vless://credential@example.test") is True
     expected="\033]52;c;"+base64.b64encode(b"vless://credential@example.test").decode()+"\007"
     assert expected in output.getvalue()
     assert FALLBACK.read_text(encoding="utf-8") == "vless://credential@example.test"
+    assert FALLBACK.stat().st_mode & 0o777 == 0o600
+    output=io.StringIO()
+    with patch("stack.clipboard.sys.stdout", output):
+        assert copy_text("sensitive-value") is False
+    assert "sensitive-value" not in output.getvalue()
+    assert FALLBACK.read_text(encoding="utf-8") == "sensitive-value"
+    output=io.StringIO()
+    with patch("builtins.input", return_value="2"), patch("sys.stdout", output):
+        assert prompt_copy("vmess://manual-selection", "share link") == "printed"
+    assert "vmess://manual-selection" in output.getvalue()
 
 
 def main():
@@ -900,6 +973,8 @@ def main():
     run("ssh_mapping_and_password", test_ssh_mapping_commands_and_password_preservation)
     run("xray_cli_receipt_fields", test_xray_cli_receipt_has_complete_endpoint_fields)
     run("dashboard_live_status", test_dashboard_protocol_and_database_status_are_real)
+    run("protocol_online_counts", test_protocol_online_counts_use_established_local_ports)
+    run("xray_bandwidth_stats", test_xray_bandwidth_stats_are_mapped_to_accounts)
     run("smoke_checks_reachable", test_smoke_checks_are_reachable)
     run("menu_launcher_stack_path", test_menu_launcher_checks_for_stack_package)
     run("xray_account_activation_rollback", test_xray_account_change_restarts_service_and_rolls_back_on_failure)

@@ -3,7 +3,7 @@ import argparse
 from .db import DB
 from . import xray_accounts as xray
 from .account_ux import boxed_receipt, expiry_details
-from .clipboard import copy_text
+from .clipboard import prompt_copy
 
 PROTOS = ("vless", "vmess", "trojan")
 
@@ -149,10 +149,14 @@ def _receipt(proto, name, info, link):
     return boxed_receipt(f"{proto.upper()} ACCOUNT RECEIPT",fields,link=link)
 
 def _copy_prompt(link, enabled=False):
-    if enabled: copy_text(link); print("Copied to clipboard (if terminal supports OSC52). Fallback: cat /tmp/deizzen-last-copy.txt"); return
-    try: choice=input("Press C + Enter to copy link (OSC52), Enter to skip").strip()
-    except (EOFError,KeyboardInterrupt): return
-    if choice.lower()=="c": copy_text(link); print("Copied to clipboard (if terminal supports OSC52). Fallback: cat /tmp/deizzen-last-copy.txt")
+    if enabled:
+        from .clipboard import copy_text, FALLBACK
+        if copy_text(link):
+            print(f"Clipboard request sent; if your terminal blocks OSC 52, the value is saved on the VPS at {FALLBACK}")
+        else:
+            print(f"No interactive clipboard available; the value is saved on the VPS at {FALLBACK}")
+        return
+    prompt_copy(link, "share link")
 
 def _do_create(proto,a):
     db=DB()

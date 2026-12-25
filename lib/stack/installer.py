@@ -274,6 +274,11 @@ def write_xray_config(args, creds):
         "log": {"loglevel": "warning"},
         "api": {"tag": "api", "services": ["HandlerService", "StatsService"]},
         "stats": {},
+        "policy": {"levels": {"0": {
+            "statsUserUplink": True,
+            "statsUserDownlink": True,
+            "statsUserOnline": True,
+        }}},
         "inbounds": [
             {"listen": "127.0.0.1", "port": args.vless_port, "protocol": "vless",
              "settings": {"clients": [{"id": creds["vless"], "email": f"default@{args.domain}"}],

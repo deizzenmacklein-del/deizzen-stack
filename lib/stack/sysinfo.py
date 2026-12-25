@@ -132,6 +132,19 @@ def _proto_inbounds():
             }
     return out
 
+def _established_count(local_port):
+    """Count established TCP sockets with this local port."""
+    output = _run(["ss", "-Htn", "state", "established"])
+    count = 0
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) < 5:
+            continue
+        # Local endpoint is the penultimate field (IPv4 or bracketed IPv6).
+        if fields[-2].rsplit(":", 1)[-1] == str(local_port):
+            count += 1
+    return count
+
 def protocols():
     pin = _proto_inbounds()
     ssh_on = _run(["systemctl", "is-active", "ssh"]) == "active"
@@ -271,13 +284,16 @@ def protocols():
     )
     out = [
         {"name": "SSH", "status": "ACTIVE" if ssh_on else "DOWN",
-         "accounts": "—", "port": ssh_port(), "online": 0},
+         "accounts": "—", "port": ssh_port(),
+         "online": _established_count(ssh_port())},
         {"name": "SSH-WS", "status": "ACTIVE" if relay_on else "DOWN",
-         "accounts": "—", "port": relay_port(), "online": 0},
+         "accounts": "—", "port": relay_port(),
+         "online": _established_count(relay_port())},
     ]
     for key, label in [("trojan", "Trojan"), ("vless", "VLESS"), ("vmess", "VMess")]:
         if key in pin:
             out.append({"name": label, "status": "ACTIVE" if xray_on else "DOWN",
                         "accounts": pin[key]["accounts"],
-                        "port": pin[key]["port"], "online": 0})
+                        "port": pin[key]["port"],
+                        "online": _established_count(pin[key]["port"])})
     return out

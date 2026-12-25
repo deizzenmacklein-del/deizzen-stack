@@ -4,7 +4,7 @@ from .db import DB
 from . import ssh_accounts as ssh
 from . import ui
 from .account_ux import boxed_receipt, expiry_details
-from .clipboard import copy_text
+from .clipboard import prompt_copy
 
 CLEAR = "\033[2J\033[H"
 
@@ -106,9 +106,7 @@ def _create():
             exp, rem = expiry_details(info["expires_at"])
             login = f"ssh {info.get('linux_username', info['username'])}@{host}"
             for receipt_line in boxed_receipt("SSH ACCOUNT RECEIPT", [("Username",info["username"]),("Password",info["password"]),("Expired On",f"{exp} ({rem} days)"),("Bandwidth quota","Unlimited"),("Status","Active"),("IP Address",snap.get("PUBLIC_IP") or "—"),("Host",host),("SSH Port",snap.get("SSH_PORT","22")),("SSH-WS Port",snap.get("SSH_WS_PORT","80")),("Payload","CONNECT [host]:GET HTTP/1.1[crlf][Host]: [host_port][crlf][crlf]"),("Share/login command",login)]): print(receipt_line)
-            _copy_choice=input("Press C + Enter to copy link (OSC52), Enter to skip").strip()
-            if _copy_choice.lower()=="c":
-                copy_text(login); print("Copied to clipboard (if terminal supports OSC52). Fallback: cat /tmp/deizzen-last-copy.txt")
+            prompt_copy(login, "SSH login command")
         except (EOFError, KeyboardInterrupt): pass
     except Exception as e:
         print(f"  {ui.L}❌ {e}{ui.R}")
@@ -186,9 +184,7 @@ def _info():
             ]
             for receipt_line in boxed_receipt("SSH ACCOUNT RECEIPT", receipt):
                 print(receipt_line)
-            choice = input("Press C + Enter to copy link (OSC52), Enter to skip").strip()
-            if choice.lower() == "c":
-                copy_text(link); print("Copied to clipboard (if terminal supports OSC52). Fallback: cat /tmp/deizzen-last-copy.txt")
+            prompt_copy(link, "SSH login command")
     finally:
         db.close()
     _wait()
