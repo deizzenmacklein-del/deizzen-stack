@@ -58,6 +58,89 @@ def _cmd_show(a):
         print(f"  nginx site   : server_name {m.group(1).strip() if m else '?'}")
     return 0
 
+def _nginx_snapshot():
+    snap = {}
+    def grab(p):
+        p = Path(p)
+        if p.is_symlink():
+            snap[str(p)] = ("link", str(p.readlink()))
+        elif p.exists():
+            snap[str(p)] = ("file", p.read_bytes())
+        else:
+            snap[str(p)] = ("absent", None)
+    avail = Path("/etc/nginx/sites-available")
+    enabled = Path("/etc/nginx/sites-enabled")
+    grab(avail / "deizzen-stack.conf")
+    grab(enabled / "deizzen-stack.conf")
+    grab(enabled / "default")
+    try:
+        from .installer import _nginx_listen80_configs, NGINX_DIRS
+        for p in _nginx_listen80_configs():
+            grab(p)
+        for d in NGINX_DIRS:
+            d = Path(d)
+            if d.is_dir():
+                for p in d.iterdir():
+                    if ".disabled-by-deizzen-" in p.name:
+                        snap[str(p)] = ("absent", None)
+    except Exception:
+        pass
+    return snap
+
+def _nginx_restore(snap):
+    for path_s, (kind, payload) in snap.items():
+        p = Path(path_s)
+        try:
+            if ".disabled-by-deizzen-" in p.name and kind == "absent":
+                if p.is_symlink() or p.exists():
+                    p.unlink()
+                continue
+            if p.is_symlink():
+                p.unlink()
+            elif p.exists():
+                p.unlink()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if kind == "file":
+                p.write_bytes(payload)
+            elif kind == "link":
+                p.symlink_to(payload)
+        except Exception:
+            pass
+    backup_dir = Path("/etc/nginx/deizzen-disabled")
+    if backup_dir.is_dir():
+        for p in backup_dir.iterdir():
+            try:
+                p.unlink()
+            except Exception:
+                pass
+
+def _ensure_cert(new, email):
+    cert = Path(f"/etc/letsencrypt/live/{new}/fullchain.pem")
+    if cert.exists():
+        print(f"  ✅ certificate already exists for {new}")
+        return True
+    relay_was_active = _run(["systemctl", "is-active", "deizzen-ssh-http.service"], timeout=10)[1] == "active"
+    try:
+        if relay_was_active:
+            print("  ⏸ stopping SSH relay briefly for certificate issuance (port 80)…")
+            _run(["systemctl", "stop", "deizzen-ssh-http.service"], timeout=30)
+        rc, out, err = _run(
+            ["certbot", "certonly", "--standalone", "-d", new,
+             "--email", email, "--agree-tos", "--non-interactive", "--no-eff-email"],
+            timeout=300)
+        if rc != 0:
+            print(f"  ❌ certbot failed: {(err or out)[-400:]}")
+            return False
+        if not cert.exists():
+            print("  ❌ certbot reported success but no certificate was issued")
+            return False
+        print(f"  ✅ certificate issued for {new}")
+        return True
+    finally:
+        if relay_was_active:
+            _run(["systemctl", "start", "deizzen-ssh-http.service"], timeout=30)
+            print("  ▶ SSH relay restarted")
+
 def _cmd_set(a):
     new = a.domain.strip().lower()
     if not DOMAIN_RE.match(new):
@@ -67,18 +150,29 @@ def _cmd_set(a):
         print(f"  DOMAIN already = {new} (no change)"); return 0
     ip = _resolve(new)
     if not ip:
-        print(f"⚠  DNS: {new} does not resolve yet — fix the A record before reissuing the cert")
-    else:
-        print(f"  DNS: {new} → {ip}")
+        print(f"❌ DNS: {new} does not resolve yet — point its A record at this VPS first, then retry")
+        return 1
+    print(f"  DNS: {new} → {ip}")
+    email = state.load().get("EMAIL", "")
+    if not email:
+        print("❌ no EMAIL in stack.conf — set one first (certbot needs it); nothing changed")
+        return 1
+    # Step 1: certificate first. Nothing modified yet, so failure here
+    # leaves the working domain/tunnel completely untouched.
+    if not _ensure_cert(new, email):
+        print("  ❌ domain change aborted before any change; current domain still works")
+        return 1
+    # Step 2: snapshot EVERYTHING the nginx rewrite may touch, then
+    # switch DOMAIN + site. Any failure restores the full snapshot.
     data = state.load()
     original = dict(data)
-    data["DOMAIN"] = new
-    state.save(data)
-    print(f"  ✅ stack.conf: DOMAIN {old or '(unset)'} → {new}")
-    nginx_site = Path("/etc/nginx/sites-available/deizzen-stack.conf")
-    if nginx_site.parent.is_dir():
-        prior_site = nginx_site.read_bytes() if nginx_site.exists() else None
-        try:
+    snap = _nginx_snapshot()
+    try:
+        data["DOMAIN"] = new
+        state.save(data)
+        print(f"  ✅ stack.conf: DOMAIN {old or '(unset)'} → {new}")
+        nginx_site = Path("/etc/nginx/sites-available/deizzen-stack.conf")
+        if nginx_site.parent.is_dir():
             from .installer import write_nginx_conf
             args = argparse.Namespace(
                 domain=new,
@@ -94,33 +188,33 @@ def _cmd_set(a):
             if rc != 0:
                 raise RuntimeError(f"nginx reload failed: {err}")
             print(f"  ✅ nginx site validated and reloaded for {new}")
-        except (Exception, SystemExit) as e:
-            # write_nginx_conf() calls sys.exit(1) on validation failure,
-            # which raises SystemExit — NOT an Exception subclass. Without
-            # catching it here the rollback below never ran and the saved
-            # DOMAIN + half-written Nginx site were left broken.
-            state.save(original)
-            try:
-                if prior_site is None:
-                    nginx_site.unlink(missing_ok=True)
-                else:
-                    nginx_site.write_bytes(prior_site)
-                if _run(["nginx", "-t"])[0] == 0:
-                    _run(["systemctl", "reload", "nginx"])
-            except Exception:
-                pass
-            print(f"  ❌ domain change rolled back; could not update Nginx: {e}")
-            return 1
-    else:
-        print(f"  ⚠ nginx sites dir not present — running outside a VPS?")
+        else:
+            print(f"  ⚠ nginx sites dir not present — running outside a VPS?")
+    except (Exception, SystemExit) as e:
+        # write_nginx_conf() calls sys.exit(1) on validation failure,
+        # which raises SystemExit — NOT an Exception subclass. Catch
+        # both so the FULL rollback below always runs.
+        state.save(original)
+        _nginx_restore(snap)
+        try:
+            if _run(["nginx", "-t"])[0] == 0:
+                _run(["systemctl", "reload", "nginx"])
+        except Exception:
+            pass
+        print(f"  ❌ domain change rolled back completely (DOMAIN, site, links, disabled configs restored); error: {e}")
+        return 1
+    # Step 3: keep auto-renewal working for the new domain.
+    try:
+        from .installer import write_renewal_hooks
+        write_renewal_hooks()
+        _run(["systemctl", "enable", "--now", "certbot.timer"], timeout=30)
+        print("  ✅ automatic certificate renewal enabled for the new domain")
+    except (Exception, SystemExit):
+        print("  ⚠ renewal hooks could not be refreshed — run: sudo certbot renew --dry-run")
     print()
-    print("  NEXT STEPS (on a real VPS):")
-    print(f"   1. Certbot for new domain:")
-    print(f"      sudo systemctl stop deizzen-ssh-http")
-    print(f"      sudo certbot certonly --standalone -d {new} --email <email> --agree-tos --non-interactive")
-    print(f"      sudo systemctl start deizzen-ssh-http")
-    print(f"   2. Share links regenerate automatically (they read DOMAIN from stack.conf)")
-    print(f"   3. menu vless info alice  → shows new links")
+    print(f"  ✅ Domain is now {new}. Existing tunnelling continues on the new domain.")
+    print(f"   Share links regenerate automatically (they read DOMAIN from stack.conf)")
+    print(f"   e.g. menu vless info alice  → shows the new links")
     return 0
 
 def dispatch(argv):

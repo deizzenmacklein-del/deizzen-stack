@@ -877,6 +877,66 @@ def test_phase3_relay_token_bucket_per_connection():
         await b.take(10 * 1024 * 1024)
     _aio.run(_unlimited())
 
+def test_phase4_domain_cert_first_and_full_rollback():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from stack import domain_ui, state
+    original = state.load()
+    try:
+        cfg = dict(original)
+        cfg["DOMAIN"] = "old.example.com"
+        cfg["EMAIL"] = "ops@example.com"
+        state.save(cfg)
+        # 1) No certificate obtainable -> abort BEFORE any change:
+        # DOMAIN and nginx untouched, certbot attempted first.
+        calls = []
+        def fake_ensure(new, email):
+            calls.append(("ensure", new))
+            return False
+        with patch.object(domain_ui, "_resolve", return_value="203.0.113.5"), \
+             patch.object(domain_ui, "_ensure_cert", side_effect=fake_ensure):
+            rc = domain_ui._cmd_set(SimpleNamespace(domain="new.example.com"))
+        assert rc == 1 and calls == [("ensure", "new.example.com")], (rc, calls)
+        assert state.load()["DOMAIN"] == "old.example.com"
+        # 2) Cert ok but nginx write fails (SystemExit like the real
+        # writer) -> FULL rollback incl. snapshot restore.
+        def boom(args):
+            raise SystemExit(1)
+        restored = []
+        # Redirect /etc/nginx/... into TEST_DIR so the write step runs
+        # (the sandbox has no real nginx dirs).
+        real_path = domain_ui.Path
+        class _RedirPath(real_path):
+            def __init__(self, *a, **k):
+                args = []
+                for x in a:
+                    s = str(x)
+                    if s.startswith("/etc/nginx"):
+                        s = str(TEST_DIR / "nginx" / s[len("/etc/nginx/"):])
+                    args.append(s)
+                super().__init__(*args, **k)
+        (TEST_DIR / "nginx" / "sites-available").mkdir(parents=True, exist_ok=True)
+        with patch.object(domain_ui, "_resolve", return_value="203.0.113.5"), \
+             patch.object(domain_ui, "_ensure_cert", return_value=True), \
+             patch.object(domain_ui, "_nginx_snapshot", return_value={"fake": ("absent", None)}) as snap, \
+             patch.object(domain_ui, "_nginx_restore", side_effect=lambda s: restored.append(s)), \
+             patch.object(domain_ui, "_run", return_value=(0, "", "")), \
+             patch.object(domain_ui, "Path", _RedirPath), \
+             patch("stack.installer.write_nginx_conf", side_effect=boom):
+            rc = domain_ui._cmd_set(SimpleNamespace(domain="new.example.com"))
+        assert rc == 1, rc
+        assert state.load()["DOMAIN"] == "old.example.com", state.load()
+        assert restored and restored[0] == {"fake": ("absent", None)}, restored
+        snap.assert_called_once()
+        # 3) DNS missing -> refuse before certbot.
+        with patch.object(domain_ui, "_resolve", return_value=None), \
+             patch.object(domain_ui, "_ensure_cert") as ensure:
+            rc = domain_ui._cmd_set(SimpleNamespace(domain="new.example.com"))
+        assert rc == 1
+        ensure.assert_not_called()
+    finally:
+        state.save(original)
+
 def test_smoke_checks_are_reachable():
     text = (REPO / "tests" / "smoke.sh").read_text()
     assert text.rfind("exit ") > text.find("bandwidth timer active")
@@ -2454,6 +2514,7 @@ def main():
     run("phase3_quota_disconnects", test_phase3_quota_exhaustion_disconnects_live_ssh)
     run("phase3_receipt_titles", test_phase3_receipt_titles_in_copy_text)
     run("phase3_relay_token_bucket", test_phase3_relay_token_bucket_per_connection)
+    run("phase4_domain_transaction", test_phase4_domain_cert_first_and_full_rollback)
     print()
     print(f"Result: {PASS} passed, {FAIL} failed")
     if FAILED:
