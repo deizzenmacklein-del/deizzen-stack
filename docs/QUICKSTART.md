@@ -4,7 +4,7 @@ Get your first client online in 5 minutes from a fresh Ubuntu VPS.
 
 ## Prerequisites
 
-- Fresh Ubuntu 22.04 or 24.04 VPS with root access
+- Fresh Ubuntu 22.04, 24.04, or 26.04 VPS with root access
 - Production: a domain you control with DNS A record pointing at the VPS IP
 - Test mode: public domain/DNS is not required; use a local name such as `vps.local`
 

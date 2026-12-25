@@ -18,7 +18,7 @@ Installs and manages:
 
 ## Install
 
-Fresh Ubuntu 22.04 or 24.04 VPS and root access. Production installs require a domain with DNS A record pointing at the VPS.
+Fresh Ubuntu 22.04, 24.04, or 26.04 VPS and root access. Production installs require a domain with DNS A record pointing at the VPS.
 
     curl -fsSL https://raw.githubusercontent.com/deizzenmacklein-del/deizzen-stack/main/install.sh | sudo bash
 
