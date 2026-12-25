@@ -194,6 +194,10 @@ def test_smoke_checks_are_reachable():
     assert "local WS handshake" in text and "CONNECT handshake" in text
     assert "--protocol all" in text and "no hardcoded runtime domains" in text
 
+def test_menu_launcher_checks_for_stack_package():
+    text = (REPO / "bin" / "menu").read_text()
+    assert 'os.path.isdir(os.path.join(p, "stack"))' in text
+
 def test_quota_enforcement_restarts_xray_and_rolls_back_on_failure():
     from unittest.mock import patch
     from stack.db import DB
@@ -858,6 +862,7 @@ def main():
     run("xray_cli_receipt_fields", test_xray_cli_receipt_has_complete_endpoint_fields)
     run("dashboard_live_status", test_dashboard_protocol_and_database_status_are_real)
     run("smoke_checks_reachable", test_smoke_checks_are_reachable)
+    run("menu_launcher_stack_path", test_menu_launcher_checks_for_stack_package)
     run("quota_restart_rollback", test_quota_enforcement_restarts_xray_and_rolls_back_on_failure)
     run("backup_rejects_invalid_staged_xray", test_backup_rejects_invalid_staged_xray_before_restore)
     run("diagnostics_dns_cert_resources", test_diagnostics_report_dns_failure_cert_disk_and_memory)
