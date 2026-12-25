@@ -26,7 +26,10 @@ def render(screen="main"):
 def run_action(key):
     if key == "online" and sys.stdin.isatty():
         while True:
-            clear_screen()
+            # Online is intentionally live: redraw in place (cursor home)
+            # instead of a full clear, so the 5s refresh updates numbers
+            # without flashing the whole screen like the old dashboard did.
+            sys.stdout.write("\033[H"); sys.stdout.flush()
             w = ui.box_w()
             snap = sysinfo.collect()
             for line in ui.render_header(snap, w):
@@ -102,9 +105,12 @@ def interactive():
         try:
             sys.stdout.write(f"\n  {ui.C}Select option (L = more, 12 = exit): {ui.R}")
             sys.stdout.flush()
-            ready, _, _ = select.select([sys.stdin], [], [], 5)
-            if not ready:
-                continue
+            # Wait for the operator indefinitely. The previous 5s select
+            # timeout fell through to `continue`, which looped back to a
+            # full clear+redraw — the dashboard visibly blinked every
+            # few seconds even when nobody touched it. Live numbers
+            # refresh when the operator navigates (each action re-collects),
+            # and the Online screen below still auto-refreshes on purpose.
             raw = sys.stdin.readline()
             if raw == "":
                 break
