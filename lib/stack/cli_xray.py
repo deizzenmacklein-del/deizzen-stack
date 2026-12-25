@@ -154,7 +154,7 @@ def _receipt(proto, name, info, link):
     port=cfg.get("TLS_PORT", "443")
     path = "/trojan-ws" if proto == "trojan" else f"/{proto}"
     fields=[("Username",name),("Protocol",proto),("Credential/UUID/password",info.get("credential") or "—"),("Xray ID",f"{name}@{proto}"),("Expires",f"{exp} ({left} days)"),("Server",host),("Port",port),("Path",path),("Transport","ws"),("TLS","tls")]
-    return boxed_receipt(f"{proto.upper()} ACCOUNT RECEIPT",fields,link=link)
+    return boxed_receipt(f"🚀 DEIZZEN STACK  ┃ {proto.upper()} ACCOUNT RECEIPT",fields,link=link)
 
 def _copy_prompt(text, enabled=False):
     if enabled:
@@ -164,7 +164,7 @@ def _copy_prompt(text, enabled=False):
         else:
             print(f"No interactive clipboard available; the value is saved on the VPS at {FALLBACK}")
         return
-    prompt_copy_full(text, "account receipt")
+    prompt_copy_full(text, "📋 DEIZZEN account receipt")
 
 def _do_create(proto,a):
     db=DB()

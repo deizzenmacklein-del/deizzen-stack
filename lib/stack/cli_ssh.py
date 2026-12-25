@@ -32,7 +32,7 @@ def _copy_prompt(text, enabled=False):
         else:
             print(f"No interactive clipboard available; the value is saved on the VPS at {FALLBACK}")
         return
-    prompt_copy_full(text, "SSH account receipt")
+    prompt_copy_full(text, "🔐 DEIZZEN SSH account receipt")
 
 def cmd_create(args):
     db=DB()

@@ -521,9 +521,9 @@ def _create(protocol):
         exp, rem = expiry_details(info["expires_at"])
         path = "/trojan-ws" if protocol == "trojan" else f"/{protocol}"
         receipt=[("Username",username),("Protocol",protocol),("Credential/UUID/password",info["credential"]),("Xray ID",f"{username}@{protocol}"),("Expires",f"{exp} ({rem} days)"),("Server",link.split("@",1)[1].split(":",1)[0]),("Port",link.split(":",2)[2].split("?",1)[0]),("Path",path),("Transport","ws"),("TLS","tls")]
-        receipt_lines = boxed_receipt(f"{protocol.upper()} ACCOUNT RECEIPT",receipt,link=link)
+        receipt_lines = boxed_receipt(f"🚀 DEIZZEN STACK  ┃ {protocol.upper()} ACCOUNT RECEIPT",receipt,link=link)
         for receipt_line in receipt_lines: print(receipt_line)
-        prompt_copy_full(plain_receipt_text(receipt_lines), "account receipt")
+        prompt_copy_full(plain_receipt_text(receipt_lines), "📋 DEIZZEN account receipt")
     except Exception as e:
         print(f"  {ui.L}❌ {e}{ui.R}")
     finally:
@@ -586,10 +586,10 @@ def _info(protocol):
                       ("Server", host), ("Port", port),
                       ("Path", "/trojan-ws" if protocol == "trojan" else f"/{protocol}"),
                       ("Transport", "ws"), ("TLS", "tls")]
-            receipt_lines = boxed_receipt(f"{protocol.upper()} ACCOUNT RECEIPT", fields, link=link)
+            receipt_lines = boxed_receipt(f"🚀 DEIZZEN STACK  ┃ {protocol.upper()} ACCOUNT RECEIPT", fields, link=link)
             for receipt_line in receipt_lines:
                 print(receipt_line)
-            prompt_copy_full(plain_receipt_text(receipt_lines), "account receipt")
+            prompt_copy_full(plain_receipt_text(receipt_lines), "📋 DEIZZEN account receipt")
     finally:
         db.close()
     _wait()

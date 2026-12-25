@@ -110,7 +110,7 @@ def _create():
         for receipt_line in receipt_lines:
             print(receipt_line)
         try:
-            prompt_copy_full(ssh_receipt_text(info, quota_bytes=quota_bytes), "SSH account receipt")
+            prompt_copy_full(ssh_receipt_text(info, quota_bytes=quota_bytes), "🔐 DEIZZEN SSH account receipt")
         except (EOFError, KeyboardInterrupt):
             pass
     except Exception as e:
@@ -179,7 +179,7 @@ def _info():
             info["quota_bytes"] = quota_bytes
             for receipt_line in ssh_receipt_lines(info, quota_bytes=quota_bytes):
                 print(receipt_line)
-            prompt_copy_full(ssh_receipt_text(info, quota_bytes=quota_bytes), "SSH account receipt")
+            prompt_copy_full(ssh_receipt_text(info, quota_bytes=quota_bytes), "🔐 DEIZZEN SSH account receipt")
     finally:
         db.close()
     _wait()
@@ -212,7 +212,7 @@ def _renew():
         info["quota_bytes"] = quota_bytes
         for receipt_line in ssh_receipt_lines(info, quota_bytes=quota_bytes):
             print(receipt_line)
-        prompt_copy_full(ssh_receipt_text(info, quota_bytes=quota_bytes), "SSH account receipt")
+        prompt_copy_full(ssh_receipt_text(info, quota_bytes=quota_bytes), "🔐 DEIZZEN SSH account receipt")
     except Exception as e:
         print(f"  {ui.L}❌ {e}{ui.R}")
     finally:

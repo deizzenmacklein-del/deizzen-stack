@@ -100,15 +100,15 @@ def ssh_receipt_fields(info, cfg=None, quota_bytes=None):
         quota_text = "Unlimited"
     exp_date, _remaining = expiry_details(info["expires_at"])
     return [
-        ("Username", info.get("username") or "—"),
-        ("Password", info.get("password") or "—"),
-        ("Expired On", exp_date),
-        ("Bandwidth quota", quota_text),
-        ("IP Address", ip),
-        ("Host", host),
-        ("SSH-WS", ws_port),
-        ("SSH", f"{host}:{ws_port}@{linux_user}:{info.get('password') or '—'}"),
-        ("Payload (copy into HTTP Custom)", "\n".join(payload_lines)),
+        ("👤", "Username", info.get("username") or "—"),
+        ("🔑", "Password", info.get("password") or "—"),
+        ("📅", "Expired On", exp_date),
+        ("📊", "Bandwidth quota", quota_text),
+        ("🌐", "IP Address", ip),
+        ("🖥️", "Host", host),
+        ("📡", "SSH-WS", ws_port),
+        ("🔐", "SSH", f"{host}:{ws_port}@{linux_user}:{info.get('password') or '—'}"),
+        ("📋", "Payload (copy into HTTP Custom)", "\n".join(payload_lines)),
     ]
 
 
@@ -116,7 +116,7 @@ def ssh_receipt_text(info, cfg=None, quota_bytes=None):
     """Plain-text (ANSI-free) version of the standard SSH receipt, for copy/print."""
     fields = ssh_receipt_fields(info, cfg=cfg, quota_bytes=quota_bytes)
     lines = []
-    for key, value in fields:
+    for icon, key, value in fields:
         if key.startswith("Payload"):
             lines.append(f"{key} :")
             lines.extend(str(value).splitlines())
@@ -129,10 +129,10 @@ def ssh_receipt_lines(info, cfg=None, quota_bytes=None, width=None):
     """Boxed terminal lines for the standard SSH receipt (menu + CLI)."""
     width = width or ui.box_w()
     fields = ssh_receipt_fields(info, cfg=cfg, quota_bytes=quota_bytes)
-    lines = [ui.box_top(width), ui.row(f"{ui.H}SSH ACCOUNT{ui.R}", width), ui.divider(width)]
-    for key, value in fields:
+    lines = [ui.box_top(width), ui.row(f"{ui.H}🚀 DEIZZEN STACK  ┃ 🔐 SSH ACCOUNT{ui.R}", width), ui.divider(width)]
+    for icon, key, value in fields:
         if key.startswith("Payload"):
-            lines.append(ui.row(f"{ui.H}{key} :{ui.R}", width))
+            lines.append(ui.row(f"{ui.H}{icon} {key} :{ui.R}", width))
             inner = max(20, width - 4)
             for payload_line in str(value).splitlines():
                 chunk = ""
@@ -145,7 +145,7 @@ def ssh_receipt_lines(info, cfg=None, quota_bytes=None, width=None):
                 if chunk:
                     lines.append(ui.row(f"{ui.C}{chunk}{ui.R}", width))
         else:
-            lines.append(ui.kv("•", key, str(value), width, max(12, len(key)), ui.V))
+            lines.append(ui.kv(icon, key, str(value), width, max(12, len(key)), ui.V))
     lines.append(ui.box_bot(width))
     return lines
 

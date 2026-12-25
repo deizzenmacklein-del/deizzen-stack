@@ -1297,7 +1297,7 @@ def test_ssh_receipt_template_dynamic():
     assert "CONNECT other.example.com:GET HTTP/1.1[crlf]Host: other.example.com[crlf][crlf]" in other
     assert "node.example.com" not in other
     # Quota renders in GB when set, Unlimited when 0.
-    fields = dict(ssh_receipt_fields(info, cfg=cfg, quota_bytes=5 * 1024 ** 3))
+    fields = {key: value for _icon, key, value in ssh_receipt_fields(info, cfg=cfg, quota_bytes=5 * 1024 ** 3)}
     assert fields["Bandwidth quota"] == "5 GB"
     # P prints the full receipt text.
     import io
