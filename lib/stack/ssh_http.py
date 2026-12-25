@@ -210,63 +210,169 @@ async def _relay(src, dst):
         except Exception:
             pass
 
+def _starts_http(data, verbs=None):
+    """True when `data` STARTS with an HTTP request verb or `HTTP/`.
+
+    Start-of-buffer only — never a substring search. A genuine SSH
+    packet at a boundary starts with its 4-byte length (<= 35000, so
+    first byte 0x00) and can never match an ASCII verb.
+    """
+    if not data:
+        return False
+    u = data[:CAP].upper()
+    for v in (verbs if verbs is not None else _verbs()):
+        if u.startswith(v):
+            return True
+    return u.startswith(b"HTTP/")
+
+def _could_be_http_start(data, verbs=None):
+    """True when `data` is a strict prefix of an HTTP verb/`HTTP/`.
+
+    Used to buffer fragmented block starts (b"G", b"GE", b"GET")
+    until the next chunk decides whether a block is really starting.
+    """
+    if not data:
+        return False
+    u = data.upper()
+    for v in (verbs if verbs is not None else _verbs()):
+        if v.startswith(u) and len(u) < len(v):
+            return True
+    return len(u) < 5 and b"HTTP/".startswith(u)
+
 async def _relay_guarded(src, dst):
     """Client->sshd pump that swallows stray HTTP payload blocks.
 
-    Chained-payload apps may flush a second HTTP block at ANY time
-    after our response (mobile RTTs make any fixed wait window wrong).
-    Until the client's first real SSH bytes (`SSH-2.0-...`) are seen,
-    HTTP-looking chunks are consumed instead of forwarded — one stray
-    GET is enough for sshd to kill the session. Once genuine SSH data
-    flows, this becomes a plain copy. WebSocket tunnels never use
-    this guard, so the known-good 101 path stays byte-for-byte raw.
-    Incoming bytes are buffered until decidable: a complete HTTP
-    block is dropped whole (fragmentation-safe), while anything
-    starting with `SSH-` (or undecidable short prefixes that grow
-    into it) is forwarded untouched.
+    Chained-payload apps (HTTP Custom Payload 1) may flush their
+    second HTTP block at ANY moment during tunnel setup — before the
+    SSH banner, between the banner and KEXINIT, or mid-handshake.
+    The previous guard disarmed itself as soon as it saw the client
+    banner, so a block arriving after the banner reached sshd raw:
+    sshd read `GET ` (0x47455420 = 1195725856) as a packet length,
+    killed the session ("Bad packet length"), and the app reported
+    connection lost and retried — forever. That is the users'
+    freeze-after-KEX symptom (reproduced against a real sshd).
+
+    This guard tracks SSH packet boundaries and swallows stray HTTP
+    blocks at those boundaries, from the banner until NEWKEYS:
+      * Banner phase: forward the client's `SSH-...` line, dropping
+        any complete HTTP blocks before it (fragmentation-safe: a
+        partial block is buffered whole until its terminator).
+      * Packet phase: at every packet boundary, if the upcoming
+        bytes START an HTTP block, swallow it whole and re-check.
+        Genuine SSH packets can never match: their first four bytes
+        are a length <= 35000 (00 00 88 B8 max), while an HTTP block
+        starts with an ASCII verb. The check is start-of-buffer
+        only (never substring), and packet payloads are forwarded
+        byte-for-byte, so `GET /` or `HTTP/` inside packet data is
+        never mistaken for a stray block.
+      * Disarm at SSH_MSG_NEWKEYS (msg 21): after NEWKEYS the
+        negotiated cipher (e.g. chacha20-poly1305) encrypts the
+        packet length field itself, so boundaries become invisible
+        — verified by capturing a real OpenSSH handshake. Payload
+        blocks are flushed at tunnel-setup time, long before auth,
+        so guarding through NEWKEYS covers every real arrival; from
+        NEWKEYS onward the pump forwards raw, byte-for-byte.
+    WebSocket tunnels never use this guard (known-good 101 path
+    stays raw).
     """
-    seen_ssh = False
-    pending = b""
+    verbs = _verbs()
+    buf = b""
+    banner_done = False
+    want = None  # bytes remaining in the current SSH packet (incl. length)
+    armed = True  # False once NEWKEYS passed: raw forwarding
     try:
         while True:
             chunk = await src.read(65536)
             if not chunk:
                 break
-            if seen_ssh:
+            if not armed:
                 dst.write(chunk)
                 await dst.drain()
                 continue
-            data = pending + chunk
-            pending = b""
-            # Consume every complete leading HTTP block in `data`.
-            while data and _is_extra_http_block(data):
-                _h, rest = _header_end(data)
-                if _h is None:
-                    break  # incomplete block: wait for more fragments
-                data = rest or b""
-            if not data:
-                continue
-            if _is_extra_http_block(data):
-                # Partial HTTP block (no terminator yet): buffer it
-                # whole instead of leaking a tail into sshd. Bounded
-                # by CAP; anything larger is dropped, never forwarded.
-                if len(data) >= CAP:
+            buf += chunk
+            while buf:
+                if want is not None:
+                    # Inside an SSH packet: forward verbatim.
+                    take = buf[:want]
+                    dst.write(take)
+                    await dst.drain()
+                    buf = buf[len(take):]
+                    want -= len(take)
+                    if want == 0:
+                        want = None
+                        if not armed and buf:
+                            dst.write(buf)
+                            await dst.drain()
+                            buf = b""
                     continue
-                pending = data
-                continue
-            if data.startswith(b"SSH-") or not _looks_partial_http(data):
-                seen_ssh = True
-                dst.write(data)
+                if not banner_done:
+                    if _starts_http(buf, verbs):
+                        _h, rest = _header_end(buf)
+                        if _h is None:
+                            if len(buf) >= CAP:
+                                buf = b""  # oversized garbage: drop, stay armed
+                                continue
+                            break  # partial block: wait for fragments
+                        buf = rest or b""
+                        continue
+                    if _could_be_http_start(buf, verbs):
+                        break  # undecidable prefix: wait for more bytes
+                    nl = buf.find(b"\n")
+                    if nl < 0:
+                        # Banner fragment (e.g. split `SS|H-2.0-...`):
+                        # forward as-is; sshd buffers partial lines.
+                        dst.write(buf)
+                        await dst.drain()
+                        buf = b""
+                        continue
+                    dst.write(buf[:nl + 1])
+                    await dst.drain()
+                    buf = buf[nl + 1:]
+                    banner_done = True
+                    continue
+                # Packet boundary: swallow stray HTTP blocks first.
+                if _starts_http(buf, verbs):
+                    _h, rest = _header_end(buf)
+                    if _h is None:
+                        if len(buf) >= CAP:
+                            buf = b""
+                            continue
+                        break  # partial block: wait for fragments
+                    buf = rest or b""
+                    continue
+                if _could_be_http_start(buf, verbs):
+                    break  # split verb start: wait until decidable
+                if len(buf) < 4:
+                    break  # need the full length prefix
+                plen = int.from_bytes(buf[:4], "big")
+                if plen == 0 or plen > 35000:
+                    # Not a plausible SSH packet start (lost sync):
+                    # drop one byte and resync at the next candidate.
+                    buf = buf[1:]
+                    continue
+                # Peek the message type (offset 5: len+padlen) once
+                # available: SSH_MSG_NEWKEYS (21) ends the plaintext
+                # handshake — after it, lengths are encrypted.
+                if plen >= 2 and len(buf) >= 6 and buf[5] == 21:
+                    armed = False
+                    dst.write(buf)
+                    await dst.drain()
+                    buf = b""
+                    want = None
+                    break
+                want = 4 + plen
+        # EOF: flush any remainder that is not a stray HTTP block.
+        if buf:
+            if want is not None or not armed:
+                dst.write(buf)
                 await dst.drain()
-                continue
-            # Short undecidable prefix (e.g. b"SS", b"GET" split across
-            # packets): buffer until the next chunk decides it.
-            if len(data) < 16:
-                pending = data
-                continue
-            seen_ssh = True
-            dst.write(data)
-            await dst.drain()
+            elif banner_done:
+                if not _starts_http(buf, verbs):
+                    dst.write(buf)
+                    await dst.drain()
+            elif not _starts_http(buf, verbs):
+                dst.write(buf)
+                await dst.drain()
     except (ConnectionError, asyncio.CancelledError):
         pass
     except Exception:
@@ -277,6 +383,7 @@ async def _relay_guarded(src, dst):
                 dst.write_eof()
         except Exception:
             pass
+
 
 def _looks_partial_http(data):
     """True when `data` could still grow into an HTTP request line."""

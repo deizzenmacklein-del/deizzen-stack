@@ -103,20 +103,22 @@ def relay_has_fix(opt=OPT):
     return "_tunnel_response" in text and "_is_websocket_upgrade" in text
 
 def relay_has_chained_fix(opt=OPT):
-    """True when the installed relay uses the universal payload flow."""
+    """True when the installed relay uses the packet-boundary guard
+    (swallows late payload blocks through NEWKEYS; proves the
+    mid-handshake freeze fix is actually installed)."""
     try:
         text = (Path(opt) / "lib" / "stack" / "ssh_http.py").read_text(errors="ignore")
     except OSError:
         return False
-    return "_swallow_extra_block" in text and "_is_extra_http_block" in text
+    return "_starts_http" in text and "SSH_MSG_NEWKEYS" in text and "_relay_guarded" in text
 
 
 # (label, file under lib/stack/, markers that must ALL be present)
 FIX_CHECKS = (
     ("🔐 SSH-HTTP 200 OK tunnel (no premature close)", "ssh_http.py",
      ("_tunnel_response", "_is_websocket_upgrade")),
-    ("⚡ Universal payload relay (Custom/Injector/NetMod, no retries)", "ssh_http.py",
-     ("_swallow_extra_block", "_is_extra_http_block")),
+    ("⚡ Packet-boundary guard: late payload blocks swallowed mid-handshake (Custom/Injector/NetMod, no retries)", "ssh_http.py",
+     ("_starts_http", "SSH_MSG_NEWKEYS", "_relay_guarded")),
     ("📊 Dashboard Online/Bandwidth spacing", "ui.py",
      ("Proportional columns",)),
     ("🔗 Speedtest result link (not a file path)", "speedtest_ui.py",

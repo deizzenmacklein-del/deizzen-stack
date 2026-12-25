@@ -1422,6 +1422,90 @@ def test_relay_late_fragmented_block2_never_reaches_sshd():
     asyncio.run(main())
 
 
+def test_relay_block2_mid_handshake_never_reaches_sshd():
+    """Regression (6589052 made HTTP Custom worse): the old guard
+    disarmed itself at the client banner, so a second payload block
+    flushed AFTER the banner (HTTP Custom does exactly this: its log
+    shows banner -> fingerprint -> KEX algorithm -> freeze) reached
+    sshd raw; sshd read `GET ` as packet length 1195725856 and killed
+    the session -> app retries forever. The packet-boundary guard
+    must swallow blocks injected after the banner, after KEXINIT,
+    and after ECDH, while forwarding a real-shaped SSH stream
+    (banner + length-prefixed packets + NEWKEYS + encrypted tail
+    with ciphertext length fields) byte-for-byte."""
+    import asyncio, struct
+    from stack.ssh_http import _handle
+    BLOCK1 = b"CONNECT node.example.com:GET HTTP/1.1\r\nHost: node.example.com\r\n\r\n"
+    BLOCK2 = b"GET / HTTP/1.1\r\nHost: node.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+    def pkt(msg_byte, body=b""):
+        payload = bytes([msg_byte]) + body
+        padlen = 8 - ((len(payload) + 5) % 8)
+        if padlen < 4:
+            padlen += 8
+        data = bytes([padlen]) + payload + b"\x00" * padlen
+        return struct.pack(">I", len(data)) + data
+    BANNER = b"SSH-2.0-OpenSSH_9.6p1\r\n"
+    KEXINIT = pkt(20, b"\x00" * 200)
+    ECDH = pkt(30, b"\x11" * 100)
+    NEWKEYS = pkt(21)
+    # Encrypted tail: length field is ciphertext (chacha20-poly1305
+    # encrypts it) — the guard must NOT try to parse boundaries here.
+    ENC_TAIL = b"\xf7;\x1d\x1b" + bytes(range(200))
+    STREAM = BANNER + KEXINIT + ECDH + NEWKEYS + ENC_TAIL
+    received = []
+    async def spy_ssh(reader, writer):
+        writer.write(b"SSH-2.0-OpenSSH_test\r\n"); await writer.drain()
+        try:
+            while True:
+                data = await asyncio.wait_for(reader.read(4096), 5)
+                if not data: break
+                received.append(data)
+        except Exception:
+            pass
+        finally:
+            writer.close()
+    async def read_headers(r):
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = await asyncio.wait_for(r.read(4096), 5)
+            if not chunk: break
+            buf += chunk
+        return buf
+    async def run_case(chunks, label):
+        received.clear()
+        ssh_srv = await asyncio.start_server(spy_ssh, "127.0.0.1", 0)
+        ssh_port = ssh_srv.sockets[0].getsockname()[1]
+        relay = await asyncio.start_server(lambda r, w: _handle(r, w, "127.0.0.1", ssh_port), "127.0.0.1", 0)
+        relay_port = relay.sockets[0].getsockname()[1]
+        w = None
+        try:
+            r, w = await asyncio.open_connection("127.0.0.1", relay_port)
+            w.write(BLOCK1); await w.drain()
+            buf = await read_headers(r)
+            assert buf.startswith(b"HTTP/1.1 200 OK"), buf[:80]
+            for c in chunks:
+                w.write(c); await w.drain()
+                await asyncio.sleep(0.05)
+            await asyncio.sleep(0.4)
+            seen = b"".join(received)
+            assert seen == STREAM, f"{label}: sshd must see the exact SSH stream, got {len(seen)}B head={seen[:40]!r}"
+            assert b"GET / HTTP" not in seen, f"{label}: payload block leaked into sshd"
+        finally:
+            if w is not None:
+                w.close()
+            ssh_srv.close(); relay.close()
+            await ssh_srv.wait_closed(); await relay.wait_closed()
+    async def main():
+        await run_case([STREAM], "clean stream")
+        await run_case([BANNER, BLOCK2, KEXINIT + ECDH + NEWKEYS + ENC_TAIL], "block2 after banner")
+        await run_case([BANNER + KEXINIT, BLOCK2, ECDH + NEWKEYS + ENC_TAIL], "block2 after KEXINIT")
+        await run_case([BANNER + KEXINIT + ECDH, BLOCK2, NEWKEYS + ENC_TAIL], "block2 after ECDH")
+        await run_case([BANNER + BLOCK2 + KEXINIT + ECDH + NEWKEYS + ENC_TAIL], "block2 coalesced after banner")
+        await run_case([BANNER + KEXINIT + BLOCK2[:20], BLOCK2[20:], ECDH + NEWKEYS + ENC_TAIL], "block2 fragmented after KEXINIT")
+        await run_case([BLOCK2, STREAM], "block2 before banner")
+    asyncio.run(main())
+
+
 def test_installer_prompt_fallback():
     import io
     from unittest.mock import patch
@@ -1928,6 +2012,7 @@ def main():
     run("relay_chained_payload_100_then_200", test_relay_chained_payload_100_then_200_no_garbage)
     run("relay_websocket_upgrade_still_101", test_relay_websocket_upgrade_still_101)
     run("relay_late_fragmented_block2", test_relay_late_fragmented_block2_never_reaches_sshd)
+    run("relay_block2_mid_handshake", test_relay_block2_mid_handshake_never_reaches_sshd)
     run("installer_prompt_fallback", test_installer_prompt_fallback)
     run("installer_dns_multi_a", test_installer_dns_accepts_matching_multi_a_record)
     run("installer_xray_permissions", test_installer_xray_config_permissions)
