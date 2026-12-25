@@ -39,7 +39,7 @@ def run(cmd, check=False, timeout=60, env=None):
     except Exception as e:
         return 1, "", str(e)
 
-def run_live(cmd, timeout=600):
+def run_live(cmd, timeout=600, env=None):
     """Run a long command with output streamed live (never silent).
 
     stdin is /dev/null so no child can block forever waiting for a
@@ -49,7 +49,7 @@ def run_live(cmd, timeout=600):
     label = " ".join(cmd)
     info(f"running: {label}")
     try:
-        r = subprocess.run(cmd, timeout=timeout, stdin=subprocess.DEVNULL,
+        r = subprocess.run(cmd, timeout=timeout, env=env, stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         tail = (r.stdout or "")[-1500:]
         return r.returncode, tail
@@ -192,12 +192,12 @@ def preflight(args):
 def apt_install(pkgs):
     info(f"installing: {' '.join(pkgs)} (output streams live — this step can take a few minutes)")
     env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
-    rc, tail = run_live(["apt-get", "update"], timeout=300)
+    rc, tail = run_live(["apt-get", "update"], timeout=300, env=env)
     if rc != 0:
         fail(f"apt-get update failed:\n{tail[-800:]}")
         sys.exit(1)
     rc, tail = run_live(["apt-get", "install", "-y", "-o", "Dpkg::Options::=--force-confdef",
-                         "-o", "Dpkg::Options::=--force-confold"] + pkgs, timeout=600)
+                         "-o", "Dpkg::Options::=--force-confold"] + pkgs, timeout=600, env=env)
     if rc != 0:
         fail(f"apt install failed:\n{tail[-800:]}")
         sys.exit(1)

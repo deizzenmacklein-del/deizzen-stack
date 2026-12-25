@@ -282,7 +282,17 @@ async def _relay_guarded(src, dst):
     armed = True  # False once NEWKEYS passed: raw forwarding
     try:
         while True:
-            chunk = await src.read(65536)
+            if armed:
+                # Pre-NEWKEYS deadline: a bad/stalled client must not
+                # hold the connection (and its backend slot) open.
+                # Once disarmed at NEWKEYS the session runs free —
+                # long-lived SSH sessions are legitimate by then.
+                try:
+                    chunk = await asyncio.wait_for(src.read(65536), 20.0)
+                except asyncio.TimeoutError:
+                    break
+            else:
+                chunk = await src.read(65536)
             if not chunk:
                 break
             if not armed:
@@ -575,35 +585,32 @@ async def _serve(host, port, th, tp):
     # Dual-stack: phones on IPv6 networks must not stall on a dead
     # family. `0.0.0.0` alone serves IPv4 only; also bind `::` when the
     # host allows it (falls back gracefully where IPv6 is disabled).
+    # Each family gets its own server object, all served together —
+    # no private socket-list merging.
     hosts = [host]
     if host in ("0.0.0.0", ""):
         hosts = ["0.0.0.0", "::"]
-    srv = None
+    servers = []
     last_err = None
     for h in hosts:
         try:
-            srv = await asyncio.start_server(on_c, h, port, limit=CAP + 1)
-            break
+            servers.append(await asyncio.start_server(on_c, h, port, limit=CAP + 1))
         except Exception as exc:
             last_err = exc
-            srv = None
-    if srv is None:
+    if not servers:
         raise last_err
-    # Best effort: also listen on the other family if available.
-    for h in hosts:
-        if srv is not None:
+    addrs = ", ".join(str(s.getsockname()) for srv in servers for s in (srv.sockets or []))
+    log.info("listening %s -> %s:%d", addrs, th, tp)
+    try:
+        await asyncio.gather(*(srv.serve_forever() for srv in servers))
+    finally:
+        for srv in servers:
+            srv.close()
+        for srv in servers:
             try:
-                addrs = {s.getsockname()[0] for s in srv.sockets or []}
-                if h not in addrs and not (h == "::" and "0.0.0.0" in addrs and len(addrs) > 1):
-                    extra_srv = await asyncio.start_server(on_c, h, port, limit=CAP + 1)
-                    # Merge sockets so wait_closed/close cover both.
-                    srv._sockets = list(srv.sockets or []) + list(extra_srv.sockets or [])
+                await srv.wait_closed()
             except Exception:
                 pass
-    addrs = ", ".join(str(s.getsockname()) for s in srv.sockets or [])
-    log.info("listening %s -> %s:%d", addrs, th, tp)
-    async with srv:
-        await srv.serve_forever()
 
 def main():
     p = argparse.ArgumentParser(description="Deizzen Stack SSH-over-HTTP relay")
