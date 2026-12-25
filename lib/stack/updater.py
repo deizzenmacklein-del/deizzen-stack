@@ -24,7 +24,10 @@ from . import ui
 
 REPO = "deizzenmacklein-del/deizzen-stack"
 OPT = Path("/opt/deizzen-stack")
-COPY_DIRS = ("lib", "bin", "tests", "docs")
+# "systemd" must be copied too, otherwise /opt/deizzen-stack/systemd goes
+# stale and units added later (e.g. deizzen-stack-bot.service) only land
+# in /etc via the tarball fallback.
+COPY_DIRS = ("lib", "bin", "tests", "docs", "systemd")
 COPY_FILES = ("README.md", "LICENSE", ".gitignore")
 # Repo systemd units that `menu update` installs on existing VPSes
 # (Phase 2 item 10: updates must refresh timers/services too).

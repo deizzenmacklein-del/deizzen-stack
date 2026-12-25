@@ -1631,6 +1631,12 @@ def test_telegram_bot_unit_and_config():
     assert "Restart=on-failure" in unit
     assert "WantedBy=multi-user.target" in unit
     assert "telegram_bot.py" in unit
+    # menu update must copy systemd/ into /opt, else new units (bot) never
+    # install on existing VPSes (seen live 2026-12-25: bot unit not-found).
+    updater_src = (REPO / "lib" / "stack" / "updater.py").read_text()
+    assert '"systemd"' in updater_src.split("COPY_DIRS")[1].splitlines()[0] or \
+        '"systemd"' in updater_src.split("COPY_DIRS")[1].split("\n")[0]
+    assert "deizzen-stack-bot.service" in updater_src
     env = TEST_DIR / "bot.env"
     env.write_text("BOT_TOKEN=123456:fake-token-for-test\nADMIN_ID=42\n")
     cfg = load_bot_config(str(env))
