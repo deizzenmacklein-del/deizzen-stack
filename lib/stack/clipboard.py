@@ -85,7 +85,7 @@ def prompt_copy(text, label="value"):
             print(f"💾 A copy is also saved on this VPS at {FALLBACK} for safekeeping.")
             return "printed"
         choice = _read_key(
-            f"📋 {label}: press [C] to copy 📋  •  [P] to print + copy 🖨️  •  Enter to skip ⏭️  → "
+            f"📋 {label}: press [C] to copy 📋  •  [P] to print + copy 📋  •  Enter to skip ⏩  → "
         )
     except (EOFError, KeyboardInterrupt, OSError):
         return "skipped"
@@ -97,15 +97,15 @@ def prompt_copy(text, label="value"):
             print(f"💡 Tip: if your terminal blocked the copy, your {label} is safely saved at {FALLBACK} — or press [P] next time to see it on screen.")
             return "copied"
         print(f"💾 Saved safely on this VPS at {FALLBACK} — your terminal doesn't allow direct clipboard access here.")
-        print("🖱️ Please select the text below and copy it on your device:")
+        print("📋 Please select the text below and copy it on your device:")
         print(value)
         return "saved"
     if choice in ("p", "print", "show", "2"):
         copied = copy_text(value)
         if copied:
-            print("🎉 Copied to your clipboard — and here it is on screen too, just in case! 📋🖨️")
+            print("🎉 Copied to your clipboard — and here it is on screen too, just in case! 📋📋")
         else:
-            print("💾 Saved safely on this VPS too. Here it is on screen — select and copy it on your device: 🖱️")
+            print("💾 Saved safely on this VPS too. Here it is on screen — select and copy it on your device: 📋")
         print(value)
         print(f"💡 Your {label} is also safely saved at {FALLBACK} whenever you need it again.")
         return "printed"

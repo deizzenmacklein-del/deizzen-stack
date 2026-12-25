@@ -20,18 +20,18 @@ def _copy_link(link):
 def _result_lines(result, rid, width):
     lines = [ui.box_top(width), ui.row(f"{ui.G}SPEED TEST COMPLETE{ui.R}", width),
              ui.divider(width),
-             ui.kv("⬇️", "Download", f"{result['download_mbps']:.2f} Mbps", width, 16, ui.C),
-             ui.kv("⬆️", "Upload", f"{result['upload_mbps']:.2f} Mbps", width, 16, ui.C),
+             ui.kv("🔽", "Download", f"{result['download_mbps']:.2f} Mbps", width, 16, ui.C),
+             ui.kv("🔼", "Upload", f"{result['upload_mbps']:.2f} Mbps", width, 16, ui.C),
              ui.kv("📡", "Ping", f"{result['ping_ms']:.2f} ms", width, 16, ui.C)]
     if result.get("jitter_ms") is not None:
         lines.append(ui.kv("🎯", "Jitter", f"{result['jitter_ms']:.2f} ms", width, 16, ui.C))
     if result.get("packet_loss_pct") is not None:
         lines.append(ui.kv("🧭", "Packet loss", f"{result['packet_loss_pct']:.2f}%", width, 16, ui.C))
     if result.get("duration_sec") is not None:
-        lines.append(ui.kv("⏱️", "Duration", f"{result['duration_sec']:.1f} seconds", width, 16, ui.C))
+        lines.append(ui.kv("🕒", "Duration", f"{result['duration_sec']:.1f} seconds", width, 16, ui.C))
     link = st.result_link(result)
     lines.extend([
-        ui.kv("🖥️", "Test server", result.get("server_name") or "Not reported", width, 16, ui.V),
+        ui.kv("💻", "Test server", result.get("server_name") or "Not reported", width, 16, ui.V),
         ui.kv("🕒", "Tested (UTC)", result.get("measured_at") or "—", width, 16, ui.V),
         ui.divider(width),
         ui.row(f"{ui.H}🔗 RESULT LINK{ui.R}", width),
@@ -79,10 +79,10 @@ def _cmd_history(args):
     lines = [ui.box_top(width), ui.row(f"{ui.H}SPEEDTEST HISTORY{ui.R}", width), ui.divider(width)]
     for row in rows:
         lines.append(ui.kv("🕒", "Tested (UTC)", row["ts"], width, 16, ui.V))
-        lines.append(ui.kv("⬇️", "Download", f"{row['download_mbps']:.2f} Mbps" if row['download_mbps'] is not None else "—", width, 16, ui.C))
-        lines.append(ui.kv("⬆️", "Upload", f"{row['upload_mbps']:.2f} Mbps" if row['upload_mbps'] is not None else "—", width, 16, ui.C))
+        lines.append(ui.kv("🔽", "Download", f"{row['download_mbps']:.2f} Mbps" if row['download_mbps'] is not None else "—", width, 16, ui.C))
+        lines.append(ui.kv("🔼", "Upload", f"{row['upload_mbps']:.2f} Mbps" if row['upload_mbps'] is not None else "—", width, 16, ui.C))
         lines.append(ui.kv("📡", "Ping", f"{row['ping_ms']:.2f} ms" if row['ping_ms'] is not None else "—", width, 16, ui.C))
-        lines.append(ui.kv("🖥️", "Test server", row.get("server_name") or "Not reported", width, 16, ui.V))
+        lines.append(ui.kv("💻", "Test server", row.get("server_name") or "Not reported", width, 16, ui.V))
         if row.get("result_url"):
             lines.append(ui.kv("🔗", "Result link", row["result_url"], width, 16, ui.C))
         else:

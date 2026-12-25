@@ -209,7 +209,7 @@ def dispatch(argv):
         print(ui.row("📱 Reconnect in HTTP Custom / HTTP Injector — it should", w))
         print(ui.row("   connect directly on the first attempt now.", w))
     else:
-        print(ui.row(f"⚠️ {result['detail']}", w))
+        print(ui.row(f"🚨 {result['detail']}", w))
         for label, ok in result.get("fixes", []):
             print(ui.row(f"{'✅' if ok else '❌'} {label}", w))
         print(ui.row("   Run: journalctl -u deizzen-ssh-http -n 30 --no-pager", w))

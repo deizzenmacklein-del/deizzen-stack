@@ -69,7 +69,7 @@ def show_main(protocol):
         ("03", "🔍 Info / search"),
         ("04", "🔄 Renew"),
         ("05", "⏰ Run expiry now"),
-        ("06", "🗑️ Delete"),
+        ("06", "❌ Delete"),
         ("07", "🔙 Back to dashboard"),
     ]
     for num, label in items:
@@ -205,7 +205,7 @@ def _delete(protocol):
     _clear()
     w = ui.box_w()
     m = _meta(protocol)
-    _print(_header(w, f"🗑️ DELETE {m['label']} ACCOUNT"))
+    _print(_header(w, f"❌ DELETE {m['label']} ACCOUNT"))
     print()
     try:
         username = input(f"  {ui.C}Username to delete: {ui.R}").strip()

@@ -21,8 +21,8 @@ def _header(w, title):
 def show_main():
     _clear()
     w = ui.box_w()
-    lines = _header(w, "⚙️  SYSTEM SERVICES")
-    lines.extend(ui.section("⚙️  SERVICE CONTROL", w))
+    lines = _header(w, "🔧  SYSTEM SERVICES")
+    lines.extend(ui.section("🔧  SERVICE CONTROL", w))
     rows = svc.list_services()
     active = sum(1 for r in rows if r["active"])
     lines.append(ui.row(
@@ -36,8 +36,8 @@ def show_main():
     lines.append(ui.divider(w))
     for num, label in [
         ("01", "🔄 Restart all services"),
-        ("02", "⏸️  Pause all (stop all Deizzen services)"),
-        ("03", "▶️  Resume all (start them back)"),
+        ("02", "⏸  Pause all (stop all Deizzen services)"),
+        ("03", "▶  Resume all (start them back)"),
         ("04", "🔍 Show detailed status (pick one)"),
         ("05", "📜 View logs (pick one)"),
         ("06", "🔙 Back to dashboard"),

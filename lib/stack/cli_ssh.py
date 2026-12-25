@@ -32,7 +32,7 @@ def _copy_prompt(text, enabled=False):
             print(f"💡 Tip: if your terminal blocked the copy, your receipt is safely saved at {FALLBACK}.")
         else:
             print(f"💾 Saved safely on this VPS at {FALLBACK} — your terminal doesn't allow direct clipboard access here.")
-            print("🖱️ Please select the text above and copy it on your device:")
+            print("📋 Please select the text above and copy it on your device:")
         return
     prompt_copy_full(text, "🔐 DEIZZEN SSH account receipt")
 

@@ -50,8 +50,8 @@ def show_main():
         ("01", "📊 Top consumers"),
         ("02", "🔍 Account usage detail"),
         ("03", "🔄 Collect now (xray stats)"),
-        ("04", "♻️ Reset usage"),
-        ("05", "⚖️ Set quota"),
+        ("04", "🔄 Reset usage"),
+        ("05", "📊 Set quota"),
         ("06", "⏰ Check quotas (suspend over-limit)"),
         ("07", "🔙 Back to dashboard"),
     ]:
@@ -147,7 +147,7 @@ def _collect():
 
 def _reset():
     _clear(); w = ui.box_w()
-    _print(_header(w, "♻️ RESET USAGE")); print()
+    _print(_header(w, "🔄 RESET USAGE")); print()
     try:
         proto = input(f"  {ui.C}Protocol: {ui.R}").strip().lower()
         user = input(f"  {ui.C}Username: {ui.R}").strip()
@@ -166,7 +166,7 @@ def _reset():
 
 def _set_quota():
     _clear(); w = ui.box_w()
-    _print(_header(w, "⚖️ SET QUOTA")); print()
+    _print(_header(w, "📊 SET QUOTA")); print()
     try:
         proto = input(f"  {ui.C}Protocol: {ui.R}").strip().lower()
         user = input(f"  {ui.C}Username: {ui.R}").strip()

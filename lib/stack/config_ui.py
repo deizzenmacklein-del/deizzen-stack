@@ -186,7 +186,7 @@ def show_main():
         f"{ui.L}Keys set: {ui.C}{len(data)}{ui.R}", w))
     lines.append(ui.divider(w))
     for num, label in [("01", "📖 Show all settings"),
-                       ("02", "✏️ Edit one setting"),
+                       ("02", "📝 Edit one setting"),
                        ("03", "📝 Edit all interactively"),
                        ("04", "🔙 Back to dashboard")]:
         lines.append(ui.row(f"{ui.K}{num}{ui.R} {ui.V}{label}{ui.R}", w))
@@ -211,7 +211,7 @@ def _show():
 
 def _set_one():
     _clear(); w = ui.box_w()
-    _print(_header(w, "✏️ EDIT ONE SETTING")); print()
+    _print(_header(w, "📝 EDIT ONE SETTING")); print()
     print(f"  {ui.L}Available keys: {', '.join(sorted(KEY_DOCS.keys()))}{ui.R}")
     print()
     try:

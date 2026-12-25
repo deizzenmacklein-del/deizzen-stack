@@ -104,7 +104,7 @@ def ssh_receipt_fields(info, cfg=None, quota_bytes=None):
         ("📅", "Expired On", exp_date),
         ("📊", "Bandwidth quota", quota_text),
         ("🌐", "IP Address", ip),
-        ("🖥️", "Host", host),
+        ("💻", "Host", host),
         ("📡", "SSH-WS", ws_port),
         ("🔐", "SSH", f"{host}:{ws_port}@{linux_user}:{info.get('password') or '—'}"),
         ("📋", "Payload (copy into HTTP Custom)", "\n".join(payload_lines)),

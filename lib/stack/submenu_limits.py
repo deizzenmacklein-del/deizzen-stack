@@ -17,7 +17,7 @@ def show_main():
     ls.extend(ui.section("🚦 LIMIT ACTIONS", w))
     ls.append(ui.row(f"{ui.L}⚠ SSH only — Xray doesn't support per-user throttle{ui.R}", w))
     ls.append(ui.divider(w))
-    for n, l in [("01","🚦 Set limit"),("02","🗑️  Clear limit"),("03","📋 List limits"),("04","🔄 Apply all"),("05","🔧 Status"),("06","🔙 Back")]:
+    for n, l in [("01","🚦 Set limit"),("02","❌  Clear limit"),("03","📋 List limits"),("04","🔄 Apply all"),("05","🔧 Status"),("06","🔙 Back")]:
         ls.append(ui.row(f"{ui.K}{n}{ui.R} {ui.V}{l}{ui.R}", w))
     ls.append(ui.box_bot(w)); _p(ls)
 def _set():
@@ -44,7 +44,7 @@ def _set():
     _w()
 def _clear():
     _c(); w = ui.box_w()
-    _p(_h(w, "🗑️  CLEAR LIMIT")); print()
+    _p(_h(w, "❌  CLEAR LIMIT")); print()
     try: u = input(f"  {ui.C}Username: {ui.R}").strip()
     except (KeyboardInterrupt, EOFError): print(); return
     if not u: return

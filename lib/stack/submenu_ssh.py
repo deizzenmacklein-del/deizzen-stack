@@ -60,7 +60,7 @@ def show_main():
         ("03", "🔍 Info / search"),
         ("04", "🔄 Renew"),
         ("05", "⏰ Run expiry now"),
-        ("06", "🗑️ Delete"),
+        ("06", "❌ Delete"),
         ("07", "🔙 Back to dashboard"),
     ]
     for num, label in items:
@@ -213,7 +213,7 @@ def _renew():
 def _delete():
     _clear()
     w = ui.box_w()
-    _print(_header(w, "🗑️ DELETE SSH ACCOUNT"))
+    _print(_header(w, "❌ DELETE SSH ACCOUNT"))
     print()
     try:
         username = input(f"  {ui.C}Username to delete: {ui.R}").strip()

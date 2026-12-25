@@ -21,9 +21,35 @@ def _char_w(c):
         return 2
     return 1
 
+def _graphemes(s):
+    """Split into grapheme clusters: base char + VS15/VS16/ZWJ chains,
+    skin-tone modifiers, combining marks and keycap extenders stay glued
+    to their base, so a sequence like 'glyph+VS16' measures as ONE glyph."""
+    out = []
+    for c in s:
+        o = ord(c)
+        joiner = (
+            o in (0xFE0E, 0xFE0F, 0x200D, 0x20E3)
+            or 0x1F3FB <= o <= 0x1F3FF
+            or unicodedata.combining(c)
+        )
+        if out and (joiner or (out and ord(out[-1][-1]) == 0x200D)):
+            out[-1] += c
+        else:
+            out.append(c)
+    return out
+
+def _grapheme_w(g):
+    """Width of one grapheme cluster = width of its first visible char."""
+    for c in g:
+        w = _char_w(c)
+        if w:
+            return w
+    return 0
+
 def vlen(s):
     clean = re.sub(r"\033\[[0-9;]*m", "", s)
-    return sum(_char_w(c) for c in clean)
+    return sum(_grapheme_w(g) for g in _graphemes(clean))
 
 def pad_right(s, width):
     return s + " " * max(0, width - vlen(s))
@@ -35,14 +61,14 @@ def fit(s, width):
         return s
     clean = re.sub(r"\033\[[0-9;]*m", "", s)
     out, used = [], 0
-    for c in clean:
-        cw = _char_w(c)
+    for g in _graphemes(clean):
+        cw = _grapheme_w(g)
         if cw == 0:
-            out.append(c)
+            out.append(g)
             continue
         if used + cw > width - 1:
             break
-        out.append(c)
+        out.append(g)
         used += cw
     return "".join(out) + "…"
 
@@ -54,7 +80,12 @@ def term_width():
 
 def box_w():
     c = term_width()
-    return max(24, min(90, c - 4))
+    # Safety margin: a rendered line is box+2 cells. Keep at least 4 spare
+    # columns so a terminal that reports a slightly larger width than it
+    # actually shows (SSH clients, resized windows) can never wrap a line
+    # and break the right border. On phones the box simply follows the
+    # narrow terminal, exactly as before.
+    return max(24, min(90, c - 6))
 
 def box_top(w):
     return f"{B}┏{'━'*w}┓{R}"
@@ -119,10 +150,10 @@ def render_system_perf(snap, w):
     return lines
 
 def render_network(snap, w):
-    lines = section("🛰️ NETWORK PERFORMANCE", w)
+    lines = section("📡 NETWORK PERFORMANCE", w)
     lines.append(kv("🌊", "Download today", snap.get("download_today", "—"), w, 20, C))
     lines.append(kv("🪁", "Upload today", snap.get("upload_today", "—"), w, 20, C))
-    lines.append(kv("🗓️", "Month-to-date", snap.get("monthly_total", "—"), w, 20, C))
+    lines.append(kv("📅", "Month-to-date", snap.get("monthly_total", "—"), w, 20, C))
     lines.append(row(f"{L}Tracked VPN accounts. Periods in UTC.{R}", w))
     lines.append(kv("🔌", "Interface", snap.get("interface", "—"), w, 20, C))
     lines.append(box_bot(w))
@@ -150,8 +181,8 @@ MORE_MENU = [
     ("14", "🔒 DOMAIN & TLS CERTIFICATES", "🔒 TLS CERTS", "tls"),
     ("15", "🌐 NGINX MANAGEMENT", "🌐 NGINX", "nginx"),
     ("16", "⚡ XRAY MANAGEMENT", "⚡ XRAY", "xray"),
-    ("17", "⚙️ SYSTEM SERVICES", "⚙️ SERVICES", "services"),
-    ("18", "🛡️ SECURITY & ADMINISTRATION", "🛡️ SECURITY", "security"),
+    ("17", "🔧 SYSTEM SERVICES", "🔧 SERVICES", "services"),
+    ("18", "🔒 SECURITY & ADMINISTRATION", "🔒 SECURITY", "security"),
     ("19", "📋 ACTION DIRECTORY", "📋 ACTIONS", "actions"),
     ("20", "⚡ SPEED TEST", "⚡ SPEEDTEST", "speedtest"),
     ("21", "🚦 BANDWIDTH LIMITS", "🚦 LIMITS", "limit"),
@@ -264,14 +295,14 @@ def render_menu(screen, w):
 
 def render_health(snap, w):
     from .health import score
-    lines = section("❤️  SYSTEM HEALTH", w)
+    lines = section("💖  SYSTEM HEALTH", w)
     try:
         passed, total, pct = score()
         col = G if pct >= 90 else (C if pct >= 70 else L)
         bl = 14 if w >= 70 else 10
         filled = round(pct / 100 * bl)
         bar_s = f"{col}{'█'*filled}{T}{'░'*(bl-filled)}{R}"
-        lines.append(row(f"❤️  {L}{'Health':<10}: {bar_s} {col}{pct}% {L}({passed}/{total}){R}", w))
+        lines.append(row(f"💖  {L}{'Health':<10}: {bar_s} {col}{pct}% {L}({passed}/{total}){R}", w))
     except Exception as e:
         lines.append(row(f"{L}Health: {e}{R}", w))
     lines.append(box_bot(w))

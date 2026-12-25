@@ -64,7 +64,7 @@ def act_summary(w):
 def act_server(w):
     lines = ui.section("🌐 SERVER MANAGEMENT", w)
     conf = state.load()
-    lines.append(ui.kv("🖥️", "Hostname", socket.gethostname(), w, 12, ui.V))
+    lines.append(ui.kv("💻", "Hostname", socket.gethostname(), w, 12, ui.V))
     lines.append(ui.kv("🌍", "Domain", conf.get("DOMAIN", "—"), w, 12, ui.C))
     lines.append(ui.kv("🔐", "SSH port", sysinfo.ssh_port(), w, 12, ui.C))
     lines.append(ui.kv("🌐", "SSH-WS port", conf.get("SSH_WS_PORT", "80"), w, 12, ui.C))
@@ -178,7 +178,7 @@ def act_settings(w):
         lines.append(ui.row(f"{ui.L}Run the installer to create it.{ui.R}", w))
     else:
         for k, v in sorted(conf.items()):
-            lines.append(ui.kv("⚙️", k, v, w, 12, ui.C))
+            lines.append(ui.kv("🔧", k, v, w, 12, ui.C))
     lines.append(ui.box_bot(w))
     return lines
 
@@ -234,7 +234,7 @@ def act_nginx(w):
     msg = ((err or out).splitlines() or ["(no output)"])[-1]
     lines.append(ui.row(f"{'🟢' if rc==0 else '🔴'} {ui.L}nginx -t{ui.R} : {ui.C}{msg}{ui.R}", w))
     rc, out, _ = _run(["systemctl", "is-active", "nginx"])
-    lines.append(ui.kv("⚙️", "service", out.strip() or "inactive", w, 14, ui.C))
+    lines.append(ui.kv("🔧", "service", out.strip() or "inactive", w, 14, ui.C))
     lines.append(ui.box_bot(w))
     return lines
 
@@ -255,12 +255,12 @@ def act_xray(w):
     msg = ((err or out).splitlines() or ["(no output)"])[-1]
     lines.append(ui.row(f"{'🟢' if rc==0 else '🔴'} {ui.L}xray -test{ui.R} : {ui.C}{msg}{ui.R}", w))
     rc, out, _ = _run(["systemctl", "is-active", "xray"])
-    lines.append(ui.kv("⚙️", "service", out.strip() or "inactive", w, 10, ui.C))
+    lines.append(ui.kv("🔧", "service", out.strip() or "inactive", w, 10, ui.C))
     lines.append(ui.box_bot(w))
     return lines
 
 def act_services(w):
-    lines = ui.section("⚙️ SYSTEM SERVICES", w)
+    lines = ui.section("🔧 SYSTEM SERVICES", w)
     for unit, label in [("ssh","OpenSSH"),("nginx","Nginx"),("xray","Xray"),
                         ("deizzen-stack-bridge","SSH-HTTP bridge"),("certbot.timer","Certbot renew")]:
         rc, out, _ = _run(["systemctl", "is-active", unit])
@@ -272,7 +272,7 @@ def act_services(w):
     return lines
 
 def act_security(w):
-    lines = ui.section("🛡️ SECURITY & ADMINISTRATION", w)
+    lines = ui.section("🔒 SECURITY & ADMINISTRATION", w)
     for path, expected in [("/usr/local/etc/xray/config.json", 0o640),
                            ("/etc/deizzen-stack/stack.conf", 0o600)]:
         p = Path(path)
@@ -319,7 +319,7 @@ def run(key, w):
     try:
         return fn(w)
     except Exception as e:
-        lines = ui.section("⚠️ Action error", w)
+        lines = ui.section("🚨 Action error", w)
         lines.append(ui.row(f"{ui.L}{e}{ui.R}", w))
         lines.append(ui.box_bot(w))
         return lines
@@ -460,7 +460,7 @@ def act_http_custom(w):
 ACTIONS["http_custom"] = act_http_custom
 
 def act_services(w):
-    lines = ui.section("⚙️ SYSTEM SERVICES", w)
+    lines = ui.section("🔧 SYSTEM SERVICES", w)
     for unit, label in [("ssh","OpenSSH"),("nginx","Nginx"),("xray","Xray"),
                         ("deizzen-stack-relay","SSH-HTTP relay"),("certbot.timer","Certbot renew")]:
         rc, out, _ = _run(["systemctl", "is-active", unit])
@@ -535,7 +535,7 @@ def act_http_custom(w):
 ACTIONS["http_custom"] = act_http_custom
 
 def act_services(w):
-    lines = ui.section("⚙️ SYSTEM SERVICES", w)
+    lines = ui.section("🔧 SYSTEM SERVICES", w)
     for unit, label in [("ssh","OpenSSH"),("nginx","Nginx"),("xray","Xray"),
                         ("deizzen-ssh-http","Deizzen SSH-HTTP"),("certbot.timer","Certbot renew")]:
         rc, out, _ = _run(["systemctl", "is-active", unit])
@@ -734,7 +734,7 @@ def act_backup(w):
         rows = bm.list_backups()
         lines.append(ui.kv("📦", "Total backups", str(len(rows)), w, 12, ui.C))
         for rr in rows[:5]:
-            prefix = "♻️" if rr["filename"].startswith("pre-restore-") else "📦"
+            prefix = "🔄" if rr["filename"].startswith("pre-restore-") else "📦"
             lines.append(ui.row(f"  {prefix} {ui.V}{rr['filename']}{ui.R}", w))
     except Exception as e:
         lines.append(ui.row(f"{ui.L}Backup error: {e}{ui.R}", w))
@@ -858,7 +858,7 @@ ACTIONS["summary"] = act_summary
 
 
 def act_services(w):
-    lines = ui.section("⚙️ SYSTEM SERVICES", w)
+    lines = ui.section("🔧 SYSTEM SERVICES", w)
     try:
         from . import services_ui as svc
         rows = svc.list_services()

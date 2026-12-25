@@ -195,7 +195,7 @@ def test_dashboard_protocol_and_database_status_are_real():
         "monthly_total": "430 B", "interface": "eth0"}, w=70))
     assert "Download today" in network and "Month-to-date" in network
     assert "SSH-WS shares SSH" not in network and "430 B" in network
-    for icon in ("🛰️", "🌊", "🪁", "🗓️"):
+    for icon in ("📡", "🌊", "🪁", "📅"):
         assert icon in network
     for old in ("📥", "📤", "📊", "Xray download today"):
         assert old not in network
@@ -240,6 +240,52 @@ def test_dashboard_protocol_table_spacing():
             assert len(before_sep) - len(before_sep.rstrip()) >= 3, (width, line)
             assert after_sep.startswith(" "), (width, line)
             assert "0  1.5 GiB" not in line and "0  1.1 GiB" not in line, (width, line)
+
+def test_bordered_lines_agree_with_laptop_wcwidth():
+    """Broken right borders on laptops: our vlen counted VS16 emoji
+    (satellite/heart/gear/shield + VS16) as width 2, but laptop terminals
+    render them as 1 cell, so those lines came up one cell short and the
+    border zigzagged (phones render them wide, so phones looked fine).
+    Fix: width-2 single-codepoint emoji only + grapheme-aware vlen.
+    This test renders the full dashboard under BOTH width models."""
+    import re as _re
+    import unicodedata as _ud
+    from stack import ui
+
+    def wcw(s):
+        clean = _re.sub(r"\033\[[0-9;]*m", "", s)
+        total = 0
+        for c in clean:
+            o = ord(c)
+            if _ud.combining(c) or o in (0xFE0E, 0xFE0F, 0x200D, 0x20E3):
+                continue
+            total += 2 if _ud.east_asian_width(c) in ("W", "F") else 1
+        return total
+
+    # Grapheme sequences must measure as ONE glyph of the base width.
+    assert ui.vlen("🛰️") == 2
+    assert ui.vlen("❤️") == 2
+    assert ui.vlen("⚙️") == 2
+    assert ui.vlen("📡") == 2 and ui.vlen("💖") == 2 and ui.vlen("🔧") == 2
+    assert ui.vlen("a🛰️b") == 4
+
+    snap = {"os": "Ubuntu 24.04", "kernel": "6.8.0", "cpu_model": "AMD EPYC",
+            "domain": "node.example.net", "ipv4": "203.0.113.8", "ipv6": "—",
+            "uptime": "3 days", "cpu_pct": 42, "ram_pct": 55, "disk_pct": 61,
+            "cpu_used": "2", "cpu_cores": "4", "ram_used_gb": "3",
+            "ram_total_gb": "8", "download_today": "1.2 GiB",
+            "upload_today": "0.8 GiB", "monthly_total": "9.4 GiB",
+            "interface": "eth0", "tz": "UTC", "db_status": "OK",
+            "protocols": [
+                {"name": "SSH", "status": "ACTIVE", "accounts": 4, "port": 22, "online": 0, "bandwidth": "1.5 GiB"},
+                {"name": "Trojan", "status": "ACTIVE", "accounts": 3, "port": 10003, "online": 12, "bandwidth": "1.1 GiB"},
+                {"name": "VLESS", "status": "ACTIVE", "accounts": 1, "port": 10001, "online": 1, "bandwidth": "0 B"},
+                {"name": "VMess", "status": "ACTIVE", "accounts": 3, "port": 10002, "online": 0, "bandwidth": "0 B"}]}
+    for width in (90, 88, 80, 64, 56, 48, 40, 32, 24):
+        for screen in ("main", "more"):
+            for line in ui.render_dashboard(snap, screen=screen, w=width):
+                assert ui.vlen(line) == wcw(line), (width, screen, line)
+                assert ui.vlen(line) <= width + 2, (width, screen, line)
 
 def test_real_online_account_presence():
     from unittest.mock import patch
@@ -1568,6 +1614,7 @@ def main():
     run("xray_cli_receipt_fields", test_xray_cli_receipt_has_complete_endpoint_fields)
     run("dashboard_live_status", test_dashboard_protocol_and_database_status_are_real)
     run("dashboard_protocol_table_spacing", test_dashboard_protocol_table_spacing)
+    run("bordered_lines_agree_with_laptop_wcwidth", test_bordered_lines_agree_with_laptop_wcwidth)
     run("real_online_presence", test_real_online_account_presence)
     run("xray_bandwidth_stats", test_xray_bandwidth_stats_are_mapped_to_accounts)
     run("legacy_xray_mapping_and_unmatched_bandwidth", test_legacy_xray_emails_map_online_and_unmatched_bandwidth)

@@ -119,8 +119,8 @@ def show_main():
     for num, label in [("01", "💾 Create backup now"),
                        ("02", "📋 List backups"),
                        ("03", "🔍 Inspect backup"),
-                       ("04", "♻️ Restore from backup"),
-                       ("05", "🗑️ Delete backup"),
+                       ("04", "🔄 Restore from backup"),
+                       ("05", "❌ Delete backup"),
                        ("06", "🔙 Back to dashboard")]:
         lines.append(ui.row(f"{ui.K}{num}{ui.R} {ui.V}{label}{ui.R}", w))
     lines.append(ui.box_bot(w))
@@ -156,7 +156,7 @@ def _list():
             notes = ""
             if r["manifest"]:
                 notes = (r["manifest"].get("notes") or "")[:20]
-            prefix = "♻️" if r["filename"].startswith("pre-restore-") else "📦"
+            prefix = "🔄" if r["filename"].startswith("pre-restore-") else "📦"
             lines.append(ui.row(
                 f"  {prefix} {ui.V}{r['filename']:<36}{ui.R} "
                 f"{ui.C}{r['size_bytes']:>8} B{ui.R} {ui.L}{notes}{ui.R}", w))
@@ -190,7 +190,7 @@ def _inspect():
 
 def _restore():
     _clear(); w = ui.box_w()
-    _print(_header(w, "♻️ RESTORE FROM BACKUP")); print()
+    _print(_header(w, "🔄 RESTORE FROM BACKUP")); print()
     try: fn = input(f"  {ui.C}Filename: {ui.R}").strip()
     except (KeyboardInterrupt, EOFError): print(); return
     if not fn: return
@@ -207,11 +207,11 @@ def _restore():
         lines.append(ui.kv("💾", "Safety bk", r["safety_backup"], w, 12, ui.C))
         lines.append(ui.kv("📁", "Files ok", str(len(r["restored_files"])), w, 12, ui.G))
         if r["failed_files"]:
-            lines.append(ui.kv("⚠️", "Failed", str(len(r["failed_files"])), w, 12, ui.L))
+            lines.append(ui.kv("🚨", "Failed", str(len(r["failed_files"])), w, 12, ui.L))
             for f in r["failed_files"][:5]:
                 lines.append(ui.row(f"  {ui.L}• {f}{ui.R}", w))
         if r["reloaded_services"]:
-            lines.append(ui.kv("⚙️", "Reloaded", ", ".join(r["reloaded_services"]), w, 12, ui.C))
+            lines.append(ui.kv("🔧", "Reloaded", ", ".join(r["reloaded_services"]), w, 12, ui.C))
         lines.append(ui.box_bot(w)); _print(lines)
     except Exception as e:
         print(f"  {ui.L}❌ {e}{ui.R}")
@@ -219,7 +219,7 @@ def _restore():
 
 def _delete():
     _clear(); w = ui.box_w()
-    _print(_header(w, "🗑️ DELETE BACKUP")); print()
+    _print(_header(w, "❌ DELETE BACKUP")); print()
     try: fn = input(f"  {ui.C}Filename: {ui.R}").strip()
     except (KeyboardInterrupt, EOFError): print(); return
     if not fn: return
