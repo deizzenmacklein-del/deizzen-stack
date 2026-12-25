@@ -44,7 +44,7 @@ def show_main():
         f"{ui.L}Today ↓{ui.C}{bandwidth.format_bytes(usage['download_today'])} "
         f"{ui.L}↑{ui.C}{bandwidth.format_bytes(usage['upload_today'])} "
         f"{ui.L}   Month-to-date {ui.C}{bandwidth.format_bytes(usage['monthly_total'])}{ui.R}", w))
-    lines.append(ui.row(f"{ui.L}Xray accounts only; SSH traffic is not tracked.{ui.R}", w))
+    lines.append(ui.row(f"{ui.L}Tracked VPN accounts; SSH sampled per minute (best effort).{ui.R}", w))
     lines.append(ui.divider(w))
     for num, label in [
         ("01", "📊 Top consumers"),
@@ -108,8 +108,8 @@ def _detail():
             lines.append(ui.kv("•", "last 24h ↓", bandwidth.format_bytes(info["last_24h_downlink"]), w, 14, ui.C))
             lines.append(ui.kv("•", "this month ↑", bandwidth.format_bytes(info["month_uplink"]), w, 14, ui.C))
             lines.append(ui.kv("•", "this month ↓", bandwidth.format_bytes(info["month_downlink"]), w, 14, ui.C))
-            if not info["tracked"]:
-                lines.append(ui.row(f"{ui.L}note: SSH per-user bandwidth not tracked{ui.R}", w))
+            if info.get("best_effort"):
+                lines.append(ui.row(f"{ui.L}note: SSH sampled per minute; short sessions may be missed{ui.R}", w))
             lines.append(ui.box_bot(w))
             _print(lines)
     finally:

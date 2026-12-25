@@ -77,30 +77,44 @@ def act_server(w):
 
 def act_online(w):
     lines = ui.section("👥 ONLINE DEVICES / CONNECTIONS", w)
-    lines.append(ui.row(f"{ui.H}LIVE PROTOCOL CONNECTIONS{ui.R}", w))
+    lines.append(ui.row(f"{ui.H}VPN ACCOUNTS ONLINE{ui.R}", w))
     lines.append(ui.divider(w))
-    for item in sysinfo.protocols():
-        lines.append(ui.row(
-            f"  {ui.C}{item['name']:<8}{ui.R} "
-            f"{ui.L}{item['online']} connection(s){ui.R} "
-            f"{ui.D}(port {item['port']}){ui.R}", w))
-    lines.append(ui.row(f"{ui.L}Live TCP connections, refreshed each time this screen opens.{ui.R}", w))
-    lines.append(ui.divider(w))
-    rc, out, _ = _run(["who"])
-    sessions = [l for l in out.splitlines() if l.strip()]
-    if sessions:
-        lines.append(ui.row(f"{ui.L}{len(sessions)} active login(s):{ui.R}", w))
-        for s in sessions[:8]:
-            lines.append(ui.row(f"  {ui.C}{s}{ui.R}", w))
-    else:
-        lines.append(ui.row(f"{ui.L}No active SSH logins.{ui.R}", w))
-    rc, out, _ = _run(["ss", "-tn", "state", "established"])
-    conns = [l for l in out.splitlines()[1:] if l.strip()]
-    lines.append(ui.row(f"{ui.L}Established TCP: {ui.C}{len(conns)}{ui.R}", w))
-    for c in conns[:8]:
-        parts = c.split()
-        if len(parts) >= 5:
-            lines.append(ui.row(f"  {ui.C}{parts[3]} → {parts[4]}{ui.R}", w))
+    db = None
+    try:
+        from .db import DB
+        from .online import snapshot
+        db = DB()
+        presence = snapshot(db)
+        rows = sysinfo.protocols(presence=presence)
+        for row in rows:
+            online = row.get("online", "—")
+            names = row.get("online_accounts", [])
+            if online == "same":
+                lines.append(ui.row(f"  {ui.C}{row['name']:<8}{ui.R} "
+                                    f"{ui.L}same users as SSH{ui.R}", w))
+            else:
+                names_text = ", ".join(names[:4]) + ("…" if len(names) > 4 else "")
+                lines.append(ui.row(f"  {ui.C}{row['name']:<8}{ui.R} "
+                                    f"{ui.L}{online} online{ui.R}"
+                                    f"{' — ' + names_text if names else ''}", w))
+        lines.append(ui.row(f"{ui.L}Xray: active within 20s. SSH: live managed logins.{ui.R}", w))
+        if not presence["xray"]["available"]:
+            lines.append(ui.row(f"{ui.L}Xray presence unavailable; enable statsUserOnline.{ui.R}", w))
+        lines.append(ui.divider(w))
+        lines.append(ui.row(f"{ui.H}ADMIN SSH (not VPN accounts){ui.R}", w))
+        admin = presence["ssh"]["admin_sessions"]
+        if admin:
+            for session in admin[:6]:
+                lines.append(ui.row(f"  {ui.C}{session['user']}@{session['tty']}{ui.R} "
+                                    f"{ui.L}from {session['source']}{ui.R}", w))
+        else:
+            lines.append(ui.row(f"{ui.L}No separate admin SSH sessions.{ui.R}", w))
+    except Exception as e:
+        lines.append(ui.row(f"{ui.L}Presence unavailable: {e}{ui.R}", w))
+    finally:
+        if db is not None:
+            db.close()
+    lines.append(ui.row(f"{ui.L}Refreshes each time this screen opens.{ui.R}", w))
     lines.append(ui.box_bot(w))
     return lines
 

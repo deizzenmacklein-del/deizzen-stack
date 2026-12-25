@@ -57,8 +57,8 @@ def _cmd_info(a):
               f"↓{bandwidth.format_bytes(info['lifetime_downlink'])}")
         print(f"  last 24h : ↑{bandwidth.format_bytes(info['last_24h_uplink'])} "
               f"↓{bandwidth.format_bytes(info['last_24h_downlink'])}")
-        if not info["tracked"]:
-            print(f"  note     : SSH per-user bandwidth is not tracked (no per-user source)")
+        if info.get("best_effort"):
+            print("  note     : SSH sampled per minute; short sessions may be missed")
         return 0
     finally:
         db.close()

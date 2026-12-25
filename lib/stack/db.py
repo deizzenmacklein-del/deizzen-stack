@@ -162,6 +162,18 @@ def _m002(conn):
     """)
     conn.execute("PRAGMA foreign_keys = ON")
 
+@_migration(6, "SSH socket counter snapshots")
+def _m006(conn):
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS ssh_socket_samples (
+            socket_key TEXT PRIMARY KEY,
+            account_id INTEGER NOT NULL,
+            uplink_bytes INTEGER NOT NULL,
+            downlink_bytes INTEGER NOT NULL,
+            FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
+        );
+    """)
+
 @_migration(3, "usage_samples table")
 def _m003(conn):
     conn.executescript("""

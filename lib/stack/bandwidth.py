@@ -91,6 +91,14 @@ def usage_summary(db, day=None, month=None):
     return {"upload_today": int(today[0]), "download_today": int(today[1]),
             "monthly_total": int(monthly), "period_timezone": "UTC"}
 
+def protocol_usage(db, month=None):
+    """Month-to-date tracked bytes keyed by account protocol (SSH included)."""
+    month = month or datetime.now(timezone.utc).strftime("%Y-%m")
+    rows = db.conn.execute(
+        "SELECT protocol, COALESCE(SUM(uplink_bytes + downlink_bytes),0) AS total "
+        "FROM usage_samples WHERE substr(ts,1,7)=? GROUP BY protocol", (month,)).fetchall()
+    return {r["protocol"]: int(r["total"]) for r in rows}
+
 def check_quotas(db):
     """Suspend accounts that have reached their quota.
     
@@ -237,7 +245,8 @@ def account_usage(db, protocol, username):
         "lifetime_uplink": up, "lifetime_downlink": dn,
         "last_24h_uplink": day_up, "last_24h_downlink": day_dn,
         "month_uplink": month_up, "month_downlink": month_dn,
-        "tracked": protocol != "ssh",
+        "tracked": True,
+        "best_effort": protocol == "ssh",
     }
 
 def top_consumers(db, limit=10):

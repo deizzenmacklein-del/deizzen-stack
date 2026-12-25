@@ -11,7 +11,8 @@ def checks():
     out = []
     for unit, label in [("xray","Xray"),("nginx","Nginx"),("deizzen-ssh-http","SSH-HTTP"),
                         ("deizzen-stack-expiry.timer","Expiry timer"),
-                        ("deizzen-stack-bandwidth.timer","BW timer"),("ssh","OpenSSH")]:
+                        ("deizzen-stack-bandwidth.timer","BW timer"),
+                        ("deizzen-stack-ssh-usage.timer","SSH usage"),("ssh","OpenSSH")]:
         rc, o, _ = _run(["systemctl","is-active",unit])
         out.append((label, o.strip() == "active", o.strip() or "unknown"))
     try:

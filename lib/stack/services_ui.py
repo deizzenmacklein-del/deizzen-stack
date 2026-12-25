@@ -10,6 +10,7 @@ MANAGED = [
     ("deizzen-ssh-http", "SSH-over-HTTP relay (port 80)"),
     ("deizzen-stack-expiry.timer", "Expiry timer (15 min)"),
     ("deizzen-stack-bandwidth.timer", "Bandwidth timer (15 min)"),
+    ("deizzen-stack-ssh-usage.timer", "SSH usage timer (1 min)"),
 ]
 
 FORBIDDEN_STOP = {"ssh", "sshd", "ssh.service"}

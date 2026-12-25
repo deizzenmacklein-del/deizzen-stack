@@ -756,6 +756,41 @@ WantedBy=timers.target
         warn(f"bandwidth timer not active: {out.strip()}")
 
 
+def write_ssh_usage_units():
+    """Sample SSH forwarding traffic every minute (best effort)."""
+    svc = Path("/etc/systemd/system/deizzen-stack-ssh-usage.service")
+    tmr = Path("/etc/systemd/system/deizzen-stack-ssh-usage.timer")
+    svc.write_text("""[Unit]
+Description=Deizzen Stack SSH account usage sampler
+After=ssh.service
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/bin/python3 /opt/deizzen-stack/lib/stack/ssh_usage_worker.py
+StandardOutput=journal
+StandardError=journal
+""")
+    tmr.write_text("""[Unit]
+Description=Deizzen Stack SSH usage timer (every minute)
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+Persistent=false
+RandomizedDelaySec=5
+
+[Install]
+WantedBy=timers.target
+""")
+    run(["systemctl", "daemon-reload"])
+    run(["systemctl", "enable", "--now", "deizzen-stack-ssh-usage.timer"])
+    rc, out, _ = run(["systemctl", "is-active", "deizzen-stack-ssh-usage.timer"])
+    if out.strip() == "active":
+        ok("SSH usage timer active (every minute, best effort)")
+    else:
+        warn(f"SSH usage timer not active: {out.strip()}")
+
+
 def verify_deployment(args):
     info("VERIFICATION")
     from selftest import run_selftest
@@ -782,7 +817,8 @@ def verify_deployment(args):
                           ("stack.conf", stack_conf.is_file())):
         (ok if passed else fail)(f"{label} {'present' if passed else 'missing'}")
         all_ok = all_ok and passed
-    for timer in ("deizzen-stack-expiry.timer", "deizzen-stack-bandwidth.timer"):
+    for timer in ("deizzen-stack-expiry.timer", "deizzen-stack-bandwidth.timer",
+                  "deizzen-stack-ssh-usage.timer"):
         _, active, err = run(["systemctl", "is-active", timer])
         passed = active.strip() == "active"
         (ok if passed else fail)(f"timer {timer} {'active' if passed else 'inactive'}{'' if passed else ' — ' + (err or active).strip()}")
@@ -949,10 +985,11 @@ def main():
     write_ssh_http_unit(args)
     start_ssh_http_and_verify(args)
     print()
-    info("STEP 12: renewal hooks + expiry/bandwidth timers")
+    info("STEP 12: renewal hooks + expiry/bandwidth/SSH usage timers")
     write_renewal_hooks()
     write_expiry_units()
     write_bandwidth_units()
+    write_ssh_usage_units()
     print()
     info("STEP 13: ufw")
     configure_ufw_safely()

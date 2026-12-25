@@ -61,11 +61,13 @@ def test_db_migrations():
     from stack.db import DB
     db = DB()
     versions = {r[0] for r in db.conn.execute("SELECT version FROM schema_migrations")}
-    assert {1, 2, 3, 4, 5}.issubset(versions), f"missing: {versions}"
+    assert {1, 2, 3, 4, 5, 6}.issubset(versions), f"missing: {versions}"
+    assert db.conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ssh_socket_samples'").fetchone()
     db.close()
     db = DB()
     count = db.conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
-    assert count == 5, f"expected 5 migrations, got {count}"
+    assert count == 6, f"expected 6 migrations, got {count}"
     db.close()
 
 def test_config_validation():
@@ -190,37 +192,100 @@ def test_dashboard_protocol_and_database_status_are_real():
     network = "\n".join(ui.render_network({
         "download_today": "300 B", "upload_today": "100 B",
         "monthly_total": "430 B", "interface": "eth0"}, w=70))
-    assert "Xray download today" in network and "Xray month-to-date" in network
-    assert "SSH excluded" in network and "430 B" in network
+    assert "Download today" in network and "Month-to-date" in network
+    assert "SSH-WS shares SSH" in network and "430 B" in network
+    for icon in ("🛰️", "🌊", "🪁", "🗓️"):
+        assert icon in network
+    for old in ("📥", "📤", "📊", "Xray download today"):
+        assert old not in network
 
-def test_protocol_online_counts_use_established_local_ports():
+def test_real_online_account_presence():
     from unittest.mock import patch
-    from stack import sysinfo
-    # Exact `ss -Htn state established` output: no state column.
-    sockets = ("0 0 127.0.0.1:22 198.51.100.4:51000\n"
-               "0 0 127.0.0.1:80 198.51.100.4:51001\n"
-               "0 0 127.0.0.1:10002 127.0.0.1:53000\n"
-               "0 0 127.0.0.1:10002 127.0.0.1:53001\n")
-    def fake_run(cmd, default=""):
-        if cmd[:3] == ["systemctl", "is-active", "ssh"] or cmd[:3] == ["systemctl", "is-active", "xray"]:
-            return "active"
-        if cmd[:2] == ["systemctl", "is-active"]:
-            return "active" if cmd[2] == "deizzen-ssh-http" else "inactive"
-        if cmd == ["ss", "-Htn", "state", "established"]:
-            return sockets
-        return default
-    with patch.object(sysinfo, "_proto_inbounds", return_value={
-        "vless": {"port": 10001, "accounts": 1},
-        "vmess": {"port": 10002, "accounts": 2},
-        "trojan": {"port": 10003, "accounts": 3},
-    }), patch.object(sysinfo, "_run", side_effect=fake_run), \
-         patch.object(sysinfo, "ssh_port", return_value="22"), \
-         patch.object(sysinfo, "relay_port", return_value="80"):
-        rows = {row["name"]: row for row in sysinfo.protocols()}
-    assert rows["SSH"]["online"] == 1
-    assert rows["SSH-WS"]["online"] == 1
-    assert rows["VMess"]["online"] == 2
-    assert rows["VLESS"]["online"] == rows["Trojan"]["online"] == 0
+    from stack.db import DB
+    from stack import sysinfo, online, bandwidth
+    def fake_presence(cmd, timeout=4):
+        if cmd[:2] == ["who", "-u"]:
+            return 0, "root     pts/0  2026-12-25 04:00 (198.51.100.9)\n", ""
+        if cmd[0] == "ps":
+            return 0, ("alice 123 pts/1 sshd-session: alice@pts/1\n"
+                       "root 100 pts/0 sshd-session: root@pts/0\n"
+                       "root 125 ? sshd: root@notty\n"), ""
+        return 1, "", "unexpected"
+    with patch.object(online, "_run", side_effect=fake_presence):
+        sessions = online._ssh_sessions({"alice": "Alice"})
+    assert sessions["accounts"] == ["alice"]
+    assert sessions["admin_sessions"][0]["user"] == "root"
+
+    def fake_api(cmd, timeout=4):
+        if cmd[:3] == ["systemctl", "is-active", "xray"]:
+            return 0, "active", ""
+        if "statsgetallonlineusers" in cmd:
+            return 0, '{"users":["Rose@trojan"]}', ""
+        if "statsonline" in cmd:
+            return 1, "", "unsupported command"
+        return 1, "", "unexpected"
+    with patch.object(online, "_run", side_effect=fake_api):
+        result = online._xray_online(["Rose@trojan", "Bob@vless"])
+    assert result == {"emails": ["Rose@trojan"], "available": True}
+
+    def fallback_api(cmd, timeout=4):
+        if cmd[:3] == ["systemctl", "is-active", "xray"]:
+            return 0, "active", ""
+        if "statsgetallonlineusers" in cmd:
+            return 1, "", "unsupported"
+        return 0, ('{"stat":{"name":"user>>>Rose@trojan>>>online","value":1}}'
+                   if any("Rose@trojan" in a for a in cmd)
+                   else '{"stat":{"name":"user>>>Bob@vless>>>online"}}'), ""
+    with patch.object(online, "_run", side_effect=fallback_api):
+        fallback = online._xray_online(["Rose@trojan", "Bob@vless"])
+        assert fallback == {"emails": ["Rose@trojan"], "available": True}
+    with patch.object(online, "_run", side_effect=fallback_api):
+        offline = online._xray_online(["Bob@vless"])
+        assert offline == {"emails": [], "available": True}
+
+    db = DB()
+    try:
+        db.conn.execute("INSERT INTO accounts(username,protocol,status,created_at,expires_at) "
+                        "VALUES('alice','ssh','active','2026-01-01',NULL)")
+        ssh_id = db.conn.execute("SELECT id FROM accounts WHERE username='alice'").fetchone()[0]
+        db.conn.execute("INSERT INTO ssh_account_map(account_id,linux_username,uid) VALUES(?,?,?)",
+                        (ssh_id, "alice", 1001))
+        db.conn.execute("INSERT INTO accounts(username,protocol,status,created_at,expires_at) "
+                        "VALUES('Rose','trojan','active','2026-01-01',NULL)")
+        trojan_id = db.conn.execute("SELECT id FROM accounts WHERE username='Rose'").fetchone()[0]
+        month = bandwidth.datetime.now(bandwidth.timezone.utc).strftime("%Y-%m")
+        for account_id, proto, user, total in ((ssh_id, "ssh", "alice", 500),
+                                               (trojan_id, "trojan", "Rose", 1000)):
+            db.conn.execute("INSERT INTO usage_samples(ts,account_id,protocol,email,uplink_bytes,downlink_bytes) "
+                            "VALUES(?,?,?,?,?,?)", (f"{month}-01T00:00:00Z", account_id,
+                                                    proto, f"{user}@{proto}", 100, total - 100))
+        db.conn.commit()
+        presence = {"ssh_usernames": ["alice"], "ssh_account_count": 1,
+                    "ssh": {"available": True, "admin_sessions": []},
+                    "xray": {"available": True, "emails": ["Rose@trojan"]}}
+        with patch.object(online, "snapshot", return_value=presence), \
+             patch.object(sysinfo, "_proto_inbounds", return_value={
+                 "vless": {"port": 10001, "accounts": 1},
+                 "vmess": {"port": 10002, "accounts": 2},
+                 "trojan": {"port": 10003, "accounts": 3}}), \
+             patch.object(sysinfo, "_run", return_value="active"):
+            rows = {r["name"]: r for r in sysinfo.protocols()}
+        assert rows["SSH"]["online"] == 1 and rows["SSH"]["accounts"] == 1
+        assert rows["SSH-WS"]["online"] == "same"
+        assert rows["Trojan"]["online"] == 1
+        assert rows["VLESS"]["online"] == rows["VMess"]["online"] == 0
+        assert rows["SSH"]["bandwidth"] == 500
+        assert rows["SSH-WS"]["bandwidth"] == "same"
+        assert rows["Trojan"]["bandwidth"] == 1000
+        assert rows["VMess"]["bandwidth"] == 0
+        presence["xray"]["available"] = False
+        presence["xray"]["emails"] = []
+        with patch.object(online, "snapshot", return_value=presence), \
+             patch.object(sysinfo, "_proto_inbounds", return_value={"trojan": {"port": 10003, "accounts": 3}}), \
+             patch.object(sysinfo, "_run", return_value="active"):
+            assert next(r for r in sysinfo.protocols() if r["name"] == "Trojan")["online"] == "—"
+    finally:
+        db.close()
 
 def test_xray_bandwidth_stats_are_mapped_to_accounts():
     from unittest.mock import patch
@@ -278,6 +343,50 @@ def test_bandwidth_daily_and_monthly_summary():
         assert summary["download_today"] == before["download_today"] + 300
         assert summary["monthly_total"] == before["monthly_total"] + 430
         assert summary["period_timezone"] == "UTC"
+    finally:
+        db.close()
+
+def test_ssh_usage_socket_deltas():
+    from stack.db import DB
+    from stack import ssh_usage
+    db = DB()
+    try:
+        db.conn.execute("INSERT INTO accounts(username,protocol,status,created_at,expires_at) "
+                        "VALUES('sshusage','ssh','active','2026-01-01',NULL)")
+        aid = db.conn.execute("SELECT id FROM accounts WHERE username='sshusage'").fetchone()[0]
+        db.conn.execute("INSERT INTO ssh_account_map(account_id,linux_username,uid) VALUES(?,?,?)",
+                        (aid, "sshusage", 1001))
+        db.conn.commit()
+        fixture = (
+            '0 0 10.0.0.5:40000 198.51.100.2:443 users:(("sshd",pid=123,fd=3))\n'
+            '     cubic rtt:1 bytes_sent:1200 bytes_received:3400\n'
+            '0 0 10.0.0.5:40001 198.51.100.2:443 users:(("sshd",pid=124,fd=3))\n'
+            '     cubic rtt:1 bytes_sent:100 bytes_received:200\n'
+            '0 0 10.0.0.5:40002 198.51.100.2:443 users:(("sshd",pid=125,fd=3))\n'
+            '     cubic rtt:1 bytes_sent:900 bytes_received:900\n')
+        uids = {123: 1001, 124: 1001, 125: 0}
+        result = ssh_usage.collect_ssh_usage(db, fixture, lambda pid: uids[pid])
+        assert result["total_uplink"] == 1300 and result["total_downlink"] == 3600
+        used = lambda: db.conn.execute("SELECT used_bytes FROM accounts WHERE id=?", (aid,)).fetchone()[0]
+        assert used() == 4900
+        second = (
+            '0 0 10.0.0.5:40000 198.51.100.2:443 users:(("sshd",pid=123,fd=3))\n'
+            '     cubic rtt:1 bytes_sent:1500 bytes_received:4000\n')
+        result = ssh_usage.collect_ssh_usage(db, second, lambda pid: 1001)
+        # Includes the final counters of the socket that disappeared.
+        assert result["total_uplink"] == 400 and result["total_downlink"] == 800
+        assert used() == 6100
+        reset = second.replace("bytes_sent:1500", "bytes_sent:1400").replace(
+            "bytes_received:4000", "bytes_received:3900")
+        result = ssh_usage.collect_ssh_usage(db, reset, lambda pid: 1001)
+        assert result["total_uplink"] == 1400 and result["total_downlink"] == 3900
+        assert used() == 11400
+        samples = db.conn.execute("SELECT COUNT(*) FROM usage_samples WHERE account_id=?", (aid,)).fetchone()[0]
+        assert samples == 3
+        root_only = fixture.split("\n", 1)[0] + "\n     cubic bytes_sent:9 bytes_received:9\n"
+        before = used()
+        result = ssh_usage.collect_ssh_usage(db, root_only, lambda pid: 0)
+        assert result["updated"] == [] and used() == before
     finally:
         db.close()
 
@@ -583,6 +692,7 @@ def test_services_has_timers():
     assert "nginx" in units
     assert any("expiry.timer" in u for u in units)
     assert any("bandwidth.timer" in u for u in units)
+    assert any("ssh-usage.timer" in u for u in units)
 
 
 
@@ -806,7 +916,7 @@ def test_installer_returns_nonzero_when_verification_fails():
               "start_xray_and_verify", "free_port_80_for_cert", "obtain_certificate",
               "write_nginx_conf", "start_nginx_and_verify", "write_ssh_http_unit",
               "start_ssh_http_and_verify", "write_renewal_hooks", "write_expiry_units",
-              "write_bandwidth_units", "configure_ufw_safely"]
+              "write_bandwidth_units", "write_ssh_usage_units", "configure_ufw_safely"]
     with patch.object(installer.sys, "argv", ["installer.py", "--domain", "vpn.example.com", "--email", "a@example.com", "--skip-packages", "--skip-xray", "--skip-cert"]), \
          patch.object(installer, "verify_deployment", return_value=False), \
          patch.object(installer, "generate_credentials", return_value={"vless":"v", "vmess":"m", "trojan":"t"}), \
@@ -921,7 +1031,8 @@ def test_installer_self_signed_mode_without_email():
              "write_stack_conf", "write_xray_config", "write_xray_unit", "start_xray_and_verify",
              "create_self_signed_certificate", "write_nginx_conf", "start_nginx_and_verify",
              "write_ssh_http_unit", "start_ssh_http_and_verify", "write_renewal_hooks",
-             "write_expiry_units", "write_bandwidth_units", "configure_ufw_safely"]
+             "write_expiry_units", "write_bandwidth_units", "write_ssh_usage_units",
+             "configure_ufw_safely"]
     with patch.object(installer.sys, "argv", ["installer.py", "--self-signed", "--skip-packages", "--skip-xray"]), \
          patch.object(installer, "detect_existing_setup", return_value=[]), \
          patch.object(installer, "preflight", side_effect=lambda a: (assert_selfsigned(a), "198.51.100.10")[1]), \
@@ -1018,9 +1129,10 @@ def main():
     run("ssh_mapping_and_password", test_ssh_mapping_commands_and_password_preservation)
     run("xray_cli_receipt_fields", test_xray_cli_receipt_has_complete_endpoint_fields)
     run("dashboard_live_status", test_dashboard_protocol_and_database_status_are_real)
-    run("protocol_online_counts", test_protocol_online_counts_use_established_local_ports)
+    run("real_online_presence", test_real_online_account_presence)
     run("xray_bandwidth_stats", test_xray_bandwidth_stats_are_mapped_to_accounts)
     run("bandwidth_daily_monthly", test_bandwidth_daily_and_monthly_summary)
+    run("ssh_usage_socket_deltas", test_ssh_usage_socket_deltas)
     run("smoke_checks_reachable", test_smoke_checks_are_reachable)
     run("menu_launcher_stack_path", test_menu_launcher_checks_for_stack_package)
     run("xray_account_activation_rollback", test_xray_account_change_restarts_service_and_rolls_back_on_failure)

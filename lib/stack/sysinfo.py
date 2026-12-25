@@ -132,38 +132,6 @@ def _proto_inbounds():
             }
     return out
 
-def _established_count(local_port):
-    """Count established TCP sockets with this local port."""
-    output = _run(["ss", "-Htn", "state", "established"])
-    count = 0
-    for line in output.splitlines():
-        fields = line.split()
-        # `ss -Htn state established` omits the state column: Recv-Q,
-        # Send-Q, Local Address:Port, Peer Address:Port.
-        if len(fields) < 4:
-            continue
-        # Local endpoint is the penultimate field (IPv4 or bracketed IPv6).
-        if fields[-2].rsplit(":", 1)[-1] == str(local_port):
-            count += 1
-    return count
-
-def protocols():
-    pin = _proto_inbounds()
-    ssh_on = _run(["systemctl", "is-active", "ssh"]) == "active"
-    br_on = _run(["systemctl", "is-active", "deizzen-stack-bridge"]) == "active"
-    out = [
-        {"name": "SSH", "status": "ACTIVE" if ssh_on else "DOWN",
-         "accounts": "—", "port": "22", "online": 0},
-        {"name": "SSH-WS", "status": "ACTIVE" if br_on else "DOWN",
-         "accounts": "—", "port": "80", "online": 0},
-    ]
-    for key, label in [("trojan", "Trojan"), ("vless", "VLESS"), ("vmess", "VMess")]:
-        if key in pin:
-            out.append({"name": label, "status": "ACTIVE",
-                        "accounts": pin[key]["accounts"],
-                        "port": pin[key]["port"], "online": 0})
-    return out
-
 def tz():
     try:
         return Path("/etc/timezone").read_text().strip()
@@ -208,7 +176,7 @@ def collect():
         usage = usage_summary(db)
         network = {key: format_bytes(usage[key]) for key in
                    ("download_today", "upload_today", "monthly_total")}
-        network["network_scope"] = "Xray accounts only; SSH is not included"
+        network["network_scope"] = "Tracked Xray + SSH accounts; SSH-WS shares SSH"
     except Exception:
         network["network_scope"] = "Xray account usage not available"
     finally:
@@ -247,23 +215,6 @@ def bridge_port():
     except Exception:
         return "80"
 
-def protocols():
-    pin = _proto_inbounds()
-    ssh_on = _run(["systemctl", "is-active", "ssh"]) == "active"
-    br_on = _run(["systemctl", "is-active", "deizzen-stack-bridge"]) == "active"
-    out = [
-        {"name": "SSH", "status": "ACTIVE" if ssh_on else "DOWN",
-         "accounts": "—", "port": ssh_port(), "online": 0},
-        {"name": "SSH-WS", "status": "ACTIVE" if br_on else "DOWN",
-         "accounts": "—", "port": bridge_port(), "online": 0},
-    ]
-    for key, label in [("trojan", "Trojan"), ("vless", "VLESS"), ("vmess", "VMess")]:
-        if key in pin:
-            out.append({"name": label, "status": "ACTIVE",
-                        "accounts": pin[key]["accounts"],
-                        "port": pin[key]["port"], "online": 0})
-    return out
-
 def relay_port():
     try:
         from .state import load
@@ -271,27 +222,7 @@ def relay_port():
     except Exception:
         return "80"
 
-def protocols():
-    pin = _proto_inbounds()
-    ssh_on = _run(["systemctl", "is-active", "ssh"]) == "active"
-    relay_on = any(
-        _run(["systemctl", "is-active", u]) == "active"
-        for u in ("deizzen-stack-relay", "neverbandits-ssh-http")
-    )
-    out = [
-        {"name": "SSH", "status": "ACTIVE" if ssh_on else "DOWN",
-         "accounts": "—", "port": ssh_port(), "online": 0},
-        {"name": "SSH-WS", "status": "ACTIVE" if relay_on else "DOWN",
-         "accounts": "—", "port": relay_port(), "online": 0},
-    ]
-    for key, label in [("trojan", "Trojan"), ("vless", "VLESS"), ("vmess", "VMess")]:
-        if key in pin:
-            out.append({"name": label, "status": "ACTIVE",
-                        "accounts": pin[key]["accounts"],
-                        "port": pin[key]["port"], "online": 0})
-    return out
-
-def protocols():
+def protocols(presence=None):
     pin = _proto_inbounds()
     xray_on = _run(["systemctl", "is-active", "xray"]) == "active"
     ssh_on = _run(["systemctl", "is-active", "ssh"]) == "active"
@@ -299,18 +230,40 @@ def protocols():
         _run(["systemctl", "is-active", u]) == "active"
         for u in ("deizzen-ssh-http", "neverbandits-ssh-http")
     )
+    month_usage = {}
+    db = None
+    try:
+        from .db import DB
+        from .online import snapshot
+        from . import bandwidth
+        db = DB()
+        if presence is None:
+            presence = snapshot(db)
+        month_usage = bandwidth.protocol_usage(db)
+    except Exception:
+        pass
+    finally:
+        if db is not None:
+            db.close()
+    ssh_names = presence["ssh_usernames"] if presence else []
+    xray_emails = presence["xray"]["emails"] if presence else []
     out = [
         {"name": "SSH", "status": "ACTIVE" if ssh_on else "DOWN",
-         "accounts": "—", "port": ssh_port(),
-         "online": _established_count(ssh_port())},
+         "accounts": presence["ssh_account_count"] if presence else "—",
+         "port": ssh_port(), "online": len(ssh_names) if presence else "—",
+         "online_accounts": ssh_names, "bandwidth": month_usage.get("ssh", 0) if presence else "—"},
         {"name": "SSH-WS", "status": "ACTIVE" if relay_on else "DOWN",
-         "accounts": "—", "port": relay_port(),
-         "online": _established_count(relay_port())},
+         "accounts": presence["ssh_account_count"] if presence else "—",
+         "port": relay_port(), "online": "same" if presence else "—",
+         "online_accounts": ssh_names, "bandwidth": "same" if presence else "—"},
     ]
     for key, label in [("trojan", "Trojan"), ("vless", "VLESS"), ("vmess", "VMess")]:
         if key in pin:
+            names = [e.split("@", 1)[0] for e in xray_emails if e.endswith("@" + key)]
+            online = len(names) if presence and presence["xray"]["available"] else "—"
             out.append({"name": label, "status": "ACTIVE" if xray_on else "DOWN",
                         "accounts": pin[key]["accounts"],
                         "port": pin[key]["port"],
-                        "online": _established_count(pin[key]["port"])})
+                        "online": online, "online_accounts": names,
+                        "bandwidth": month_usage.get(key, 0) if presence else "—"})
     return out

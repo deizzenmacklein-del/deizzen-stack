@@ -84,11 +84,11 @@ def render_system_perf(snap, w):
     return lines
 
 def render_network(snap, w):
-    lines = section("📡 NETWORK PERFORMANCE", w)
-    lines.append(kv("📥", "Xray download today", snap.get("download_today", "—"), w, 20, C))
-    lines.append(kv("📤", "Xray upload today", snap.get("upload_today", "—"), w, 20, C))
-    lines.append(kv("📊", "Xray month-to-date", snap.get("monthly_total", "—"), w, 20, C))
-    lines.append(row(f"{L}Tracked Xray only; SSH excluded; periods in UTC.{R}", w))
+    lines = section("🛰️ NETWORK PERFORMANCE", w)
+    lines.append(kv("🌊", "Download today", snap.get("download_today", "—"), w, 20, C))
+    lines.append(kv("🪁", "Upload today", snap.get("upload_today", "—"), w, 20, C))
+    lines.append(kv("🗓️", "Month-to-date", snap.get("monthly_total", "—"), w, 20, C))
+    lines.append(row(f"{L}Tracked VPN accounts; SSH-WS shares SSH. Periods in UTC.{R}", w))
     lines.append(kv("🔌", "Interface", snap.get("interface", "—"), w, 20, C))
     lines.append(box_bot(w))
     return lines
@@ -275,25 +275,35 @@ def render_protocols(snap, w):
     inner = w - 2
     prots = snap.get("protocols", [])
     if inner >= 58:
-        hdr = f"{H}{pad_right('Protocol', 12)} {pad_right('Status', 10)} {pad_right('Accounts', 9)} {pad_right('Port', 6)} {'Online':>6}{R}"
+        hdr = f"{H}{pad_right('Protocol', 12)} {pad_right('Status', 10)} {pad_right('Accounts', 7)} {pad_right('Port', 6)} {'Online':>6} {pad_right('Bandwidth', 11)}{R}"
         lines.append(row(hdr, w))
         lines.append(row(f"{D}{'━'*inner}{R}", w))
         for p in prots:
             name = p.get("name", "—"); st = p.get("status", "—")
             icon = PROTO_ICONS.get(name, "•")
             col = G if st == "ACTIVE" else L
+            bw = p.get("bandwidth", "—")
+            if isinstance(bw, (int, float)):
+                from .bandwidth import format_bytes
+                bw = format_bytes(bw)
             lines.append(row(
                 f"{V}{pad_right(f'{icon} {name}', 12)} {col}{pad_right(st, 10)} "
-                f"{C}{pad_right(str(p.get('accounts', '—')), 9)} {C}{pad_right(str(p.get('port', '—')), 6)} "
-                f"{V}{str(p.get('online', '—')):>6}{R}", w))
+                f"{C}{pad_right(str(p.get('accounts', '—')), 7)} {C}{pad_right(str(p.get('port', '—')), 6)} "
+                f"{V}{str(p.get('online', '—')):>6} {C}{pad_right(str(bw), 11)}{R}", w))
+        lines.append(row(f"{L}🧮 Month-to-date. SSH sampled per minute; SSH-WS shares SSH.{R}", w))
     else:
         for p in prots:
             name = p.get("name", "—"); st = p.get("status", "—")
             icon = PROTO_ICONS.get(name, "•")
             dot = "🟢" if st == "ACTIVE" else "🔴"
             short_st = "ON" if st == "ACTIVE" else "OFF"
+            bw = p.get("bandwidth", "—")
+            if isinstance(bw, (int, float)):
+                from .bandwidth import format_bytes
+                bw = format_bytes(bw)
             lines.append(row(
-                f"{V}{icon} {name:<7}{R} {dot} {C}{short_st:<3}{R} {C}:{p.get('port', '—')}{R}", w))
+                f"{V}{icon} {name:<7}{R} {dot} {C}{short_st:<3}{R} "
+                f"{C}:{p.get('port', '—')} on:{p.get('online', '—')} bw:{bw}{R}", w))
     lines.append(box_bot(w))
     return lines
 

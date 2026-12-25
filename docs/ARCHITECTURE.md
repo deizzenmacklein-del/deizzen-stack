@@ -18,6 +18,7 @@
 - `deizzen-ssh-http` — SSH-over-HTTP bridge on port 80
 - `deizzen-stack-expiry.timer` — revoke expired accounts, every 15 min
 - `deizzen-stack-bandwidth.timer` — pull Xray usage stats, every 15 min
+- `deizzen-stack-ssh-usage.timer` — sample SSH forwarding sockets, every 1 min (best effort)
 - `nginx` — TLS reverse proxy for the WS paths
 - `certbot.timer` — Let's Encrypt renewal (pre/post hooks pause the bridge)
 
