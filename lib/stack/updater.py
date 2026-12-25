@@ -82,6 +82,15 @@ def copy_release(src, opt=OPT):
     menu = opt / "bin" / "menu"
     if menu.exists():
         os.chmod(menu, 0o755)
+        # `menu` on PATH is a symlink to the installed launcher; recreate it
+        # so it can never keep pointing at a stale copy after an update.
+        try:
+            link = Path("/usr/local/bin/menu")
+            if link.is_symlink() or link.exists():
+                link.unlink()
+            link.symlink_to(menu)
+        except OSError:
+            pass
     return opt
 
 

@@ -3,7 +3,7 @@
 import sys, os, select
 
 for p in (
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"),
+    os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"),
     "/opt/deizzen-stack/lib",
     "/root/deizzen-stack/lib",
 ):
