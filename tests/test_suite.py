@@ -814,6 +814,23 @@ def test_updater_rejects_bad_archive():
         except ValueError:
             pass
 
+def test_updater_verify_fixes_detects_stale_install():
+    import tempfile
+    from pathlib import Path
+    from stack.updater import copy_release, verify_fixes
+    with tempfile.TemporaryDirectory() as td:
+        opt = Path(td) / "opt" / "deizzen-stack"
+        (opt / "lib" / "stack").mkdir(parents=True)
+        (opt / "lib" / "stack" / "ui.py").write_text("# old squeezed table\n")
+        stale = verify_fixes(opt=opt)
+        assert stale and not any(ok for _label, ok in stale), stale
+        copy_release(REPO, opt=opt)
+        fresh = verify_fixes(opt=opt)
+        missing = [label for label, ok in fresh if not ok]
+        assert not missing, f"latest release should pass every fix check, missing: {missing}"
+        labels = " ".join(label for label, _ok in fresh)
+        assert "Dashboard" in labels and "Speedtest" in labels and "receipt" in labels.lower()
+
 
 
 
@@ -1555,6 +1572,7 @@ def main():
     run("services_has_timers", test_services_has_timers)
     run("updater_copy_and_fix_detection", test_updater_copy_and_fix_detection)
     run("updater_rejects_bad_archive", test_updater_rejects_bad_archive)
+    run("updater_verify_fixes_detects_stale_install", test_updater_verify_fixes_detects_stale_install)
     run("speedtest_parse", test_speedtest_parse)
     run("speedtest_json_parse", test_speedtest_json_parse)
     run("speedtest_simple_parse_sample", test_speedtest_simple_parse_sample)

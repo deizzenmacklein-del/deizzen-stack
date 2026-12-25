@@ -94,6 +94,35 @@ def relay_has_fix(opt=OPT):
     return "_tunnel_response" in text and "_is_websocket_upgrade" in text
 
 
+# (label, file under lib/stack/, markers that must ALL be present)
+FIX_CHECKS = (
+    ("🔐 SSH-HTTP 200 OK tunnel (no premature close)", "ssh_http.py",
+     ("_tunnel_response", "_is_websocket_upgrade")),
+    ("📊 Dashboard Online/Bandwidth spacing", "ui.py",
+     ("Proportional columns",)),
+    ("🔗 Speedtest result link (not a file path)", "speedtest_ui.py",
+     ("--share", "def result_link")),
+    ("📋 SSH receipt: Payload 1 + Payload 2 + SUCCESS", "account_ux.py",
+     ("Payload 1", "Payload 2", "[SUCCESS] Operation completed.")),
+    ("⚡ Fast SSH banner (UseDNS/GSSAPI off)", "banner.py",
+     ("98-deizzen-fast-ssh.conf", "UseDNS no")),
+)
+
+
+def verify_fixes(opt=OPT):
+    """Check the INSTALLED files actually contain each fix. Returns [(label, ok)]."""
+    results = []
+    base = Path(opt) / "lib" / "stack"
+    for label, filename, markers in FIX_CHECKS:
+        try:
+            text = (base / filename).read_text(errors="ignore")
+        except OSError:
+            results.append((label, False))
+            continue
+        results.append((label, all(m in text for m in markers)))
+    return results
+
+
 def restart_and_verify(opt=OPT):
     """Restart the SSH-HTTP relay and confirm it serves the fixed tunnel."""
     # sshd must send its banner instantly: without this drop-in, slow
@@ -126,6 +155,12 @@ def run_update(branch="main", opt=OPT, check_only=False, restart=True):
         copy_release(src, opt=opt)
         result = {"ok": True, "updated": True, "check_only": False,
                   "detail": f"Deizzen Stack updated in {opt}"}
+        result["fixes"] = verify_fixes(opt=opt)
+        if not all(ok for _label, ok in result["fixes"]):
+            missing = ", ".join(label for label, ok in result["fixes"] if not ok)
+            result["ok"] = False
+            result["detail"] = f"updated {opt} but these fixes are still missing: {missing}"
+            return result
         if restart:
             ok, detail = restart_and_verify(opt=opt)
             result["restart_ok"] = ok
@@ -159,11 +194,15 @@ def dispatch(argv):
         print(ui.row(f"✅ {result['detail']}", w))
     elif result.get("ok"):
         print(ui.row("✅ [SUCCESS] Operation completed.", w))
+        for label, ok in result.get("fixes", []):
+            print(ui.row(f"{'✅' if ok else '❌'} {label}", w))
         print(ui.row("🔐 SSH-HTTP relay now uses the fast 200 OK tunnel.", w))
         print(ui.row("📱 Reconnect in HTTP Custom / HTTP Injector — it should", w))
         print(ui.row("   connect directly on the first attempt now.", w))
     else:
         print(ui.row(f"⚠️ {result['detail']}", w))
+        for label, ok in result.get("fixes", []):
+            print(ui.row(f"{'✅' if ok else '❌'} {label}", w))
         print(ui.row("   Run: journalctl -u deizzen-ssh-http -n 30 --no-pager", w))
     print(ui.box_bot(w))
     return 0 if result.get("ok") else 1
