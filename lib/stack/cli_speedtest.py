@@ -52,10 +52,15 @@ def _result_lines(result, rid, width):
 
 def _cmd_run(args):
     print(f"  Running download/upload/ping speed test (hard limit {st.DEFAULT_TIMEOUT}s)...", flush=True)
+    def _live(elapsed):
+        # Live view: one updating line while the test runs.
+        print(f"\r  ⏳ testing… {elapsed:.0f}s elapsed", end="", flush=True)
     try:
-        result = st.run_test()
+        result = st.run_test(on_progress=_live)
+        print("\r" + " " * 48 + "\r", end="", flush=True)
         rid = st.save_result(result)
     except Exception as exc:
+        print("\r" + " " * 48 + "\r", end="", flush=True)
         print(f"❌ {exc}")
         return 1
     if args.json:

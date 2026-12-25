@@ -73,8 +73,11 @@ def _run():
     width = ui.box_w()
     _p(_h(width, "🚀 RUNNING SPEED TEST"))
     print(f"  {ui.L}Testing download, upload and ping on this VPS (hard limit {st.DEFAULT_TIMEOUT}s)...{ui.R}", flush=True)
+    def _live(elapsed):
+        print(f"\r  ⏳ testing… {elapsed:.0f}s elapsed", end="", flush=True)
     try:
-        result = st.run_test()
+        result = st.run_test(on_progress=_live)
+        print("\r" + " " * 48 + "\r", end="", flush=True)
         rid = st.save_result(result)
         _c()
         width = ui.box_w()

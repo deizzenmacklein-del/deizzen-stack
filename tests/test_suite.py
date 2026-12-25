@@ -937,6 +937,46 @@ def test_phase4_domain_cert_first_and_full_rollback():
     finally:
         state.save(original)
 
+def test_phase5_server_message_unlimited_and_edit():
+    from unittest.mock import patch
+    from stack import banner
+    long_msg = "Welcome to DEIZZEN! " + ("x" * 500)
+    with patch.object(banner, "_apply_ssh", return_value={"banner_file": "x"}) as apply:
+        r = banner.set_message(long_msg)
+        assert r["message"] == long_msg and len(r["message"]) > 200
+        apply.assert_called_once()
+        r2 = banner.edit_message("Edited welcome <b>DEIZZEN</b> — no length limit")
+        assert r2["message"].startswith("Edited welcome")
+        assert banner.get_message() == r2["message"]
+    # CLI exposes both verbs.
+    import io, contextlib
+    from stack import cli_banner
+    with patch.object(banner, "_apply_ssh", return_value={"banner_file": "x", "reloaded": True}):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert cli_banner.dispatch(["edit", "hello"]) == 0
+        assert "edited" in out.getvalue()
+    banner.clear_message()
+
+def test_phase6_speedtest_live_progress_callback():
+    from unittest.mock import patch
+    import stack.speedtest_ui as st
+    ticks = []
+    def fake_popen_sleep(cmd, timeout, on_progress=None):
+        if on_progress:
+            on_progress(1.0)
+            on_progress(2.5)
+        return 0, '{"type":"result","download":98000000,"upload":76000000,"ping":{"latency":9.5},"server":{"name":"TestSrv"}}', ""
+    with patch.object(st, "_find_bin", return_value="/usr/bin/speedtest"), \
+         patch.object(st, "_ookla_binary", return_value=True), \
+         patch.object(st, "_run_process", side_effect=fake_popen_sleep):
+        result = st.run_test(on_progress=ticks.append)
+    assert ticks == [1.0, 2.5], ticks
+    assert result["download_mbps"] == 98.0 or result["download_mbps"] > 90, result
+    # Share link surface: result_link reads the official URL, no file path shown to users.
+    src = (REPO / "lib" / "stack" / "submenu_speedtest.py").read_text()
+    assert "RESULT LINK" in src and "result_link" in src
+
 def test_smoke_checks_are_reachable():
     text = (REPO / "tests" / "smoke.sh").read_text()
     assert text.rfind("exit ") > text.find("bandwidth timer active")
@@ -2515,6 +2555,8 @@ def main():
     run("phase3_receipt_titles", test_phase3_receipt_titles_in_copy_text)
     run("phase3_relay_token_bucket", test_phase3_relay_token_bucket_per_connection)
     run("phase4_domain_transaction", test_phase4_domain_cert_first_and_full_rollback)
+    run("phase5_server_message_unlimited_edit", test_phase5_server_message_unlimited_and_edit)
+    run("phase6_speedtest_live_progress", test_phase6_speedtest_live_progress_callback)
     print()
     print(f"Result: {PASS} passed, {FAIL} failed")
     if FAILED:

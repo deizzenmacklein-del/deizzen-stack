@@ -192,7 +192,7 @@ def _friendly_failure(output, returncode=None):
     return "Speedtest returned no usable result. Please try again."
 
 
-def _run_process(cmd, timeout):
+def _run_process(cmd, timeout, on_progress=None):
     """Kill the entire child process group on timeout, including Ookla workers."""
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as out, \
             tempfile.TemporaryFile(mode="w+", encoding="utf-8") as err:
@@ -201,8 +201,22 @@ def _run_process(cmd, timeout):
                                        start_new_session=True, text=True)
         except OSError as exc:
             raise RuntimeError(f"Unable to start speedtest CLI: {exc}") from exc
+        started = time.monotonic()
         try:
-            returncode = process.wait(timeout=timeout)
+            # Poll so the caller can show a LIVE view (elapsed time)
+            # while the test runs instead of a frozen screen.
+            while True:
+                try:
+                    returncode = process.wait(timeout=0.5)
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() - started > timeout:
+                        raise
+                    if on_progress is not None:
+                        try:
+                            on_progress(time.monotonic() - started)
+                        except Exception:
+                            pass
         except subprocess.TimeoutExpired as exc:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
@@ -215,7 +229,7 @@ def _run_process(cmd, timeout):
         return returncode, out.read().strip(), err.read().strip()
 
 
-def run_test(timeout=None):
+def run_test(timeout=None, on_progress=None):
     """Run download/upload/ping with a hard overall deadline."""
     try:
         timeout = int(timeout if timeout is not None else os.environ.get("DEIZZEN_SPEEDTEST_TIMEOUT", DEFAULT_TIMEOUT))
@@ -230,7 +244,7 @@ def run_test(timeout=None):
     else:
         command = [binary, "--json", "--secure", "--timeout", "15", "--share"]
     started = time.monotonic()
-    returncode, stdout, stderr = _run_process(command, timeout)
+    returncode, stdout, stderr = _run_process(command, timeout, on_progress)
     duration = round(time.monotonic() - started, 1)
     output = stdout + "\n" + stderr
     if returncode == 0:
@@ -243,7 +257,7 @@ def run_test(timeout=None):
             pass
     # Unknown legacy builds: use text output rather than immediately running
     # another full upload test after a failed or timed-out JSON attempt.
-    fallback = _run_process([binary, "--simple", "--secure", "--timeout", "15"], timeout)
+    fallback = _run_process([binary, "--simple", "--secure", "--timeout", "15"], timeout, on_progress)
     fallback_output = fallback[1] + "\n" + fallback[2]
     if fallback[0] != 0:
         raise RuntimeError(_friendly_failure(output or fallback_output, returncode or fallback[0]))

@@ -91,13 +91,21 @@ def set_message(msg):
     msg = msg.strip()
     if not msg:
         raise ValueError("message cannot be empty (use clear_message)")
-    if len(msg) > 200:
-        raise ValueError("message too long (max 200 chars)")
+    # No added character limit (Phase 5): the operator may enter a new
+    # message or edit the current one, any length. Colour is written as
+    # HTML-style codes are NOT interpreted by SSH issue.net banners, so
+    # plain text is shown as-is; ANSI colour codes typed by the operator
+    # pass through unchanged for terminals that support them.
     data = load()
     data["SERVER_MESSAGE"] = msg
     save(data)
     ssh = _apply_ssh(msg)
     return {"message": msg, "ssh": ssh}
+
+def edit_message(new_msg):
+    """Replace the current message (same as set, kept as its own verb
+    so menus/CLI can offer 'enter new' vs 'edit' distinctly)."""
+    return set_message(new_msg)
 
 def clear_message():
     from .state import load, save
