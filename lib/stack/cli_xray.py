@@ -144,7 +144,8 @@ def _receipt(proto, name, info, link):
     cfg=state.load()
     host=cfg.get("DOMAIN") or cfg.get("PUBLIC_IP") or "—"
     port=cfg.get("TLS_PORT", "443")
-    fields=[("Username",name),("Protocol",proto),("Credential/UUID/password",info.get("credential") or "—"),("Xray ID",f"{name}@{proto}"),("Expires",f"{exp} ({left} days)"),("Server",host),("Port",port),("Path",f"/{proto}"),("Transport","ws"),("TLS","tls")]
+    path = "/trojan-ws" if proto == "trojan" else f"/{proto}"
+    fields=[("Username",name),("Protocol",proto),("Credential/UUID/password",info.get("credential") or "—"),("Xray ID",f"{name}@{proto}"),("Expires",f"{exp} ({left} days)"),("Server",host),("Port",port),("Path",path),("Transport","ws"),("TLS","tls")]
     return boxed_receipt(f"{proto.upper()} ACCOUNT RECEIPT",fields,link=link)
 
 def _copy_prompt(link, enabled=False):

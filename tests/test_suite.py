@@ -198,6 +198,45 @@ def test_menu_launcher_checks_for_stack_package():
     text = (REPO / "bin" / "menu").read_text()
     assert 'os.path.isdir(os.path.join(p, "stack"))' in text
 
+def test_xray_account_change_restarts_service_and_rolls_back_on_failure():
+    from unittest.mock import patch
+    from stack import xray_accounts as xa
+    cfg_path = xa.xray_config_path()
+    original = json.loads(cfg_path.read_text())
+    changed = json.loads(json.dumps(original))
+    changed["test_account_change"] = True
+    calls = []
+    def successful_run(cmd, timeout=10):
+        calls.append(cmd)
+        return (0, "active", "") if cmd == ["systemctl", "is-active", "xray"] else (0, "", "")
+    try:
+        with patch.object(xa, "_uses_managed_xray_service", return_value=True), \
+             patch.object(xa, "_validate_config", return_value=(True, "")), \
+             patch.object(xa, "_run", side_effect=successful_run):
+            xa._save_validate_activate(changed, cfg_path, original)
+        assert ["systemctl", "restart", "xray"] in calls
+        assert ["systemctl", "is-active", "xray"] in calls
+        assert json.loads(cfg_path.read_text()) == changed
+
+        restart_count = [0]
+        def failed_then_rollback(cmd, timeout=10):
+            if cmd == ["systemctl", "restart", "xray"]:
+                restart_count[0] += 1
+                return (1, "", "controlled failure") if restart_count[0] == 1 else (0, "", "")
+            return (0, "active", "")
+        try:
+            with patch.object(xa, "_uses_managed_xray_service", return_value=True), \
+                 patch.object(xa, "_validate_config", return_value=(True, "")), \
+                 patch.object(xa, "_run", side_effect=failed_then_rollback):
+                xa._save_validate_activate(original, cfg_path, changed)
+            raise AssertionError("failed restart should raise")
+        except RuntimeError as exc:
+            assert "controlled failure" in str(exc)
+        assert json.loads(cfg_path.read_text()) == changed
+        assert restart_count[0] == 2
+    finally:
+        xa._save_config(original, cfg_path)
+
 def test_quota_enforcement_restarts_xray_and_rolls_back_on_failure():
     from unittest.mock import patch
     from stack.db import DB
@@ -863,6 +902,7 @@ def main():
     run("dashboard_live_status", test_dashboard_protocol_and_database_status_are_real)
     run("smoke_checks_reachable", test_smoke_checks_are_reachable)
     run("menu_launcher_stack_path", test_menu_launcher_checks_for_stack_package)
+    run("xray_account_activation_rollback", test_xray_account_change_restarts_service_and_rolls_back_on_failure)
     run("quota_restart_rollback", test_quota_enforcement_restarts_xray_and_rolls_back_on_failure)
     run("backup_rejects_invalid_staged_xray", test_backup_rejects_invalid_staged_xray_before_restore)
     run("diagnostics_dns_cert_resources", test_diagnostics_report_dns_failure_cert_disk_and_memory)

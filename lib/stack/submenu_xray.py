@@ -519,7 +519,8 @@ def _create(protocol):
         lines.append(ui.box_bot(w))
         _print(lines)
         exp, rem = expiry_details(info["expires_at"])
-        receipt=[("Username",username),("Protocol",protocol),("Credential/UUID/password",info["credential"]),("Xray ID",f"{username}@{protocol}"),("Expires",f"{exp} ({rem} days)"),("Server",link.split("@",1)[1].split(":",1)[0]),("Port",link.split(":",2)[2].split("?",1)[0]),("Path",f"/{protocol}"),("Transport","ws"),("TLS","tls")]
+        path = "/trojan-ws" if protocol == "trojan" else f"/{protocol}"
+        receipt=[("Username",username),("Protocol",protocol),("Credential/UUID/password",info["credential"]),("Xray ID",f"{username}@{protocol}"),("Expires",f"{exp} ({rem} days)"),("Server",link.split("@",1)[1].split(":",1)[0]),("Port",link.split(":",2)[2].split("?",1)[0]),("Path",path),("Transport","ws"),("TLS","tls")]
         for receipt_line in boxed_receipt(f"{protocol.upper()} ACCOUNT RECEIPT",receipt,link=link): print(receipt_line)
         _copy_choice=input("Press C + Enter to copy link (OSC52), Enter to skip").strip()
         if _copy_choice.lower()=="c": copy_text(link); print("Copied to clipboard (if terminal supports OSC52). Fallback: cat /tmp/deizzen-last-copy.txt")
@@ -582,7 +583,8 @@ def _info(protocol):
                       ("Credential/UUID/password", info.get("credential") or "—"),
                       ("Xray ID", f"{username}@{protocol}"),
                       ("Expires", f"{expires} ({remaining} days)"),
-                      ("Server", host), ("Port", port), ("Path", f"/{protocol}"),
+                      ("Server", host), ("Port", port),
+                      ("Path", "/trojan-ws" if protocol == "trojan" else f"/{protocol}"),
                       ("Transport", "ws"), ("TLS", "tls")]
             for receipt_line in boxed_receipt(f"{protocol.upper()} ACCOUNT RECEIPT", fields, link=link):
                 print(receipt_line)

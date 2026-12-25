@@ -1,4 +1,5 @@
 """Deizzen Stack Xray account manager — VLESS, VMess, Trojan."""
+import copy
 import json
 import os
 import secrets
@@ -52,6 +53,37 @@ def _validate_config(path=None):
     lines = (err or out or "").splitlines()
     msg = lines[-1] if lines else ""
     return rc == 0, msg
+
+def _uses_managed_xray_service(path):
+    """True when mutations affect the Xray systemd service installed by this app."""
+    return (Path(path) == DEFAULT_XRAY_CONFIG
+            and not os.environ.get("DEIZZEN_XRAY_CONFIG")
+            and Path("/etc/systemd/system/xray.service").is_file())
+
+def _save_validate_activate(cfg, path, previous_cfg):
+    """Persist a config mutation, validate it, and activate it with rollback on failure."""
+    _save_config(cfg, path)
+    valid, message = _validate_config(path)
+    if not valid:
+        _save_config(previous_cfg, path)
+        raise RuntimeError(f"xray config validation failed: {message}")
+    if not _uses_managed_xray_service(path):
+        return
+
+    rc, out, err = _run(["systemctl", "restart", "xray"], timeout=30)
+    detail = err or out
+    if rc == 0:
+        active_rc, active_out, active_err = _run(["systemctl", "is-active", "xray"], timeout=10)
+        if active_rc == 0 and active_out.strip() == "active":
+            return
+        detail = active_err or active_out or "xray did not become active after restart"
+
+    _save_config(previous_cfg, path)
+    rollback_rc, rollback_out, rollback_err = _run(["systemctl", "restart", "xray"], timeout=30)
+    rollback = "previous config restored"
+    if rollback_rc != 0:
+        rollback += f", but rollback restart failed: {rollback_err or rollback_out or rollback_rc}"
+    raise RuntimeError(f"Xray could not apply account change: {detail or rc}; {rollback}")
 
 def _find_inbound(cfg, protocol):
     for inb in cfg.get("inbounds", []):
@@ -189,14 +221,12 @@ def renew_xray_account(db, protocol, name, days=30):
     cfg = _load_config(cfg_path)
     inbound = _find_inbound(cfg, protocol)
     if inbound:
+        previous_cfg = copy.deepcopy(cfg)
         email = _make_email(name, protocol)
         clients = inbound.setdefault("settings", {}).setdefault("clients", [])
         if not any(c.get("email") == email for c in clients):
             clients.append(_client_entry(protocol, name, credential))
-            _save_config(cfg, cfg_path)
-            ok, msg = _validate_config(cfg_path)
-            if not ok:
-                raise RuntimeError(f"xray config validation failed: {msg}")
+            _save_validate_activate(cfg, cfg_path, previous_cfg)
 
     expires_dt = datetime.combine(expiry_date, datetime.min.time(), timezone.utc)
     expires_at = expires_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -222,15 +252,13 @@ def delete_xray_account(db, protocol, name):
     cfg = _load_config(cfg_path)
     inbound = _find_inbound(cfg, protocol)
     if inbound:
+        previous_cfg = copy.deepcopy(cfg)
         email = _make_email(name, protocol)
         clients = inbound.get("settings", {}).get("clients", [])
         before = len(clients)
         inbound["settings"]["clients"] = [c for c in clients if c.get("email") != email]
         if len(inbound["settings"]["clients"]) != before:
-            _save_config(cfg, cfg_path)
-            ok, msg = _validate_config(cfg_path)
-            if not ok:
-                raise RuntimeError(f"xray config validation failed: {msg}")
+            _save_validate_activate(cfg, cfg_path, previous_cfg)
 
     db.conn.execute("UPDATE accounts SET status='deleted' WHERE id=?", (row["id"],))
     db.conn.execute(
@@ -254,11 +282,13 @@ def expire_due_accounts_xray(db):
             cfg = _load_config(cfg_path)
             inbound = _find_inbound(cfg, protocol)
             if inbound:
+                previous_cfg = copy.deepcopy(cfg)
                 email = _make_email(name, protocol)
                 clients = inbound.get("settings", {}).get("clients", [])
-                inbound["settings"]["clients"] = [
-                    c for c in clients if c.get("email") != email]
-                _save_config(cfg, cfg_path)
+                filtered = [c for c in clients if c.get("email") != email]
+                if len(filtered) != len(clients):
+                    inbound["settings"]["clients"] = filtered
+                    _save_validate_activate(cfg, cfg_path, previous_cfg)
             db.conn.execute("UPDATE accounts SET status='expired' WHERE id=?", (row["id"],))
             db.conn.execute(
                 "UPDATE protocol_credentials SET active=0 WHERE account_id=?",
@@ -292,6 +322,7 @@ def create_xray_account(db, protocol, name, days=30, notes=""):
     if not inbound:
         raise RuntimeError(f"no {protocol} inbound in xray config at {cfg_path}")
 
+    previous_cfg = copy.deepcopy(cfg)
     settings = inbound.setdefault("settings", {})
     clients = settings.setdefault("clients", [])
     email = _make_email(name, protocol)
@@ -301,13 +332,7 @@ def create_xray_account(db, protocol, name, days=30, notes=""):
 
     credential = _make_credential(protocol)
     clients.append(_client_entry(protocol, name, credential))
-    _save_config(cfg, cfg_path)
-
-    ok, msg = _validate_config(cfg_path)
-    if not ok:
-        clients.pop()
-        _save_config(cfg, cfg_path)
-        raise RuntimeError(f"xray config validation failed: {msg}")
+    _save_validate_activate(cfg, cfg_path, previous_cfg)
 
     expires_dt = datetime.combine(expiry_date, datetime.min.time(), timezone.utc)
     expires_at = expires_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
