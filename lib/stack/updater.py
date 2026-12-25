@@ -96,6 +96,13 @@ def relay_has_fix(opt=OPT):
 
 def restart_and_verify(opt=OPT):
     """Restart the SSH-HTTP relay and confirm it serves the fixed tunnel."""
+    # sshd must send its banner instantly: without this drop-in, slow
+    # reverse DNS/GSSAPI lookups stall the banner and tunnel apps retry.
+    try:
+        from .banner import ensure_fast_sshd
+        ensure_fast_sshd()
+    except Exception:
+        pass
     rc, _out, err = _run(["systemctl", "restart", "deizzen-ssh-http"], timeout=30)
     if rc != 0:
         return False, f"could not restart deizzen-ssh-http: {err or 'systemctl failed'}"

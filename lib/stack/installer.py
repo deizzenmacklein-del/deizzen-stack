@@ -988,6 +988,15 @@ def main():
     info("STEP 11: deizzen-ssh-http service")
     write_ssh_http_unit(args)
     start_ssh_http_and_verify(args)
+    try:
+        from stack.banner import ensure_fast_sshd
+        fast = ensure_fast_sshd()
+        if fast.get("dropin"):
+            ok("fast SSH banner drop-in written (UseDNS no, GSSAPIAuthentication no)")
+        else:
+            info("fast SSH banner drop-in skipped (no sshd_config.d)")
+    except Exception as e:
+        info(f"fast SSH banner drop-in skipped: {e}")
     print()
     info("STEP 12: renewal hooks + expiry/bandwidth/SSH usage timers")
     write_renewal_hooks()

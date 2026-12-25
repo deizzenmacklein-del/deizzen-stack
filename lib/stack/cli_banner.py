@@ -6,6 +6,7 @@ def _cmd_show(a):
     print(f"  message: {msg or '(not set)'}")
     print(f"  banner_file: {bn.BANNER_FILE} ({'present' if bn.BANNER_FILE.exists() else 'absent'})")
     print(f"  sshd_dropin: {bn.SSHD_DROPIN} ({'present' if bn.SSHD_DROPIN.exists() else 'absent'})")
+    print(f"  fast_sshd_dropin: {bn.FAST_SSHD_DROPIN} ({'present' if bn.FAST_SSHD_DROPIN.exists() else 'absent'})")
     return 0
 
 def _cmd_set(a):

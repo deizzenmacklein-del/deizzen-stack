@@ -732,6 +732,15 @@ def test_domain_show():
     ci = _cert_info("nonexistent.invalid")
     assert ci.get("exists") in (False, True)
 
+def test_fast_sshd_dropin_content():
+    from stack.banner import FAST_SSHD_CONTENT, FAST_SSHD_DROPIN, ensure_fast_sshd
+    assert "UseDNS no" in FAST_SSHD_CONTENT
+    assert "GSSAPIAuthentication no" in FAST_SSHD_CONTENT
+    assert FAST_SSHD_DROPIN.name == "98-deizzen-fast-ssh.conf"
+    # Must never raise, even where sshd_config.d is absent.
+    result = ensure_fast_sshd()
+    assert isinstance(result, dict) and "skipped" in result
+
 
 
 
@@ -1446,6 +1455,7 @@ def main():
     run("password_vault", test_password_vault)
     run("health_score", test_health_score)
     run("banner_roundtrip", test_banner_roundtrip)
+    run("fast_sshd_dropin_content", test_fast_sshd_dropin_content)
     run("domain_show", test_domain_show)
     run("services_module", test_services_module)
     run("services_has_timers", test_services_has_timers)

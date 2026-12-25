@@ -4,6 +4,14 @@ from pathlib import Path
 
 BANNER_FILE = Path("/etc/deizzen-stack/banner.txt")
 SSHD_DROPIN = Path("/etc/ssh/sshd_config.d/99-deizzen-banner.conf")
+FAST_SSHD_DROPIN = Path("/etc/ssh/sshd_config.d/98-deizzen-fast-ssh.conf")
+FAST_SSHD_CONTENT = (
+    "# Deizzen Stack: instant SSH banner for SSH-over-HTTP tunnel users.\n"
+    "# UseDNS/GSSAPI reverse lookups make sshd wait seconds before it\n"
+    "# sends SSH-2.0 — VPN apps then report a premature close / retry.\n"
+    "UseDNS no\n"
+    "GSSAPIAuthentication no\n"
+)
 
 def get_message():
     from .state import load
@@ -18,6 +26,27 @@ def _run(cmd, timeout=5):
 
 def _ssh_writable():
     return Path("/etc/ssh/sshd_config.d").is_dir()
+
+def ensure_fast_sshd():
+    """Install the Deizzen fast-sshd drop-in and reload sshd (safe, idempotent).
+
+    Returns a dict: {"dropin": path|None, "reloaded": bool, "skipped": bool}.
+    Never raises — a VPS without sshd_config.d simply skips this step.
+    """
+    results = {"dropin": None, "reloaded": False, "skipped": True}
+    if not _ssh_writable():
+        return results
+    try:
+        FAST_SSHD_DROPIN.write_text(FAST_SSHD_CONTENT)
+        results["dropin"] = str(FAST_SSHD_DROPIN)
+        results["skipped"] = False
+        rc, _, _ = _run(["systemctl", "is-active", "ssh"])
+        if rc == 0:
+            rc2, _, _ = _run(["systemctl", "reload", "ssh"])
+            results["reloaded"] = rc2 == 0
+    except Exception as e:
+        results["error"] = str(e)
+    return results
 
 def _apply_ssh(msg):
     results = {"banner_file": None, "sshd_dropin": None, "reloaded": False}

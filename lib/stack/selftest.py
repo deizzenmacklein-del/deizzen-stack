@@ -206,21 +206,32 @@ def _run_protocol(proto, domain, expected_ip, ip_source, insecure, timeout):
 
 
 def _test_ssh_relay(domain, timeout):
+    # Allow up to 10s: a slow sshd (reverse-DNS/GSSAPI lookups) can take
+    # seconds to send its banner. The detail message says which stage
+    # actually stalled so the cause is obvious instead of "timed out".
+    budget = max(3, min(timeout, 10))
     try:
-        with socket.create_connection(("127.0.0.1", PORTS["relay"]), timeout=min(timeout, 3)) as sock:
-            sock.settimeout(min(timeout, 3))
+        with socket.create_connection(("127.0.0.1", PORTS["relay"]), timeout=budget) as sock:
+            sock.settimeout(budget)
             request = f"CONNECT any:GET HTTP/1.1\r\nHost: {domain}\r\n\r\n".encode()
             sock.sendall(request)
             response = b""
-            deadline = time.monotonic() + min(timeout, 3)
+            deadline = time.monotonic() + budget
             while (b"200 OK" not in response or b"SSH-2.0" not in response) and time.monotonic() < deadline:
                 block = sock.recv(4096)
                 if not block:
                     break
                 response += block
         passed = response.startswith(b"HTTP/1.1 200") and b"SSH-2.0" in response
-        return {"passed": passed, "detail": "CONNECT tunnel opened (200 OK) and SSH banner received" if passed else
-                "relay did not return HTTP 200 plus an SSH-2.0 banner; verify sshd is active on 127.0.0.1:22"}
+        if passed:
+            detail = "CONNECT tunnel opened (200 OK) and SSH banner received"
+        elif response.startswith(b"HTTP/1.1 200"):
+            detail = ("relay returned 200 OK but the SSH banner was slow/absent — "
+                      "sshd is delaying its banner (check UseDNS/GSSAPIAuthentication: "
+                      "run `menu update` or install /etc/ssh/sshd_config.d/98-deizzen-fast-ssh.conf)")
+        else:
+            detail = "relay did not return HTTP 200; verify deizzen-ssh-http is active and sshd listens on 127.0.0.1:22"
+        return {"passed": passed, "detail": detail}
     except OSError as exc:
         return {"passed": False, "detail": f"SSH relay check failed (is sshd active?): {exc}"}
 
