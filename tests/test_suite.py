@@ -1630,7 +1630,14 @@ def test_telegram_bot_unit_and_config():
     unit = (REPO / "systemd" / "deizzen-stack-bot.service").read_text()
     assert "Restart=on-failure" in unit
     assert "WantedBy=multi-user.target" in unit
-    assert "telegram_bot.py" in unit
+    # Must run as a MODULE: as a script, relative imports in
+    # validate_field/create_account raise ImportError and the bot went
+    # silent after the username step (live bug, 2026-12-25).
+    assert "Environment=PYTHONPATH=/opt/deizzen-stack/lib" in unit
+    assert "ExecStart=/usr/bin/python3 -m stack.telegram_bot" in unit
+    assert "/opt/deizzen-stack/lib/stack/telegram_bot.py" not in unit
+    installer_src = (REPO / "lib" / "stack" / "installer.py").read_text()
+    assert "ExecStart=/usr/bin/python3 -m stack.telegram_bot" in installer_src
     # menu update must copy systemd/ into /opt, else new units (bot) never
     # install on existing VPSes (seen live 2026-12-25: bot unit not-found).
     updater_src = (REPO / "lib" / "stack" / "updater.py").read_text()
@@ -1646,6 +1653,70 @@ def test_telegram_bot_unit_and_config():
     # Token must never be written to the repo or logged by the module.
     src = (REPO / "lib" / "stack" / "telegram_bot.py").read_text()
     assert "print(" not in src.split("def main")[0].split("class TelegramAPI")[1] or "token" not in src.lower().split("print(")[1][:60]
+
+
+def test_telegram_bot_service_style_startup_flow():
+    # Regression: service ran telegram_bot.py as a SCRIPT -> relative
+    # imports died at the username step -> bot went silent for all
+    # protocols. Start it exactly like the unit does (-m + PYTHONPATH)
+    # in a subprocess and drive username -> creation end to end.
+    import subprocess as sp
+    from stack.db import DB
+    from stack import xray_accounts as xa
+    driver = TEST_DIR / "bot_driver.py"
+    driver.write_text(
+        "import json, sys\n"
+        "from stack.telegram_bot import Bot\n"
+        "class FakeAPI:\n"
+        "    def __init__(self): self.sent=[]\n"
+        "    def send_message(self, chat_id, text, reply_markup=None):\n"
+        "        self.sent.append(text); return {'ok': True}\n"
+        "api = FakeAPI(); bot = Bot(api, '42')\n"
+        "def upd(t): return {'update_id':1,'message':{'from':{'id':42},'chat':{'id':555},'text':t}}\n"
+        "bot.handle(upd('/start'))\n"
+        "bot.handle(upd('➕ Create account'))\n"
+        "bot.handle(upd('🚀 VLESS'))\n"
+        "bot.handle(upd('svcbot1'))\n"
+        "bot.handle(upd('30'))\n"
+        "bot.handle(upd(''))\n"
+        "bot.handle(upd('YES'))\n"
+        "print(json.dumps(api.sent))\n")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO / "lib")
+    proc = sp.run([sys.executable, "-m", "stack.telegram_bot"],
+                  cwd=str(REPO), env={**env, "DEIZZEN_BOT_ENV": str(TEST_DIR / "missing-bot.env")},
+                  capture_output=True, text=True, timeout=20)
+    # Module launch must at least import cleanly (exits 1 = not configured,
+    # NOT an ImportError traceback).
+    assert "ImportError" not in proc.stderr, proc.stderr
+    assert "attempted relative import" not in proc.stderr, proc.stderr
+    proc2 = sp.run([sys.executable, str(driver)], cwd=str(REPO), env=env,
+                   capture_output=True, text=True, timeout=60)
+    assert proc2.returncode == 0, proc2.stderr
+    sent = json.loads(proc2.stdout.strip().splitlines()[-1])
+    assert any("Expiry" in s for s in sent), sent
+    assert any("✅ VLESS ACCOUNT CREATED" in s for s in sent), sent
+    assert any("svcbot1" in s for s in sent), sent
+    db = DB()
+    try:
+        accts = xa.list_xray_accounts(db, protocol="vless")
+        assert any(a["username"] == "svcbot1" for a in accts)
+        xa.delete_xray_account(db, "vless", "svcbot1")
+    finally:
+        db.close()
+
+
+def test_telegram_bot_unexpected_error_notifies_admin():
+    from unittest.mock import patch
+    from stack.telegram_bot import Bot
+    api = _FakeTelegram()
+    bot = Bot(api, "42")
+    bot.handle(_bot_update(42, "➕ Create account"))
+    bot.handle(_bot_update(42, "🚀 VLESS"))
+    with patch("stack.telegram_bot.validate_field", side_effect=RuntimeError("boom-import")):
+        bot.handle(_bot_update(42, "someuser"))
+    assert any("Something went wrong" in t for _c, t in api.sent), api.sent
+    assert any("boom-import" in t for _c, t in api.sent), api.sent
 
 def test_more_menu_extended():
     from stack import ui
@@ -2686,6 +2757,8 @@ def main():
     run("telegram_bot_cancel_validation", test_telegram_bot_cancel_and_validation)
     run("telegram_bot_ssh_flow", test_telegram_bot_ssh_flow_uses_menu_creation)
     run("telegram_bot_unit_config", test_telegram_bot_unit_and_config)
+    run("telegram_bot_service_startup", test_telegram_bot_service_style_startup_flow)
+    run("telegram_bot_error_notifies", test_telegram_bot_unexpected_error_notifies_admin)
     run("limits_module", test_limits_module)
     run("more_menu_extended", test_more_menu_extended)
     run("rate_limit_column", test_rate_limit_column)

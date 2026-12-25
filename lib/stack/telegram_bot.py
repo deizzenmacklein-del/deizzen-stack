@@ -248,6 +248,25 @@ class Bot:
 
     # -- entry point --------------------------------------------------
     def handle(self, update):
+        try:
+            self._handle(update)
+        except Exception as exc:
+            # Never go silent: log it AND tell the admin (short, no secrets).
+            print(f"telegram handle error: {exc}", file=sys.stderr, flush=True)
+            try:
+                msg = update.get("message") or {}
+                chat_id = (msg.get("chat") or {}).get("id")
+                user_id = (msg.get("from") or {}).get("id")
+                if chat_id is not None and str(user_id) == self.admin_id:
+                    self._send(chat_id,
+                               f"❌ Something went wrong: {exc}\n\n"
+                               "Send /start to try again.",
+                               markup=_keyboard([["➕ Create account"]]))
+                    self.state.pop(chat_id, None)
+            except Exception as notify_exc:
+                print(f"telegram notify error: {notify_exc}", file=sys.stderr, flush=True)
+
+    def _handle(self, update):
         msg = update.get("message") or {}
         sender = msg.get("from") or {}
         chat = msg.get("chat") or {}
@@ -344,6 +363,15 @@ class Bot:
                     self.handle(update)
                 except Exception as exc:  # one bad message must not kill the bot
                     print(f"telegram handle error: {exc}", file=sys.stderr, flush=True)
+                    try:
+                        msg = update.get("message") or {}
+                        chat_id = (msg.get("chat") or {}).get("id")
+                        user_id = (msg.get("from") or {}).get("id")
+                        if chat_id is not None and str(user_id) == self.admin_id:
+                            self._send(chat_id, f"❌ Something went wrong: {exc}\n\nSend /start to try again.",
+                                       markup=_keyboard([["➕ Create account"]]))
+                    except Exception:
+                        pass
                 uid = update.get("update_id")
                 if isinstance(uid, int):
                     offset = uid + 1

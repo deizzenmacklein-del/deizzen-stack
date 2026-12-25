@@ -6,7 +6,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=root
-ExecStart=/usr/bin/python3 /opt/deizzen-stack/lib/stack/telegram_bot.py
+Environment=PYTHONPATH=/opt/deizzen-stack/lib
+ExecStart=/usr/bin/python3 -m stack.telegram_bot
 Restart=on-failure
 RestartSec=5s
 StandardOutput=journal
