@@ -28,9 +28,11 @@ def _copy_prompt(text, enabled=False):
     if enabled:
         from .clipboard import copy_text, FALLBACK
         if copy_text(text):
-            print(f"Clipboard request sent; if your terminal blocks OSC 52, the value is saved on the VPS at {FALLBACK}")
+            print(f"🎉 Copied to your clipboard! Just paste it wherever you need it. 📋✨")
+            print(f"💡 Tip: if your terminal blocked the copy, your receipt is safely saved at {FALLBACK}.")
         else:
-            print(f"No interactive clipboard available; the value is saved on the VPS at {FALLBACK}")
+            print(f"💾 Saved safely on this VPS at {FALLBACK} — your terminal doesn't allow direct clipboard access here.")
+            print("🖱️ Please select the text above and copy it on your device:")
         return
     prompt_copy_full(text, "🔐 DEIZZEN SSH account receipt")
 

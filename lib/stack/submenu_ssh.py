@@ -162,15 +162,6 @@ def _info():
         if not info:
             print(f"  {ui.L}❌ account '{username}' not found{ui.R}")
         else:
-            lines = [ui.box_top(w),
-                     ui.row(f"{ui.H}🔍 ACCOUNT INFO — {username}{ui.R}", w),
-                     ui.divider(w)]
-            for k in ("status", "protocol", "created_at", "expires_at",
-                      "notes", "os_exists", "os_uid", "os_shell", "chage_expires"):
-                if k in info and info[k] is not None:
-                    lines.append(ui.kv("•", k, str(info[k]), w, 15, ui.V))
-            lines.append(ui.box_bot(w))
-            _print(lines)
             info["password"] = ssh.get_ssh_password(db, username)
             try:
                 quota_bytes = int(info.get("quota_bytes") or 0)

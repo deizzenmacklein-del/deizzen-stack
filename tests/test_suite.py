@@ -1455,6 +1455,39 @@ def test_ssh_receipt_template_dynamic():
          patch("sys.stdout", output):
         assert prompt_copy_full(text, "SSH account receipt") == "printed"
     assert "CONNECT node.example.com:GET" in output.getvalue()
+    # C copies automatically too (OSC52 on a TTY) with the warm DEIZZEN message.
+    output_c = io.StringIO()
+    with patch("stack.clipboard.sys.stdin", InputTTY()), \
+         patch("stack.clipboard._read_key", return_value="c"), \
+         patch("stack.clipboard.copy_text", return_value=True), \
+         patch("sys.stdout", output_c):
+        assert prompt_copy_full(text, "SSH account receipt") == "copied"
+    assert "Copied to your clipboard" in output_c.getvalue()
+    # Enter skips without copying or printing the payload.
+    output_skip = io.StringIO()
+    with patch("stack.clipboard.sys.stdin", InputTTY()), \
+         patch("stack.clipboard._read_key", return_value=""), \
+         patch("sys.stdout", output_skip):
+        assert prompt_copy_full(text, "SSH account receipt") == "skipped"
+    # The boxed menu receipt carries DEIZZEN branding, both payloads and SUCCESS.
+    from stack.account_ux import ssh_receipt_lines
+    import re as _re
+    boxed = "\n".join(ssh_receipt_lines(info, cfg=cfg))
+    plain_boxed = _re.sub(r"\033\[[0-9;]*m", "", boxed)
+    assert "DEIZZEN STACK" in plain_boxed and "SSH ACCOUNT" in plain_boxed
+    assert "Payload 1" in plain_boxed and "Payload 2" in plain_boxed
+    assert "[SUCCESS] Operation completed." in plain_boxed
+    assert "Username" in plain_boxed and "Password" in plain_boxed
+    # CLI --copy path uses the same warm copy confirmation, not cold text.
+    import contextlib
+    from stack import cli_ssh, cli_xray
+    for mod in (cli_ssh, cli_xray):
+        buf = io.StringIO()
+        with patch.object(mod, "prompt_copy_full", return_value="copied"), \
+             patch("stack.clipboard.copy_text", return_value=True), \
+             contextlib.redirect_stdout(buf):
+            mod._copy_prompt("receipt-body", enabled=True)
+        assert "Copied to your clipboard" in buf.getvalue(), mod.__name__
 
 
 def main():
