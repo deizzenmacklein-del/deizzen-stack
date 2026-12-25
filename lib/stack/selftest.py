@@ -209,28 +209,21 @@ def _test_ssh_relay(domain, timeout):
     # Allow up to 10s: a slow sshd (reverse-DNS/GSSAPI lookups) can take
     # seconds to send its banner. The detail message says which stage
     # actually stalled so the cause is obvious instead of "timed out".
-    # The check speaks the real HTTP Custom chained-payload protocol:
-    # block 1 -> expect 100 Continue -> block 2 -> expect 200 + banner.
-    # A relay that still dumps block 2 into sshd fails here honestly.
+    # The check uses the universal payload flow every tunnel app
+    # accepts: one request -> final 200 + SSH banner. (Sending
+    # `100 Continue` first is rejected by strict app parsers, which
+    # then report premature close and retry.)
     budget = max(3, min(timeout, 10))
     response = b""
     banner_ms = None
     try:
         with socket.create_connection(("127.0.0.1", PORTS["relay"]), timeout=budget) as sock:
             sock.settimeout(budget)
-            block1 = f"CONNECT any:GET HTTP/1.1\r\nHost: {domain}\r\n\r\n".encode()
-            block2 = (f"GET / HTTP/1.1\r\nHost: {domain}\r\n"
-                      f"Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n").encode()
+            request = f"CONNECT any:GET HTTP/1.1\r\nHost: {domain}\r\n\r\n".encode()
             started = time.monotonic()
-            sock.sendall(block1)
+            sock.sendall(request)
             deadline = time.monotonic() + budget
-            sent_block2 = False
-            while time.monotonic() < deadline:
-                if b"100 Continue" in response and not sent_block2:
-                    sock.sendall(block2)
-                    sent_block2 = True
-                if b"200 OK" in response and b"SSH-2.0" in response:
-                    break
+            while (b"200 OK" not in response or b"SSH-2.0" not in response) and time.monotonic() < deadline:
                 try:
                     block = sock.recv(4096)
                 except socket.timeout:

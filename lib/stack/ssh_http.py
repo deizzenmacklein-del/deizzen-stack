@@ -131,6 +131,59 @@ def _is_chained_payload(header_bytes):
 
 CONTINUE_100 = b"HTTP/1.1 100 Continue\r\n\r\n"
 
+def _is_extra_http_block(data):
+    """True when bytes look like ANOTHER HTTP request block (not SSH).
+
+    Chained-payload apps send a second HTTP block on the same socket.
+    After the tunnel opens those bytes must be swallowed, never fed
+    to sshd — one stray GET is enough for sshd to kill the session
+    ('premature close'). SSH client bytes start with `SSH-2.0-`.
+    """
+    if not data:
+        return False
+    u = data[:CAP].upper()
+    for v in _verbs():
+        if u.startswith(v):
+            return True
+    return b"HTTP/" in u and not u.startswith(b"SSH-")
+
+async def _swallow_extra_block(reader, first_chunk, timeout=1.0):
+    """Consume one late HTTP block from the client; return SSH leftovers.
+
+    Used after the tunnel response is sent: if the app still flushes a
+    second payload block, read it (fragmentation-safe, bounded) and
+    drop its headers, keeping only any non-HTTP bytes that followed.
+    Returns b"" when nothing extra arrived in time.
+    """
+    pending = first_chunk or b""
+    if not pending:
+        try:
+            pending = await asyncio.wait_for(reader.read(8192), timeout)
+        except Exception:
+            return b""
+    if not pending:
+        return b""
+    if not _is_extra_http_block(pending):
+        return pending
+    # Grow until the block's header terminator (or a short stall).
+    while _header_end(pending)[0] is None and len(pending) < CAP:
+        try:
+            more = await asyncio.wait_for(reader.read(8192), 0.5)
+        except Exception:
+            break
+        if not more:
+            break
+        pending += more
+    _h, rest = _header_end(pending)
+    if _h is None:
+        # Incomplete HTTP-looking bytes with no terminator: drop them
+        # rather than poison sshd; a real SSH banner never starts
+        # with an HTTP verb.
+        return b""
+    if rest and _is_extra_http_block(rest):
+        return await _swallow_extra_block(reader, rest, timeout=0.5)
+    return rest or b""
+
 async def _relay(src, dst):
     """Copy src -> dst until EOF, then half-close dst's write side.
 
@@ -169,7 +222,17 @@ async def _pump(cr, cw, br, bw):
 
 async def _handle(cr, cw, th, tp):
     bw = None
+    _t0 = None
+    _peer = "?"
+    _verb = "raw"
+    _stage = "accept"
     try:
+        import time as _time
+        _t0 = _time.monotonic()
+        try:
+            _peer = str(cw.get_extra_info("peername"))
+        except Exception:
+            pass
         # Low-latency handshake: small SSH banners/key exchanges must
         # not wait on Nagle or delayed ACKs.
         for w in (cw,):
@@ -193,6 +256,7 @@ async def _handle(cr, cw, th, tp):
             if not more: return
             buf += more
         http = _is_http(buf)
+        _stage = "headers"
         extra = b""
         headers = {}
         if http:
@@ -207,6 +271,10 @@ async def _handle(cr, cw, th, tp):
                 buf += more
                 header_bytes, extra = _header_end(buf)
             headers = _parse_header(header_bytes)
+            try:
+                _verb = header_bytes.split(b"\n", 1)[0].split()[0].decode(errors="replace")
+            except Exception:
+                pass
             allowed = _allowed_hosts()
             if allowed:
                 host = headers.get("host", "").split(":")[0].lower()
@@ -214,51 +282,31 @@ async def _handle(cr, cw, th, tp):
                     log.warning("rejected host %s (not in allowlist)", host)
                     cw.write(FORBIDDEN); await cw.drain()
                     return
-            # Chained (two-block) payload handshake — the actual root
-            # cause of the intermittent HTTP Custom delay. Apps using
-            # Payload 1 send block 1, wait for `100 Continue`, then send
-            # block 2. If both blocks arrived together, block 2 is
-            # already in `extra`: consume it here, never forward it.
-            # If only block 1 arrived, answer 100 and read block 2.
-            # Single-block payloads simply time out this short wait and
-            # proceed straight to the final 200 + banner below.
-            if _is_chained_payload(header_bytes):
-                if extra:
-                    _h2, extra2 = _header_end(extra)
-                    if _h2 is not None:
-                        extra = extra2
-                else:
-                    cw.write(CONTINUE_100); await cw.drain()
-                    pending = b""
-                    try:
-                        # Chained apps answer 100 within one round-trip;
-                        # 1s covers mobile RTTs without punishing
-                        # single-block clients with a long stall.
-                        pending = await asyncio.wait_for(cr.read(8192), 1.0)
-                    except Exception:
-                        pending = b""
-                    # Block 2 may arrive fragmented: keep reading until
-                    # its header terminator, a short stall, or non-HTTP
-                    # bytes (real SSH client data) appear.
-                    while pending and _header_end(pending)[0] is None and _is_http(pending):
-                        try:
-                            more = await asyncio.wait_for(cr.read(8192), 0.5)
-                        except Exception:
-                            break
-                        if not more:
-                            break
-                        pending += more
-                        if len(pending) >= CAP:
-                            break
-                    if pending:
-                        _h2, extra2 = _header_end(pending)
-                        if _h2 is not None:
-                            extra = extra2
-                        elif _is_http(pending):
-                            extra = b""
-                        else:
-                            extra = pending
+            # Universal payload handling — one relay behaviour that
+            # satisfies every tunnel app (HTTP Custom, HTTP Injector,
+            # NetMod) without per-app trials:
+            #  * WebSocket upgrades get 101 immediately (Payload 2 style).
+            #  * Everything else gets the final 200 + SSH banner FIRST.
+            #    Real apps accept 200 as "tunnel open" (their logs show
+            #    `HTTP/1.1 200 OK` then the banner); a leading
+            #    `100 Continue` is rejected/retried by strict parsers.
+            #  * Extra HTTP blocks already buffered in `extra` (chained
+            #    payloads sent in one write) are consumed here.
+            #  * Extra blocks arriving LATER are swallowed right after
+            #    the response below — never forwarded into sshd.
+            _stage = "chained-check"
+            if extra and _is_chained_payload(header_bytes):
+                _h2, extra2 = _header_end(extra)
+                if _h2 is not None:
+                    extra = extra2
+                elif _is_extra_http_block(extra):
+                    extra = b""
+            elif extra and _is_extra_http_block(extra):
+                _h2, extra2 = _header_end(extra)
+                if _h2 is not None:
+                    extra = extra2
         try:
+            _stage = "backend-connect"
             br, bw = await asyncio.wait_for(asyncio.open_connection(th, tp), 5.0)
         except Exception:
             if http:
@@ -277,6 +325,7 @@ async def _handle(cr, cw, th, tp):
         # intermittent 10-30s delay. Flushing 200 + banner in ONE write
         # makes the banner visible the instant the tunnel opens. The
         # wait is capped: a dead sshd must fail fast with 502, not hang.
+        _stage = "banner"
         banner = b""
         if http and not _is_websocket_upgrade(headers):
             try:
@@ -287,21 +336,38 @@ async def _handle(cr, cw, th, tp):
                 cw.write(BAD); await cw.drain()
                 return
         if http:
+            _stage = "respond"
             if _is_websocket_upgrade(headers):
                 cw.write(_switch_response(headers))
             else:
                 cw.write(_tunnel_response(headers) + banner)
             await cw.drain()
+            # Swallow a late second payload block if the app flushes
+            # one after our response (chained payloads). Short bounded
+            # wait: real SSH client bytes are preserved untouched.
+            if not extra:
+                _stage = "swallow-check"
+                extra = await _swallow_extra_block(cr, b"", timeout=0.3)
             if extra:
                 bw.write(extra); await bw.drain()
         else:
             bw.write(buf); await bw.drain()
+        _stage = "pump"
+        if _t0 is not None:
+            import time as _time2
+            log.info("tunnel open peer=%s verb=%s handshake_ms=%d ws=%s",
+                     _peer, _verb, int((_time2.monotonic() - _t0) * 1000),
+                     _is_websocket_upgrade(headers) if http else False)
         await _pump(cr, cw, br, bw)
     except (ConnectionError, asyncio.CancelledError):
         pass
     except Exception:
         log.exception("handler error")
     finally:
+        if _t0 is not None:
+            import time as _time3
+            log.info("conn end peer=%s verb=%s last_stage=%s total_ms=%d",
+                     _peer, _verb, _stage, int((_time3.monotonic() - _t0) * 1000))
         for w in (bw, cw):
             if w is not None and not w.is_closing():
                 w.close()
@@ -311,7 +377,34 @@ async def _handle(cr, cw, th, tp):
 async def _serve(host, port, th, tp):
     async def on_c(r, w):
         await _handle(r, w, th, tp)
-    srv = await asyncio.start_server(on_c, host, port, limit=CAP + 1)
+    # Dual-stack: phones on IPv6 networks must not stall on a dead
+    # family. `0.0.0.0` alone serves IPv4 only; also bind `::` when the
+    # host allows it (falls back gracefully where IPv6 is disabled).
+    hosts = [host]
+    if host in ("0.0.0.0", ""):
+        hosts = ["0.0.0.0", "::"]
+    srv = None
+    last_err = None
+    for h in hosts:
+        try:
+            srv = await asyncio.start_server(on_c, h, port, limit=CAP + 1)
+            break
+        except Exception as exc:
+            last_err = exc
+            srv = None
+    if srv is None:
+        raise last_err
+    # Best effort: also listen on the other family if available.
+    for h in hosts:
+        if srv is not None:
+            try:
+                addrs = {s.getsockname()[0] for s in srv.sockets or []}
+                if h not in addrs and not (h == "::" and "0.0.0.0" in addrs and len(addrs) > 1):
+                    extra_srv = await asyncio.start_server(on_c, h, port, limit=CAP + 1)
+                    # Merge sockets so wait_closed/close cover both.
+                    srv._sockets = list(srv.sockets or []) + list(extra_srv.sockets or [])
+            except Exception:
+                pass
     addrs = ", ".join(str(s.getsockname()) for s in srv.sockets or [])
     log.info("listening %s -> %s:%d", addrs, th, tp)
     async with srv:

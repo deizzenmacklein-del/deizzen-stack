@@ -1215,8 +1215,7 @@ def test_relay_flushes_banner_with_200_and_fails_fast_on_hung_sshd():
         # the banner is flushed — allow that bounded wait.
         assert elapsed < 3.0, elapsed
         buf, elapsed = await run(silent_ssh)
-        # Chained clients first receive 100 Continue, then the fast 502.
-        assert b"HTTP/1.1 502" in buf, buf[:80]
+        assert buf.startswith(b"HTTP/1.1 502"), buf[:80]
         assert elapsed < 6.0, elapsed
     asyncio.run(main())
 
@@ -1291,15 +1290,16 @@ def test_relay_chained_payload_100_then_200_no_garbage():
                     chunk = await asyncio.wait_for(r.read(4096), 5)
                     if not chunk: break
                     buf += chunk
-                assert b"100 Continue" in buf, buf[:120]
-                assert b"200 OK" not in buf, buf[:120]
+                assert buf.startswith(b"HTTP/1.1 200 OK"), buf[:120]
+                assert b"100 Continue" not in buf, buf[:120]
                 w.write(BLOCK2 + b"SSH-2.0-client\r\n"); await w.drain()
                 buf = await read_until(r, b"ECHO:", buf)
-                assert b"HTTP/1.1 200 OK" in buf, buf[:160]
+                assert b"ECHO:SSH-2.0-client" in buf, buf[:160]
             else:  # single block only — relay sends 100, waits briefly, then 200
                 w.write(BLOCK1); await w.drain()
                 buf = await read_until(r, b"SSH-2.0", timeout=6)
-                assert b"HTTP/1.1 200 OK" in buf, buf[:80]
+                assert buf.startswith(b"HTTP/1.1 200 OK"), buf[:80]
+                assert b"100 Continue" not in buf, buf[:120]
                 w.write(b"SSH-2.0-client\r\n"); await w.drain()
                 buf = await read_until(r, b"ECHO:", buf)
             await asyncio.sleep(0.2)
