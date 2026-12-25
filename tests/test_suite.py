@@ -1352,6 +1352,75 @@ def test_relay_websocket_upgrade_still_101():
             await ssh_srv.wait_closed(); await relay.wait_closed()
     asyncio.run(main())
 
+def test_relay_late_fragmented_block2_never_reaches_sshd():
+    """Regression (ef7fa72 made Custom worse): a fixed 0.3s swallow
+    window misses second blocks arriving late on mobile networks,
+    and fragmented blocks leaked tails into sshd. The guarded pump
+    must swallow late/fragmented HTTP blocks at ANY arrival time,
+    while genuine SSH bytes (even split) pass through exactly."""
+    import asyncio
+    from stack.ssh_http import _handle
+    BLOCK1 = b"CONNECT node.example.com:GET HTTP/1.1\r\nHost: node.example.com\r\n\r\n"
+    BLOCK2 = b"GET / HTTP/1.1\r\nHost: node.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+    received = []
+    async def spy_ssh(reader, writer):
+        writer.write(b"SSH-2.0-OpenSSH_test\r\n"); await writer.drain()
+        try:
+            while True:
+                data = await asyncio.wait_for(reader.read(4096), 5)
+                if not data: break
+                received.append(data)
+                writer.write(b"ECHO:" + data); await writer.drain()
+        except Exception:
+            pass
+        finally:
+            writer.close()
+    async def read_headers(r):
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = await asyncio.wait_for(r.read(4096), 5)
+            if not chunk: break
+            buf += chunk
+        return buf
+    async def run_case(mode):
+        received.clear()
+        ssh_srv = await asyncio.start_server(spy_ssh, "127.0.0.1", 0)
+        ssh_port = ssh_srv.sockets[0].getsockname()[1]
+        relay = await asyncio.start_server(lambda r, w: _handle(r, w, "127.0.0.1", ssh_port), "127.0.0.1", 0)
+        relay_port = relay.sockets[0].getsockname()[1]
+        w = None
+        try:
+            r, w = await asyncio.open_connection("127.0.0.1", relay_port)
+            w.write(BLOCK1); await w.drain()
+            buf = await read_headers(r)
+            assert buf.startswith(b"HTTP/1.1 200 OK"), buf[:80]
+            if mode == "late":
+                await asyncio.sleep(1.2)
+                w.write(BLOCK2 + b"SSH-2.0-client\r\n"); await w.drain()
+            elif mode == "fragmented":
+                await asyncio.sleep(0.5)
+                for i in range(0, len(BLOCK2), 5):
+                    w.write(BLOCK2[i:i + 5]); await w.drain()
+                    await asyncio.sleep(0.01)
+                w.write(b"SSH-2.0-client\r\n"); await w.drain()
+            else:  # split banner must pass through exactly
+                w.write(b"SS"); await w.drain()
+                await asyncio.sleep(0.1)
+                w.write(b"H-2.0-client\r\n"); await w.drain()
+            await asyncio.sleep(0.4)
+            seen = b"".join(received)
+            assert seen == b"SSH-2.0-client\r\n", f"sshd must see only SSH bytes, got: {seen[:120]}"
+        finally:
+            if w is not None:
+                w.close()
+            ssh_srv.close(); relay.close()
+            await ssh_srv.wait_closed(); await relay.wait_closed()
+    async def main():
+        await run_case("late")
+        await run_case("fragmented")
+        await run_case("split")
+    asyncio.run(main())
+
 
 def test_installer_prompt_fallback():
     import io
@@ -1858,6 +1927,7 @@ def main():
     run("chained_payload_detector", test_chained_payload_detector)
     run("relay_chained_payload_100_then_200", test_relay_chained_payload_100_then_200_no_garbage)
     run("relay_websocket_upgrade_still_101", test_relay_websocket_upgrade_still_101)
+    run("relay_late_fragmented_block2", test_relay_late_fragmented_block2_never_reaches_sshd)
     run("installer_prompt_fallback", test_installer_prompt_fallback)
     run("installer_dns_multi_a", test_installer_dns_accepts_matching_multi_a_record)
     run("installer_xray_permissions", test_installer_xray_config_permissions)

@@ -210,9 +210,97 @@ async def _relay(src, dst):
         except Exception:
             pass
 
+async def _relay_guarded(src, dst):
+    """Client->sshd pump that swallows stray HTTP payload blocks.
+
+    Chained-payload apps may flush a second HTTP block at ANY time
+    after our response (mobile RTTs make any fixed wait window wrong).
+    Until the client's first real SSH bytes (`SSH-2.0-...`) are seen,
+    HTTP-looking chunks are consumed instead of forwarded — one stray
+    GET is enough for sshd to kill the session. Once genuine SSH data
+    flows, this becomes a plain copy. WebSocket tunnels never use
+    this guard, so the known-good 101 path stays byte-for-byte raw.
+    Incoming bytes are buffered until decidable: a complete HTTP
+    block is dropped whole (fragmentation-safe), while anything
+    starting with `SSH-` (or undecidable short prefixes that grow
+    into it) is forwarded untouched.
+    """
+    seen_ssh = False
+    pending = b""
+    try:
+        while True:
+            chunk = await src.read(65536)
+            if not chunk:
+                break
+            if seen_ssh:
+                dst.write(chunk)
+                await dst.drain()
+                continue
+            data = pending + chunk
+            pending = b""
+            # Consume every complete leading HTTP block in `data`.
+            while data and _is_extra_http_block(data):
+                _h, rest = _header_end(data)
+                if _h is None:
+                    break  # incomplete block: wait for more fragments
+                data = rest or b""
+            if not data:
+                continue
+            if _is_extra_http_block(data):
+                # Partial HTTP block (no terminator yet): buffer it
+                # whole instead of leaking a tail into sshd. Bounded
+                # by CAP; anything larger is dropped, never forwarded.
+                if len(data) >= CAP:
+                    continue
+                pending = data
+                continue
+            if data.startswith(b"SSH-") or not _looks_partial_http(data):
+                seen_ssh = True
+                dst.write(data)
+                await dst.drain()
+                continue
+            # Short undecidable prefix (e.g. b"SS", b"GET" split across
+            # packets): buffer until the next chunk decides it.
+            if len(data) < 16:
+                pending = data
+                continue
+            seen_ssh = True
+            dst.write(data)
+            await dst.drain()
+    except (ConnectionError, asyncio.CancelledError):
+        pass
+    except Exception:
+        pass
+    finally:
+        try:
+            if dst.can_write_eof():
+                dst.write_eof()
+        except Exception:
+            pass
+
+def _looks_partial_http(data):
+    """True when `data` could still grow into an HTTP request line."""
+    if not data:
+        return False
+    u = data.upper()
+    for v in _verbs():
+        if v.startswith(u) or u.startswith(v):
+            return True
+    return b"HTTP/" in u or b"UPGRADE:" in u
+
 async def _pump(cr, cw, br, bw):
     """Run both directions independently until BOTH finish."""
     t1 = asyncio.create_task(_relay(cr, bw))
+    t2 = asyncio.create_task(_relay(br, cw))
+    try:
+        await asyncio.gather(t1, t2, return_exceptions=True)
+    finally:
+        for t in (t1, t2):
+            if not t.done(): t.cancel()
+
+async def _pump_guarded(cr, cw, br, bw):
+    """Both directions, with the client->sshd side HTTP-guarded."""
+    t1 = asyncio.create_task(_relay_guarded(cr, bw))
     t2 = asyncio.create_task(_relay(br, cw))
     try:
         await asyncio.gather(t1, t2, return_exceptions=True)
@@ -342,12 +430,6 @@ async def _handle(cr, cw, th, tp):
             else:
                 cw.write(_tunnel_response(headers) + banner)
             await cw.drain()
-            # Swallow a late second payload block if the app flushes
-            # one after our response (chained payloads). Short bounded
-            # wait: real SSH client bytes are preserved untouched.
-            if not extra:
-                _stage = "swallow-check"
-                extra = await _swallow_extra_block(cr, b"", timeout=0.3)
             if extra:
                 bw.write(extra); await bw.drain()
         else:
@@ -358,7 +440,13 @@ async def _handle(cr, cw, th, tp):
             log.info("tunnel open peer=%s verb=%s handshake_ms=%d ws=%s",
                      _peer, _verb, int((_time2.monotonic() - _t0) * 1000),
                      _is_websocket_upgrade(headers) if http else False)
-        await _pump(cr, cw, br, bw)
+        # Non-WebSocket tunnels use the HTTP-guarded pump so a late
+        # second payload block can never poison sshd, whenever it
+        # arrives. WebSocket tunnels keep the plain raw pump.
+        if http and not _is_websocket_upgrade(headers):
+            await _pump_guarded(cr, cw, br, bw)
+        else:
+            await _pump(cr, cw, br, bw)
     except (ConnectionError, asyncio.CancelledError):
         pass
     except Exception:
