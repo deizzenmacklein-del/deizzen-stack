@@ -1253,9 +1253,18 @@ def test_account_ux_validation_expiry_receipts_clipboard():
     output=TTY()
     with patch("stack.clipboard.sys.stdin", InputTTY()), \
          patch("stack.clipboard._read_key", return_value="c"), \
-         patch("stack.clipboard.sys.stdout", output):
-        assert prompt_copy("vless://one-key", "share link") == "requested"
-    assert "request sent" in output.getvalue()
+         patch("sys.stdout", output):
+        assert prompt_copy("vless://one-key", "share link") == "copied"
+    assert "Copied to your clipboard" in output.getvalue()
+    # P must ALSO copy automatically (OSC 52 sent), not just print.
+    output=TTY()
+    with patch("stack.clipboard.sys.stdin", InputTTY()), \
+         patch("stack.clipboard._read_key", return_value="p"), \
+         patch("sys.stdout", output):
+        assert prompt_copy("vless://p-copies-too", "share link") == "printed"
+    assert "\033]52;c;" in output.getvalue()
+    assert "vless://p-copies-too" in output.getvalue()
+    assert FALLBACK.read_text(encoding="utf-8") == "vless://p-copies-too"
 
 
 def test_no_foreign_brand_names():
@@ -1290,6 +1299,8 @@ def test_ssh_receipt_template_dynamic():
     assert "SSH : node.example.com:80@Deizzen:1234" in text
     assert "CONNECT node.example.com:GET HTTP/1.1[crlf]Host: builtin.example.net[crlf][crlf]" in text
     assert "GET / HTTP/1.1[crlf]Host: builtin.example.net[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]" in text
+    assert "Payload 1 :" in text and "Payload 2 :" in text
+    assert "✅ [SUCCESS] Operation completed." in text
     # Nothing hardcoded: different config produces different receipt.
     other = ssh_receipt_text(info, cfg={"DOMAIN": "other.example.com", "PUBLIC_IP": "203.0.113.9", "SSH_WS_PORT": "8080"})
     assert "Host : other.example.com" in other

@@ -71,38 +71,53 @@ def _read_key(prompt):
 
 
 def prompt_copy(text, label="value"):
-    """Offer one-key clipboard request, manual print, or skip."""
+    """One-key DEIZZEN copy prompt: C copies, P prints + copies, Enter skips.
+
+    Both C and P copy automatically (OSC 52 to a real TTY, plus the
+    owner-only fallback file on the VPS). P additionally prints the
+    full text on screen so it can also be selected manually.
+    """
     value = str(text)
     try:
         if not sys.stdin.isatty():
-            print(f"Interactive copy unavailable; select this {label} manually:")
+            print(f"📋 {label} — here you go, copy it anytime:")
             print(value)
+            print(f"💾 A copy is also saved on this VPS at {FALLBACK} for safekeeping.")
             return "printed"
-        choice = _read_key(f"{label}: press C to request copy, P to print, Enter to skip: ")
+        choice = _read_key(
+            f"📋 {label}: press [C] to copy 📋  •  [P] to print + copy 🖨️  •  Enter to skip ⏭️  → "
+        )
     except (EOFError, KeyboardInterrupt, OSError):
         return "skipped"
 
-    if choice in ("1", "c", "copy", "y", "yes"):
-        if copy_text(value):
-            print("Clipboard request sent; this terminal app may block it.")
-            print(f"If it did not copy, choose [2/P] next time or read the saved value on the VPS: {FALLBACK}")
-            return "requested"
-        print(f"This session has no interactive terminal clipboard. Saved on the VPS at: {FALLBACK}")
-        print("Choose [2/P] or manually select the text below to copy on your device:")
+    if choice in ("c", "copy", "1", "y", "yes"):
+        copied = copy_text(value)
+        if copied:
+            print("🎉 Copied to your clipboard! Just paste it wherever you need it. 📋✨")
+            print(f"💡 Tip: if your terminal blocked the copy, your {label} is safely saved at {FALLBACK} — or press [P] next time to see it on screen.")
+            return "copied"
+        print(f"💾 Saved safely on this VPS at {FALLBACK} — your terminal doesn't allow direct clipboard access here.")
+        print("🖱️ Please select the text below and copy it on your device:")
         print(value)
         return "saved"
-    if choice in ("2", "p", "print", "show"):
-        print(f"Select and copy this {label} on your device:")
+    if choice in ("p", "print", "show", "2"):
+        copied = copy_text(value)
+        if copied:
+            print("🎉 Copied to your clipboard — and here it is on screen too, just in case! 📋🖨️")
+        else:
+            print("💾 Saved safely on this VPS too. Here it is on screen — select and copy it on your device: 🖱️")
         print(value)
+        print(f"💡 Your {label} is also safely saved at {FALLBACK} whenever you need it again.")
         return "printed"
     return "skipped"
 
 
 def prompt_copy_full(text, label="receipt"):
-    """P/C prompt where C copies the full text and P prints the full text.
+    """P/C prompt where C copies and P prints + copies the full text.
 
     Use for account receipts so pressing C copies the complete receipt
-    (not just a link) and pressing P prints the complete receipt.
+    (not just a link) and pressing P prints the complete receipt while
+    also copying it automatically.
     In non-interactive sessions the full text is printed for manual copy.
     """
     return prompt_copy(text, label=label)

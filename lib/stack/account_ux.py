@@ -84,10 +84,9 @@ def ssh_receipt_fields(info, cfg=None, quota_bytes=None):
     ws_port = cfg.get("SSH_WS_PORT") or "80"
     builtin = cfg.get("PAYLOAD_BUILTIN_HOST") or host
     linux_user = info.get("linux_username") or info.get("username") or "—"
-    payload_lines = [
-        f"CONNECT {host}:GET HTTP/1.1[crlf]Host: {builtin}[crlf][crlf]",
-        f"GET / HTTP/1.1[crlf]Host: {builtin}[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]",
-    ]
+    payload_1 = f"CONNECT {host}:GET HTTP/1.1[crlf]Host: {builtin}[crlf][crlf]"
+    payload_2 = f"GET / HTTP/1.1[crlf]Host: {builtin}[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]"
+    payload_lines = [payload_1, payload_2]
     if quota_bytes is None:
         quota_bytes = info.get("quota_bytes") or 0
     try:
@@ -119,9 +118,13 @@ def ssh_receipt_text(info, cfg=None, quota_bytes=None):
     for icon, key, value in fields:
         if key.startswith("Payload"):
             lines.append(f"{key} :")
-            lines.extend(str(value).splitlines())
+            payloads = str(value).splitlines()
+            lines.append(f"Payload 1 : {payloads[0] if payloads else ''}")
+            lines.append(f"Payload 2 : {payloads[1] if len(payloads) > 1 else ''}")
         else:
             lines.append(f"{key} : {value}")
+    lines.append("")
+    lines.append("✅ [SUCCESS] Operation completed.")
     return "\n".join(lines)
 
 
@@ -130,22 +133,32 @@ def ssh_receipt_lines(info, cfg=None, quota_bytes=None, width=None):
     width = width or ui.box_w()
     fields = ssh_receipt_fields(info, cfg=cfg, quota_bytes=quota_bytes)
     lines = [ui.box_top(width), ui.row(f"{ui.H}🚀 DEIZZEN STACK  ┃ 🔐 SSH ACCOUNT{ui.R}", width), ui.divider(width)]
+    inner = max(20, width - 4)
+
+    def _wrap(text, color):
+        out = []
+        chunk = ""
+        for char in text:
+            if ui.vlen(chunk + char) > inner:
+                out.append(ui.row(f"{color}{chunk}{ui.R}", width))
+                chunk = char
+            else:
+                chunk += char
+        if chunk:
+            out.append(ui.row(f"{color}{chunk}{ui.R}", width))
+        return out
+
     for icon, key, value in fields:
         if key.startswith("Payload"):
             lines.append(ui.row(f"{ui.H}{icon} {key} :{ui.R}", width))
-            inner = max(20, width - 4)
-            for payload_line in str(value).splitlines():
-                chunk = ""
-                for char in payload_line:
-                    if ui.vlen(chunk + char) > inner:
-                        lines.append(ui.row(f"{ui.C}{chunk}{ui.R}", width))
-                        chunk = char
-                    else:
-                        chunk += char
-                if chunk:
-                    lines.append(ui.row(f"{ui.C}{chunk}{ui.R}", width))
+            payloads = str(value).splitlines()
+            for idx, payload_line in enumerate(payloads, start=1):
+                lines.append(ui.row(f"{ui.H}Payload {idx} :{ui.R}", width))
+                lines.extend(_wrap(payload_line, ui.C))
         else:
             lines.append(ui.kv(icon, key, str(value), width, max(12, len(key)), ui.V))
+    lines.append(ui.divider(width))
+    lines.append(ui.row(f"{ui.G}✅ [SUCCESS] Operation completed.{ui.R}", width))
     lines.append(ui.box_bot(width))
     return lines
 
