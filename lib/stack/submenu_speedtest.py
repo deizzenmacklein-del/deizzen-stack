@@ -28,16 +28,17 @@ def _h(width, title):
     return [ui.box_top(width), ui.row(f"{ui.H}🚀 DEIZZEN STACK  ┃ {title}{ui.R}", width), ui.box_bot(width)]
 
 
-def _copy_prompt(path):
-    if not path:
+def _copy_prompt(link):
+    if not link:
+        print("  🔗 No share link was returned for this run — see the numbers above.")
         return
     try:
         from .clipboard import prompt_copy
-        # One key, no Enter. C requests OSC52; P prints the path for manual
-        # copying when the phone SSH client blocks clipboard escape sequences.
-        prompt_copy(path, label="saved report path")
+        # One key, no Enter. C copies the result LINK automatically;
+        # P prints the link + copies it (for clients that block OSC 52).
+        prompt_copy(link, label="🔗 DEIZZEN speed-test result link")
     except Exception:
-        print(f"Report path: {path}")
+        print(f"🔗 Result link: {link}")
 
 
 def _metric(value, suffix=""):
@@ -87,24 +88,28 @@ def _run():
             lines.append(ui.kv("🧭", "Packet loss", _metric(result["packet_loss_pct"], "%"), width, 16, ui.C))
         if result.get("duration_sec") is not None:
             lines.append(ui.kv("⏱️", "Duration", f"{result['duration_sec']:.1f} seconds", width, 16, ui.C))
-        report_folder, report_name = st.report_parts(result.get("report_path"))
-        json_folder, json_name = st.report_parts(result.get("json_path"))
+        link = st.result_link(result)
         lines.extend([
             ui.kv("🖥️", "Test server", result.get("server_name") or "Not reported", width, 16, ui.V),
             ui.kv("🕒", "Tested (UTC)", result.get("measured_at") or "—", width, 16, ui.V),
             ui.divider(width),
-            ui.kv("📁", "Report folder", report_folder, width, 16, ui.V),
-            ui.kv("🖼️", "Report file", report_name, width, 16, ui.V),
-            ui.kv("🗂️", "JSON file", json_name if json_folder == report_folder else json_folder, width, 16, ui.V),
-            ui.kv("📋", "Database ID", str(rid), width, 16, ui.V),
+            ui.row(f"{ui.H}🔗 RESULT LINK{ui.R}", width),
+        ])
+        if link:
+            for chunk in st.wrap_link(link, max(20, width - 16)):
+                lines.append(ui.row(f"{ui.C}{chunk}{ui.R}", width))
+        else:
+            lines.append(ui.row(f"{ui.L}Share link unavailable this run (CLI gave none).{ui.R}", width))
+        lines.extend([
             ui.divider(width),
-            ui.row(f"{ui.L}Generated locally from this run. No external screenshot.{ui.R}", width),
+            ui.row(f"{ui.L}📋 Record #{rid} saved in Deizzen history.{ui.R}", width),
+            ui.row(f"{ui.L}A local backup copy is kept silently on this VPS.{ui.R}", width),
             ui.box_bot(width),
         ])
         _p(lines)
         if result.get("render_warning"):
             print(f"  {result['render_warning']}")
-        _copy_prompt(result.get("report_path"))
+        _copy_prompt(link)
     except Exception as exc:
         print(f"  {ui.L}❌ {exc}{ui.R}")
     _w()
@@ -121,19 +126,18 @@ def _hist():
         lines.append(ui.kv("⬆️", "Upload", _metric(row["upload_mbps"], " Mbps"), width, 16, ui.C))
         lines.append(ui.kv("📡", "Ping", _metric(row["ping_ms"], " ms"), width, 16, ui.C))
         lines.append(ui.kv("🖥️", "Test server", row.get("server_name") or "Not reported", width, 16, ui.V))
-        if row.get("report_path"):
-            folder, filename = st.report_parts(row["report_path"])
-            lines.append(ui.kv("📁", "Report folder", folder, width, 16, ui.V))
-            lines.append(ui.kv("🖼️", "Report file", filename, width, 16, ui.V))
+        link = row.get("result_url")
+        if link:
+            lines.append(ui.kv("🔗", "Result link", link, width, 16, ui.C))
         else:
-            lines.append(ui.kv("🖼️", "Saved report", "Not saved (older result)", width, 16, ui.V))
+            lines.append(ui.kv("🔗", "Result link", "Not available (older result)", width, 16, ui.V))
         lines.append(ui.divider(width))
     if not rows:
         lines.append(ui.row(f"{ui.L}No history{ui.R}", width))
     lines.append(ui.box_bot(width))
     _p(lines)
     if rows:
-        _copy_prompt(next((row.get("report_path") for row in rows if row.get("report_path")), None))
+        _copy_prompt(next((row.get("result_url") for row in rows if row.get("result_url")), None))
     _w()
 
 

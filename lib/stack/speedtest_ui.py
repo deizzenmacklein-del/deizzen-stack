@@ -1,7 +1,10 @@
-"""Run Speedtest CLI, print measured results, and save locally generated reports.
+"""Run Speedtest CLI, print measured results, and keep a local backup copy.
 
-No Speedtest.net share image is requested. PNG, SVG, JSON and text reports are
-rendered from this run's measurements and its server/time metadata.
+Link-first (per Deizzen requirement): the official Speedtest.net result
+link is requested from the CLI (`--share` / result.id), stored in the DB,
+shown on screen, and offered for one-key C/P copy. A locally rendered
+PNG/SVG + JSON + text backup is still written silently on the VPS in
+case the share service is unreachable — users never need the file path.
 """
 import json
 import os
@@ -30,6 +33,27 @@ def _report_dir():
 def report_parts(path):
     """Return folder/name separately to keep both visible in a narrow TUI."""
     return (str(Path(path).parent), Path(path).name) if path else ("—", "—")
+
+
+def result_link(result):
+    """Official share link for a run, or None if the CLI gave none."""
+    if not result:
+        return None
+    url = result.get("result_url")
+    if url:
+        return url
+    test_id = result.get("test_id")
+    if test_id is not None:
+        return f"https://www.speedtest.net/result/{test_id}"
+    return None
+
+
+def wrap_link(url, width=44):
+    """Wrap a long URL into display chunks (never truncate the real link)."""
+    text = str(url or "")
+    if len(text) <= width:
+        return [text]
+    return [text[i:i + width] for i in range(0, len(text), width)]
 
 
 def _find_bin():
@@ -110,8 +134,9 @@ def parse_json(output):
         "download_mbps": download,
         "upload_mbps": upload,
         "ping_ms": ping,
-        # Kept for DB/API compatibility, never a Speedtest.net share-image URL.
-        "result_url": None,
+        # Official share link when the CLI provides one (Ookla result.url,
+        # or result.id below). This is what the user copies/shares.
+        "result_url": (data.get("result") or {}).get("url") if isinstance(data.get("result"), dict) else None,
         "server_name": server.get("name"),
         "server_id": server.get("id"),
         "server_location": ", ".join(str(v) for v in (location, country) if v) or None,
@@ -122,6 +147,10 @@ def parse_json(output):
         "timestamp": data.get("timestamp"),
         "test_id": data["result"].get("id") if isinstance(data.get("result"), dict) else None,
     }
+    if not result["result_url"] and result.get("test_id") is not None:
+        result["result_url"] = f"https://www.speedtest.net/result/{result['test_id']}"
+    if not result["result_url"] and data.get("share"):
+        result["result_url"] = data["share"]
     return result
 
 
@@ -197,9 +226,9 @@ def run_test(timeout=None):
     if not binary:
         raise RuntimeError("speedtest CLI is not installed and auto-install failed")
     if _ookla_binary(binary):
-        command = [binary, "--accept-license", "--accept-gdpr", "--progress=no", "-f", "json"]
+        command = [binary, "--accept-license", "--accept-gdpr", "--progress=no", "-f", "json", "--share"]
     else:
-        command = [binary, "--json", "--secure", "--timeout", "15"]
+        command = [binary, "--json", "--secure", "--timeout", "15", "--share"]
     started = time.monotonic()
     returncode, stdout, stderr = _run_process(command, timeout)
     duration = round(time.monotonic() - started, 1)
@@ -219,7 +248,7 @@ def run_test(timeout=None):
     if fallback[0] != 0:
         raise RuntimeError(_friendly_failure(output or fallback_output, returncode or fallback[0]))
     result = _parse(fallback[1])
-    result.update(result_url=None, measured_at=_now(),
+    result.update(measured_at=_now(),
                   duration_sec=round(time.monotonic() - started, 1))
     if any(result[key] is None for key in ("download_mbps", "upload_mbps", "ping_ms")):
         raise RuntimeError(_friendly_failure(fallback_output))
@@ -249,10 +278,11 @@ def format_result(result):
         lines.append(f"Loss:     {_metric(result['packet_loss_pct'], suffix='%')}")
     lines.extend([f"Server:   {server}",
                   f"Tested:   {result.get('measured_at') or _now()} (UTC)"])
-    if result.get("report_path"):
-        lines.append(f"Report:   {result['report_path']}")
-    if result.get("json_path"):
-        lines.append(f"JSON:     {result['json_path']}")
+    link = result_link(result)
+    if link:
+        lines.append(f"Result:   {link}")
+    else:
+        lines.append("Result:   (share link unavailable from CLI this run)")
     return "\n".join(lines)
 
 
@@ -392,7 +422,7 @@ def save_result(result):
             "(ts, download_mbps, upload_mbps, ping_ms, result_url, server_name, report_path, json_path) "
             "VALUES (?,?,?,?,?,?,?,?)",
             (result.get("measured_at") or _now(), result.get("download_mbps"),
-             result.get("upload_mbps"), result.get("ping_ms"), None,
+             result.get("upload_mbps"), result.get("ping_ms"), result.get("result_url"),
              result.get("server_name"), result.get("report_path"), result.get("json_path")))
         db.conn.commit()
         rid = db.conn.execute("SELECT last_insert_rowid()").fetchone()[0]

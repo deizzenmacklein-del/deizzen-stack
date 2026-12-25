@@ -200,6 +200,23 @@ def test_dashboard_protocol_and_database_status_are_real():
     for old in ("📥", "📤", "📊", "Xray download today"):
         assert old not in network
 
+def test_dashboard_protocol_table_spacing():
+    import re as _re
+    from stack import ui
+    snap = {"protocols": [
+        {"name": "SSH", "status": "ACTIVE", "accounts": 12, "port": 22, "online": 3, "bandwidth": "1.2 GB"},
+        {"name": "VLESS", "status": "ACTIVE", "accounts": 120, "port": 443, "online": 45, "bandwidth": "234.5 GB"},
+        {"name": "Trojan", "status": "ACTIVE", "accounts": 8, "port": 443, "online": 1000, "bandwidth": "—"},
+    ]}
+    for width in (96, 80, 64):
+        plain = _re.sub(r"\033\[[0-9;]*m", "", "\n".join(ui.render_protocols(snap, width)))
+        # Bandwidth values are never truncated and Online never touches them.
+        assert "234.5 GB" in plain, (width, plain)
+        assert "45  234.5 GB" in plain, (width, plain)
+        assert "1000" in plain
+        for line in plain.splitlines():
+            assert ui.vlen(line) <= width + 2, (width, line)
+
 def test_real_online_account_presence():
     from unittest.mock import patch
     from stack.db import DB
@@ -822,7 +839,7 @@ def test_speedtest_json_parse():
     assert result["ping_ms"] == 12.5
     assert result["download_mbps"] == 100.0
     assert result["upload_mbps"] == 20.0
-    assert result["result_url"] is None, "never rely on an external screenshot URL"
+    assert result["result_url"] == "https://www.speedtest.net/result/123", "official result link must be kept"
     assert result["server_name"] == "Test Server"
 
 def test_speedtest_simple_parse_sample():
@@ -848,10 +865,11 @@ def test_speedtest_ookla_nested_json():
     assert result["ping_ms"] == 9.5 and result["jitter_ms"] == 0.75
     assert result["server_name"] == "Real Test Server"
     assert result["server_location"] == "Nairobi, Kenya"
-    assert result["result_url"] is None
+    assert result["result_url"] == "https://www.speedtest.net/result/c/abc"
+    assert result["test_id"] == "abc"
 
 
-def test_speedtest_run_uses_json_not_share_and_saves_local_png():
+def test_speedtest_run_uses_json_with_share_link_and_local_backup():
     from unittest.mock import patch
     from stack import speedtest_ui as st
     from stack.db import DB
@@ -871,9 +889,10 @@ def test_speedtest_run_uses_json_not_share_and_saves_local_png():
         result = st.run_test(timeout=30)
         rid = st.save_result(result)
     argv = json.loads(arguments.read_text())
-    assert "--json" in argv and "--share" not in argv
+    assert "--json" in argv and "--share" in argv
     assert "--secure" in argv and result["download_mbps"] == 100.0
-    assert result["upload_mbps"] == 20.0 and result["result_url"] is None
+    assert result["upload_mbps"] == 20.0
+    assert result["result_url"] == "https://www.speedtest.net/result/legacy"
     assert result["server_name"] == "Measured Test Server"
     report = Path(result["report_path"])
     snapshot = Path(result["json_path"])
@@ -883,16 +902,19 @@ def test_speedtest_run_uses_json_not_share_and_saves_local_png():
     else:
         assert report.suffix == ".svg" and b"Measured Test Server" in report.read_bytes()
     assert json.loads(snapshot.read_text())["download_mbps"] == 100.0
-    assert str(report) in st.format_result(result)
+    assert "https://www.speedtest.net/result/legacy" in st.format_result(result)
+    assert st.result_link(result) == "https://www.speedtest.net/result/legacy"
     db = DB()
     try:
         row = db.conn.execute("SELECT * FROM speedtest_results WHERE id=?", (rid,)).fetchone()
     finally:
         db.close()
     assert row["report_path"] == str(report) and row["json_path"] == str(snapshot)
-    assert row["result_url"] is None and row["server_name"] == "Measured Test Server"
+    assert row["result_url"] == "https://www.speedtest.net/result/legacy"
+    assert row["server_name"] == "Measured Test Server"
     history = st.history(1)[0]
     assert history["report_path"] == str(report)
+    assert history["result_url"] == "https://www.speedtest.net/result/legacy"
 
 
 def test_speedtest_artifact_is_unique_to_each_run():
@@ -1504,6 +1526,7 @@ def main():
     run("ssh_mapping_and_password", test_ssh_mapping_commands_and_password_preservation)
     run("xray_cli_receipt_fields", test_xray_cli_receipt_has_complete_endpoint_fields)
     run("dashboard_live_status", test_dashboard_protocol_and_database_status_are_real)
+    run("dashboard_protocol_table_spacing", test_dashboard_protocol_table_spacing)
     run("real_online_presence", test_real_online_account_presence)
     run("xray_bandwidth_stats", test_xray_bandwidth_stats_are_mapped_to_accounts)
     run("legacy_xray_mapping_and_unmatched_bandwidth", test_legacy_xray_emails_map_online_and_unmatched_bandwidth)
@@ -1536,7 +1559,7 @@ def main():
     run("speedtest_json_parse", test_speedtest_json_parse)
     run("speedtest_simple_parse_sample", test_speedtest_simple_parse_sample)
     run("speedtest_ookla_nested_json", test_speedtest_ookla_nested_json)
-    run("speedtest_run_no_share_local_png", test_speedtest_run_uses_json_not_share_and_saves_local_png)
+    run("speedtest_run_share_link_local_backup", test_speedtest_run_uses_json_with_share_link_and_local_backup)
     run("speedtest_artifacts_unique", test_speedtest_artifact_is_unique_to_each_run)
     run("limits_module", test_limits_module)
     run("more_menu_extended", test_more_menu_extended)

@@ -274,9 +274,26 @@ def render_protocols(snap, w):
     lines = section("📊 PROTOCOL & SERVICE STATUS", w)
     inner = w - 2
     prots = snap.get("protocols", [])
-    if inner >= 58:
-        hdr = f"{H}{pad_right('Protocol', 12)} {pad_right('Status', 10)} {pad_right('Accounts', 7)} {pad_right('Port', 6)} {'Online':>6} {pad_right('Bandwidth', 11)}{R}"
-        lines.append(row(hdr, w))
+    if inner >= 52:
+        # Proportional columns: spread the table across the FULL box width
+        # (instead of a fixed ~58-char block hugging the left edge), with a
+        # clear gap between Online and Bandwidth so they never collide.
+        gap = 2
+        avail = inner - gap * 5
+        # Shares of `avail` that always sum to exactly avail (no minimum can
+        # overflow the box at narrower widths); Bandwidth takes the remainder.
+        widths = [avail * 20 // 100, avail * 14 // 100, avail * 15 // 100,
+                  avail * 10 // 100, avail * 13 // 100]
+        widths.append(avail - sum(widths))
+        def _cells(vals, color):
+            parts = []
+            for i, val in enumerate(vals):
+                text = fit(str(val), widths[i])
+                if i == 4:  # Online: right-align numbers under the header
+                    text = text.rjust(widths[i])
+                parts.append(f"{color}{pad_right(text, widths[i])}{R}")
+            return (" " * gap).join(parts)
+        lines.append(row(_cells(["Protocol", "Status", "Accounts", "Port", "Online", "Bandwidth"], H), w))
         lines.append(row(f"{D}{'━'*inner}{R}", w))
         for p in prots:
             name = p.get("name", "—"); st = p.get("status", "—")
@@ -286,10 +303,9 @@ def render_protocols(snap, w):
             if isinstance(bw, (int, float)):
                 from .bandwidth import format_bytes
                 bw = format_bytes(bw)
-            lines.append(row(
-                f"{V}{pad_right(f'{icon} {name}', 12)} {col}{pad_right(st, 10)} "
-                f"{C}{pad_right(str(p.get('accounts', '—')), 7)} {C}{pad_right(str(p.get('port', '—')), 6)} "
-                f"{V}{str(p.get('online', '—')):>6} {C}{pad_right(str(bw), 11)}{R}", w))
+            vals = [f"{icon} {name}", st, p.get("accounts", "—"),
+                    p.get("port", "—"), p.get("online", "—"), bw]
+            lines.append(row(_cells(vals, V if vals[0] else C), w))
     else:
         for p in prots:
             name = p.get("name", "—"); st = p.get("status", "—")

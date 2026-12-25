@@ -1,4 +1,4 @@
-"""CLI for real speed-test measurements and locally saved reports."""
+"""CLI for real speed-test measurements with official result links."""
 import argparse
 import json
 
@@ -6,15 +6,15 @@ from . import speedtest_ui as st
 from . import ui
 
 
-def _copy_report(path):
-    if not path:
-        print("This older result has no local report. Run a new test to create one.")
+def _copy_link(link):
+    if not link:
+        print("🔗 This result has no share link. Run a new test to get one.")
         return
     try:
         from .clipboard import prompt_copy
-        prompt_copy(path, label="report path")
+        prompt_copy(link, label="🔗 DEIZZEN speed-test result link")
     except Exception:
-        print(f"Report path: {path}")
+        print(f"🔗 Result link: {link}")
 
 
 def _result_lines(result, rid, width):
@@ -29,18 +29,22 @@ def _result_lines(result, rid, width):
         lines.append(ui.kv("🧭", "Packet loss", f"{result['packet_loss_pct']:.2f}%", width, 16, ui.C))
     if result.get("duration_sec") is not None:
         lines.append(ui.kv("⏱️", "Duration", f"{result['duration_sec']:.1f} seconds", width, 16, ui.C))
-    report_folder, report_name = st.report_parts(result.get("report_path"))
-    json_folder, json_name = st.report_parts(result.get("json_path"))
+    link = st.result_link(result)
     lines.extend([
         ui.kv("🖥️", "Test server", result.get("server_name") or "Not reported", width, 16, ui.V),
         ui.kv("🕒", "Tested (UTC)", result.get("measured_at") or "—", width, 16, ui.V),
         ui.divider(width),
-        ui.kv("📁", "Report folder", report_folder, width, 16, ui.V),
-        ui.kv("🖼️", "Report file", report_name, width, 16, ui.V),
-        ui.kv("🗂️", "JSON file", json_name if json_folder == report_folder else json_folder, width, 16, ui.V),
-        ui.kv("📋", "Database ID", str(rid), width, 16, ui.V),
+        ui.row(f"{ui.H}🔗 RESULT LINK{ui.R}", width),
+    ])
+    if link:
+        for chunk in st.wrap_link(link, max(20, width - 16)):
+            lines.append(ui.row(f"{ui.C}{chunk}{ui.R}", width))
+    else:
+        lines.append(ui.row(f"{ui.L}Share link unavailable this run (CLI gave none).{ui.R}", width))
+    lines.extend([
         ui.divider(width),
-        ui.row(f"{ui.L}PNG/SVG + JSON generated locally from this run. No share URL.{ui.R}", width),
+        ui.row(f"{ui.L}📋 Record #{rid} saved in Deizzen history.{ui.R}", width),
+        ui.row(f"{ui.L}A local backup copy is kept silently on this VPS.{ui.R}", width),
         ui.box_bot(width),
     ])
     return lines
@@ -62,7 +66,7 @@ def _cmd_run(args):
         if result.get("render_warning"):
             print(f"  {result['render_warning']}")
     if args.copy:
-        _copy_report(result.get("report_path"))
+        _copy_link(st.result_link(result))
     return 0
 
 
@@ -79,18 +83,16 @@ def _cmd_history(args):
         lines.append(ui.kv("⬆️", "Upload", f"{row['upload_mbps']:.2f} Mbps" if row['upload_mbps'] is not None else "—", width, 16, ui.C))
         lines.append(ui.kv("📡", "Ping", f"{row['ping_ms']:.2f} ms" if row['ping_ms'] is not None else "—", width, 16, ui.C))
         lines.append(ui.kv("🖥️", "Test server", row.get("server_name") or "Not reported", width, 16, ui.V))
-        if row.get("report_path"):
-            folder, filename = st.report_parts(row["report_path"])
-            lines.append(ui.kv("📁", "Report folder", folder, width, 16, ui.V))
-            lines.append(ui.kv("🖼️", "Report file", filename, width, 16, ui.V))
+        if row.get("result_url"):
+            lines.append(ui.kv("🔗", "Result link", row["result_url"], width, 16, ui.C))
         else:
-            lines.append(ui.kv("🖼️", "Saved report", "Not saved (older result)", width, 16, ui.V))
+            lines.append(ui.kv("🔗", "Result link", "Not available (older result)", width, 16, ui.V))
         lines.append(ui.divider(width))
     lines.append(ui.box_bot(width))
     for line in lines:
         print(line)
     if args.copy:
-        _copy_report(next((row.get("report_path") for row in rows if row.get("report_path")), None))
+        _copy_link(next((row.get("result_url") for row in rows if row.get("result_url")), None))
     return 0
 
 
@@ -98,12 +100,12 @@ def dispatch(argv):
     parser = argparse.ArgumentParser(prog="menu speedtest")
     sub = parser.add_subparsers(dest="subcommand", required=True)
     run = sub.add_parser("run")
-    run.add_argument("--copy", action="store_true", help="offer one-key copy of the saved report path")
-    run.add_argument("--json", action="store_true", help="print machine-readable result including local report paths")
+    run.add_argument("--copy", action="store_true", help="offer one-key C/P copy of the result link")
+    run.add_argument("--json", action="store_true", help="print machine-readable result including the result link")
     run.set_defaults(func=_cmd_run)
     history = sub.add_parser("history")
     history.add_argument("--limit", type=int, default=10)
-    history.add_argument("--copy", action="store_true", help="offer one-key copy of the newest local report path")
+    history.add_argument("--copy", action="store_true", help="offer one-key C/P copy of the newest result link")
     history.set_defaults(func=_cmd_history)
     args = parser.parse_args(argv)
     return args.func(args) or 0
