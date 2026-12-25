@@ -211,10 +211,12 @@ def _test_ssh_relay(domain, timeout):
     # actually stalled so the cause is obvious instead of "timed out".
     budget = max(3, min(timeout, 10))
     response = b""
+    banner_ms = None
     try:
         with socket.create_connection(("127.0.0.1", PORTS["relay"]), timeout=budget) as sock:
             sock.settimeout(budget)
             request = f"CONNECT any:GET HTTP/1.1\r\nHost: {domain}\r\n\r\n".encode()
+            started = time.monotonic()
             sock.sendall(request)
             deadline = time.monotonic() + budget
             while (b"200 OK" not in response or b"SSH-2.0" not in response) and time.monotonic() < deadline:
@@ -225,6 +227,8 @@ def _test_ssh_relay(domain, timeout):
                 if not block:
                     break
                 response += block
+                if banner_ms is None and b"SSH-2.0" in response:
+                    banner_ms = round((time.monotonic() - started) * 1000)
     except OSError as exc:
         if response.startswith(b"HTTP/1.1 200"):
             return {"passed": False, "detail": "relay returned 200 OK but the SSH banner timed out — "
@@ -233,7 +237,9 @@ def _test_ssh_relay(domain, timeout):
         return {"passed": False, "detail": f"SSH relay check failed (is sshd active?): {exc}"}
     passed = response.startswith(b"HTTP/1.1 200") and b"SSH-2.0" in response
     if passed:
-        detail = "CONNECT tunnel opened (200 OK) and SSH banner received"
+        detail = f"CONNECT tunnel opened (200 OK) and SSH banner received in {banner_ms} ms"
+        if banner_ms is not None and banner_ms > 1000:
+            detail += " — banner is SLOW (>1s): tunnel apps may time out and retry; check the fast-sshd drop-in (UseDNS/GSSAPIAuthentication/MaxStartups)"
     elif response.startswith(b"HTTP/1.1 200"):
         detail = ("relay returned 200 OK but the SSH banner was slow/absent — "
                   "sshd is delaying its banner (check UseDNS/GSSAPIAuthentication: "
@@ -243,7 +249,7 @@ def _test_ssh_relay(domain, timeout):
                   "the installed relay is outdated; run `menu update`")
     else:
         detail = "relay did not return HTTP 200; verify deizzen-ssh-http is active and sshd listens on 127.0.0.1:22"
-    return {"passed": passed, "detail": detail}
+    return {"passed": passed, "detail": detail, "banner_ms": banner_ms}
 
 
 def _test_websocket(domain, path, insecure):

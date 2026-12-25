@@ -204,11 +204,27 @@ async def _handle(cr, cw, th, tp):
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except Exception:
             pass
+        # Pre-read the SSH banner before answering. Tunnel apps measure
+        # the connection from the 200 response: if the banner arrives in
+        # a later packet (or after an sshd stall), strict apps time out,
+        # report "premature close / connection lost", and retry — the
+        # intermittent 10-30s delay. Flushing 200 + banner in ONE write
+        # makes the banner visible the instant the tunnel opens. The
+        # wait is capped: a dead sshd must fail fast with 502, not hang.
+        banner = b""
+        if http and not _is_websocket_upgrade(headers):
+            try:
+                banner = await asyncio.wait_for(br.read(4096), 3.0)
+            except Exception:
+                banner = b""
+            if not banner:
+                cw.write(BAD); await cw.drain()
+                return
         if http:
             if _is_websocket_upgrade(headers):
                 cw.write(_switch_response(headers))
             else:
-                cw.write(_tunnel_response(headers))
+                cw.write(_tunnel_response(headers) + banner)
             await cw.drain()
             if extra:
                 bw.write(extra); await bw.drain()

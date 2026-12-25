@@ -823,6 +823,11 @@ def test_fast_sshd_dropin_content():
     from stack.banner import FAST_SSHD_CONTENT, FAST_SSHD_DROPIN, ensure_fast_sshd
     assert "UseDNS no" in FAST_SSHD_CONTENT
     assert "GSSAPIAuthentication no" in FAST_SSHD_CONTENT
+    # Retry storms must not throttle banners (default MaxStartups drops
+    # unauthenticated connections from 10 concurrent — the intermittent
+    # 'connection lost, then connects after a delay' loop).
+    assert "MaxStartups 30:50:100" in FAST_SSHD_CONTENT
+    assert "LoginGraceTime 30" in FAST_SSHD_CONTENT
     assert FAST_SSHD_DROPIN.name == "98-deizzen-fast-ssh.conf"
     # Must never raise, even where sshd_config.d is absent.
     result = ensure_fast_sshd()
@@ -1146,6 +1151,65 @@ def test_relay_survives_pause_and_200_first_try():
             ssh_srv.close(); relay.close()
             await ssh_srv.wait_closed(); await relay.wait_closed()
     asyncio.run(run_case())
+
+def test_relay_flushes_banner_with_200_and_fails_fast_on_hung_sshd():
+    """Intermittent HTTP Custom delay root cause: the app times out if the
+    SSH banner arrives after the 200 response (sshd stall/throttle), then
+    retries — 'connection lost, then connects'. The relay now pre-reads
+    the banner and flushes 200+banner in one write; a hung sshd gets a
+    fast 502 instead of a hang."""
+    import asyncio
+    import time as _time
+    from stack.ssh_http import _handle
+    PAYLOAD = b"CONNECT login.example:GET HTTP/1.1\r\nHost: node.example.com\r\n\r\n"
+    async def fast_ssh(reader, writer):
+        writer.write(b"SSH-2.0-OpenSSH_test\r\n"); await writer.drain()
+        try:
+            while True:
+                data = await reader.read(4096)
+                if not data: break
+        except Exception:
+            pass
+        finally:
+            writer.close()
+    async def silent_ssh(reader, writer):
+        try:
+            while True:
+                data = await reader.read(4096)
+                if not data: break
+        except Exception:
+            pass
+        finally:
+            writer.close()
+    async def run(handler):
+        ssh_srv = await asyncio.start_server(handler, "127.0.0.1", 0)
+        ssh_port = ssh_srv.sockets[0].getsockname()[1]
+        relay = await asyncio.start_server(lambda r, w: _handle(r, w, "127.0.0.1", ssh_port), "127.0.0.1", 0)
+        relay_port = relay.sockets[0].getsockname()[1]
+        try:
+            r, w = await asyncio.open_connection("127.0.0.1", relay_port)
+            started = _time.monotonic()
+            w.write(PAYLOAD); await w.drain()
+            buf = b""
+            while b"SSH-2.0" not in buf and b"502" not in buf:
+                chunk = await asyncio.wait_for(r.read(4096), 6)
+                if not chunk: break
+                buf += chunk
+            elapsed = _time.monotonic() - started
+            w.close()
+            return buf, elapsed
+        finally:
+            ssh_srv.close(); relay.close()
+            await ssh_srv.wait_closed(); await relay.wait_closed()
+    async def main():
+        buf, elapsed = await run(fast_ssh)
+        assert buf.startswith(b"HTTP/1.1 200 OK"), buf[:80]
+        assert b"SSH-2.0" in buf, buf[:80]
+        assert elapsed < 2.0, elapsed
+        buf, elapsed = await run(silent_ssh)
+        assert buf.startswith(b"HTTP/1.1 502"), buf[:80]
+        assert elapsed < 5.0, elapsed
+    asyncio.run(main())
 
 def test_header_end_crlf_and_lf():
     from stack.ssh_http import _header_end
@@ -1659,6 +1723,7 @@ def main():
     run("switch_response_no_key", test_switch_response_no_key)
     run("tunnel_response_200_for_connect_payloads", test_tunnel_response_200_for_connect_payloads)
     run("relay_survives_pause_and_200_first_try", test_relay_survives_pause_and_200_first_try)
+    run("relay_flushes_banner_with_200", test_relay_flushes_banner_with_200_and_fails_fast_on_hung_sshd)
     run("header_end_crlf_and_lf", test_header_end_crlf_and_lf)
     run("installer_prompt_fallback", test_installer_prompt_fallback)
     run("installer_dns_multi_a", test_installer_dns_accepts_matching_multi_a_record)

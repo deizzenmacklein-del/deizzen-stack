@@ -11,6 +11,12 @@ FAST_SSHD_CONTENT = (
     "# sends SSH-2.0 — VPN apps then report a premature close / retry.\n"
     "UseDNS no\n"
     "GSSAPIAuthentication no\n"
+    "# Retry storms from tunnel apps must never throttle new banners:\n"
+    "# the default MaxStartups starts randomly dropping unauthenticated\n"
+    "# connections at 10 concurrent, which turns a 1s hiccup into the\n"
+    "# 'connection lost, then connects after a long delay' loop.\n"
+    "MaxStartups 30:50:100\n"
+    "LoginGraceTime 30\n"
 )
 
 def get_message():
