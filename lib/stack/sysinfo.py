@@ -138,7 +138,9 @@ def _established_count(local_port):
     count = 0
     for line in output.splitlines():
         fields = line.split()
-        if len(fields) < 5:
+        # `ss -Htn state established` omits the state column: Recv-Q,
+        # Send-Q, Local Address:Port, Peer Address:Port.
+        if len(fields) < 4:
             continue
         # Local endpoint is the penultimate field (IPv4 or bracketed IPv6).
         if fields[-2].rsplit(":", 1)[-1] == str(local_port):

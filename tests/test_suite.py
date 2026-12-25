@@ -191,10 +191,11 @@ def test_dashboard_protocol_and_database_status_are_real():
 def test_protocol_online_counts_use_established_local_ports():
     from unittest.mock import patch
     from stack import sysinfo
-    sockets = ("ESTAB 0 0 127.0.0.1:22 198.51.100.4:51000\n"
-               "ESTAB 0 0 127.0.0.1:80 198.51.100.4:51001\n"
-               "ESTAB 0 0 127.0.0.1:10002 127.0.0.1:53000\n"
-               "ESTAB 0 0 127.0.0.1:10002 127.0.0.1:53001\n")
+    # Exact `ss -Htn state established` output: no state column.
+    sockets = ("0 0 127.0.0.1:22 198.51.100.4:51000\n"
+               "0 0 127.0.0.1:80 198.51.100.4:51001\n"
+               "0 0 127.0.0.1:10002 127.0.0.1:53000\n"
+               "0 0 127.0.0.1:10002 127.0.0.1:53001\n")
     def fake_run(cmd, default=""):
         if cmd[:3] == ["systemctl", "is-active", "ssh"] or cmd[:3] == ["systemctl", "is-active", "xray"]:
             return "active"
