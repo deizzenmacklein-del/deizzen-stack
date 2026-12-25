@@ -23,8 +23,14 @@ def _ssh_accounts(db):
 
 
 def _ssh_sessions(managed):
-    """Return managed usernames and informational unmanaged admin sessions."""
+    """Return managed usernames, per-account live connection counts, and
+    informational unmanaged admin sessions.
+
+    Phase 2 item 8: presence is a COUNT of live connections per account,
+    not a set of usernames — two devices on one account must show as 2.
+    """
     online, admin = set(), []
+    devices = {}
     who_ok = False
     rc, out, _ = _run(["who", "-u"], timeout=2)
     if rc == 0:
@@ -37,6 +43,7 @@ def _ssh_sessions(managed):
             source = parts[-1].strip("()") if parts[-1].startswith("(") else "local"
             if user in managed:
                 online.add(user)
+                devices[user] = devices.get(user, 0) + 1
             else:
                 admin.append({"user": user, "tty": tty, "source": source})
     rc, out, _ = _run(["ps", "-eo", "user:32=,pid=,tty=,args="], timeout=2)
@@ -52,7 +59,35 @@ def _ssh_sessions(managed):
             elif tty != "?":
                 admin.append({"user": user, "tty": tty, "source": "ssh"})
     return {"accounts": sorted(online), "admin_sessions": admin,
+            "devices_by_user": _devices_by_user(devices, managed, out if rc == 0 else ""),
             "available": who_ok}
+
+
+def _devices_by_user(who_counts, managed, ps_out):
+    """Live SSH connections per Linux username.
+
+    `who -u` gives one line per login (per tty/device). The ps pass gives
+    one sshd-session pid per live connection. Prefer the per-user pid
+    count when ps data is present; fall back to the who counts.
+    """
+    per_user_pids = {}
+    for line in (ps_out or "").splitlines():
+        parts = line.split(None, 3)
+        if len(parts) < 4 or not parts[3].startswith(("sshd-session:", "sshd:")):
+            continue
+        user, pid = parts[0], parts[1]
+        if user in managed:
+            try:
+                per_user_pids.setdefault(user, set()).add(int(pid))
+            except (TypeError, ValueError):
+                continue
+    out = {}
+    for user in set(who_counts) | set(per_user_pids):
+        if user in per_user_pids:
+            out[user] = max(len(per_user_pids[user]), who_counts.get(user, 0))
+        else:
+            out[user] = who_counts.get(user, 0)
+    return {u: n for u, n in out.items() if n > 0}
 
 
 def _api_address():
@@ -91,7 +126,12 @@ def _xray_online(emails):
         except (ValueError, TypeError):
             users = None
         if isinstance(users, list):
-            return {"emails": sorted({str(u).strip() for u in users if str(u).strip()}),
+            # Phase 2 item 6: current Xray returns names like
+            # "user>>>alice@vless>>>online"; strip prefix/suffix so the
+            # email matches the configured account email.
+            from .ssh_usage import normalize_xray_online_name
+            return {"emails": sorted({normalize_xray_online_name(u) for u in users
+                                       if normalize_xray_online_name(u)}),
                     "available": True, "source": "getallonlineusers"}
 
     def query(email):
@@ -121,6 +161,13 @@ def snapshot(db):
     emails = sorted(set(configured) | {f"{r['username']}@{r['protocol']}" for r in xray_accounts})
     xray = _xray_online(emails)
     xray["protocol_by_email"] = configured
+    devices_by_account = {}
+    for linux_user, count in (ssh.get("devices_by_user") or {}).items():
+        account = managed.get(linux_user)
+        if account:
+            devices_by_account[account] = devices_by_account.get(account, 0) + int(count)
     return {"ssh": ssh, "xray": xray,
+            "ssh_devices_by_account": devices_by_account,
+            "ssh_device_count": sum(devices_by_account.values()),
             "ssh_usernames": [managed[u] for u in ssh["accounts"]],
             "ssh_account_count": len(managed)}

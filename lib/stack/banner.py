@@ -17,6 +17,10 @@ FAST_SSHD_CONTENT = (
     "# 'connection lost, then connects after a long delay' loop.\n"
     "MaxStartups 30:50:100\n"
     "LoginGraceTime 30\n"
+    "# Dead connections must not linger (Phase 2 item 9): probe every\n"
+    "# 30s and drop the session after 3 unanswered probes (~90s).\n"
+    "ClientAliveInterval 30\n"
+    "ClientAliveCountMax 3\n"
 )
 
 def get_message():

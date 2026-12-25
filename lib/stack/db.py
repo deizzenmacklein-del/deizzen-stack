@@ -262,3 +262,24 @@ def _m008(conn):
         CREATE INDEX idx_protocol_usage_protocol ON protocol_usage_samples(protocol);
         CREATE INDEX idx_protocol_usage_email ON protocol_usage_samples(email);
     """)
+
+
+@_migration(9, "SSH tunnel ledger for short-lived relay connections")
+def _m009(conn):
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS ssh_tunnel_ledger (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            peer_port INTEGER NOT NULL,
+            uplink_bytes INTEGER NOT NULL DEFAULT 0,
+            downlink_bytes INTEGER NOT NULL DEFAULT 0,
+            seen_passes INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_tunnel_ledger_port
+            ON ssh_tunnel_ledger(peer_port);
+        CREATE TABLE IF NOT EXISTS ssh_tunnel_seen (
+            peer_port INTEGER PRIMARY KEY,
+            account_id INTEGER NOT NULL,
+            passes INTEGER NOT NULL DEFAULT 0,
+            FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
+        );
+    """)

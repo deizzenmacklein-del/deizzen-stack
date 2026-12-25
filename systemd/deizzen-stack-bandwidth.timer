@@ -1,10 +1,10 @@
 [Unit]
-Description=Deizzen Stack bandwidth timer (every 15 min)
+Description=Deizzen Stack bandwidth timer (superseded by deizzen-stack-usage.service)
 
 [Timer]
-OnCalendar=*:0/15
+OnCalendar=*-*-* *:*:00
 Persistent=true
-RandomizedDelaySec=90
+RandomizedDelaySec=5
 
 [Install]
 WantedBy=timers.target

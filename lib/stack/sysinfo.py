@@ -247,7 +247,11 @@ def protocols(presence=None):
     out = [
         {"name": "SSH", "status": "ACTIVE" if ssh_on else "DOWN",
          "accounts": presence["ssh_account_count"] if presence else "—",
-         "port": ssh_port(), "online": len(ssh_names) if presence else "—",
+         "port": ssh_port(),
+         # Phase 2 item 8: count live connections/devices, not usernames —
+         # two devices on one account show as 2.
+         "online": (presence.get("ssh_device_count", len(ssh_names))
+                    if presence else "—"),
          "online_accounts": ssh_names, "bandwidth": month_usage.get("ssh", 0) if presence else "—"},
     ]
     for key, label in [("trojan", "Trojan"), ("vless", "VLESS"), ("vmess", "VMess")]:

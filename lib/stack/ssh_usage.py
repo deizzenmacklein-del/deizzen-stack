@@ -1,8 +1,27 @@
-"""Best-effort SSH account traffic from sockets owned by managed Linux users.
+"""Per-tunnel SSH account traffic (Phase 2 items 4, 5, 8, 10).
 
-The SSH login transport belongs to sshd (root); per-account accounting therefore
-samples forwarded/user-owned sockets every minute. Closed sockets retain their
-last measured bytes, but bytes in the final sampling interval can be missed.
+Two exact-once sources feed ``accounts.used_bytes``:
+
+1. Live-socket deltas (covers direct SSH on port 22 and long tunnels):
+   this root collector samples ``ss`` for sockets owned by managed Linux
+   users. While a socket is alive only the *delta* since the last sample
+   is added. When a socket disappears its last total is NEVER added again
+   (item 4 — re-adding it counted the whole connection twice).
+
+2. Relay per-tunnel ledger (covers short-lived port-80 tunnels):
+   ``ssh_http.py`` counts the exact bytes it pumps for each tunnel and
+   appends one ledger row per closed tunnel, keyed by the backend
+   connection's peer port. The collector maps that port to the live
+   sshd-session socket (same peer port on the server side), resolves the
+   account, applies the bytes once, and deletes the ledger row. A tunnel
+   that opens and closes between samples is therefore still counted.
+
+Mapping a ledger row needs the socket that existed during the tunnel.
+For tunnels that are still closing the collector keeps a short-lived
+``ssh_tunnel_seen`` memory: each sample records (peer_port -> account)
+for live managed sockets, so a ledger row arriving just after close can
+still be attributed. Rows that cannot be attributed are kept for a few
+collector passes, then dropped with the row deleted (never guessed).
 """
 import re
 import subprocess
@@ -11,6 +30,18 @@ from . import bandwidth
 
 SOCKET_RE = re.compile(r'pid=(\d+),fd=(\d+)')
 BYTES_RE = re.compile(r'bytes_sent:(\d+).*?bytes_received:(\d+)')
+# A ledger row stays attributable for this many collector passes after
+# its tunnel socket was last seen alive.
+LEDGER_TTL_PASSES = 12
+
+
+def normalize_xray_online_name(name):
+    """``user>>>alice@vless>>>online`` -> ``alice@vless`` (plain names pass)."""
+    text = str(name or "").strip()
+    parts = text.split(">>>")
+    if len(parts) == 3 and parts[0] == "user" and parts[2] == "online":
+        return parts[1].strip()
+    return text
 
 
 def _ss_output():
@@ -29,6 +60,14 @@ def _uid_for_pid(pid):
     except (OSError, ValueError, IndexError):
         pass
     return None
+
+
+def _peer_port(peer):
+    """Best-effort numeric port from an ss peer field like 127.0.0.1:51234."""
+    try:
+        return int(str(peer).rsplit(":", 1)[-1].strip("[]"))
+    except (ValueError, IndexError):
+        return None
 
 
 def parse_sockets(output):
@@ -63,6 +102,58 @@ def parse_sockets(output):
     return out
 
 
+def _table_exists(db, name):
+    try:
+        return db.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (name,)).fetchone() is not None
+    except Exception:
+        return False
+
+
+def _apply_ledger(db, deltas, live_by_peer_port, socket_totals_by_port):
+    """Apply relay ledger rows exactly once; return applied (up, down).
+
+    ``socket_totals_by_port`` holds the socket totals already counted as
+    deltas for tunnels seen alive. The ledger row carries the tunnel's
+    final totals, so only the tail beyond what the socket samples already
+    counted is added — bytes are never counted twice (item 5: "once each").
+    """
+    if not _table_exists(db, "ssh_tunnel_ledger"):
+        return 0, 0
+    applied_up = applied_down = 0
+    rows = db.conn.execute(
+        "SELECT id, peer_port, uplink_bytes, downlink_bytes, seen_passes "
+        "FROM ssh_tunnel_ledger").fetchall()
+    for row_id, peer_port, up, down, seen in rows:
+        account_id = live_by_peer_port.get(peer_port)
+        if account_id is None and _table_exists(db, "ssh_tunnel_seen"):
+            seen_row = db.conn.execute(
+                "SELECT account_id FROM ssh_tunnel_seen WHERE peer_port=?",
+                (peer_port,)).fetchone()
+            if seen_row:
+                account_id = seen_row[0]
+        if account_id is not None:
+            already_up, already_down = socket_totals_by_port.get(peer_port, (0, 0))
+            tail_up = max(0, int(up or 0) - int(already_up or 0))
+            tail_down = max(0, int(down or 0) - int(already_down or 0))
+            deltas.setdefault(account_id, [0, 0])
+            deltas[account_id][0] += tail_up
+            deltas[account_id][1] += tail_down
+            applied_up += tail_up
+            applied_down += tail_down
+            db.conn.execute("DELETE FROM ssh_tunnel_ledger WHERE id=?", (row_id,))
+        elif int(seen or 0) >= LEDGER_TTL_PASSES:
+            # Never attributable (tunnel predates this collector or the
+            # socket was never seen). Drop rather than guess an account.
+            db.conn.execute("DELETE FROM ssh_tunnel_ledger WHERE id=?", (row_id,))
+        else:
+            db.conn.execute(
+                "UPDATE ssh_tunnel_ledger SET seen_passes=seen_passes+1 WHERE id=?",
+                (row_id,))
+    return applied_up, applied_down
+
+
 def collect_ssh_usage(db, output=None, uid_lookup=None):
     """Record deltas for managed UIDs; root/admin SSH traffic is never counted."""
     try:
@@ -75,14 +166,32 @@ def collect_ssh_usage(db, output=None, uid_lookup=None):
         return {"error": str(e), "updated": [], "total_uplink": 0, "total_downlink": 0}
     current = {}
     parsed = parse_sockets(output)
-    all_keys = {s["key"] for s in parsed}
+    live_by_peer_port = {}
     for socket in parsed:
-        if socket["uplink"] == 0 and socket["downlink"] == 0:
-            continue
+        # Remember every managed socket (even with 0 bytes yet) so a relay
+        # ledger row for a just-closed tunnel can be attributed by port.
         account = accounts.get(uid_lookup(socket["pid"]))
         if account:
+            port = _peer_port(socket["peer"])
+            if port is not None:
+                live_by_peer_port[port] = account["account_id"]
+        if socket["uplink"] == 0 and socket["downlink"] == 0:
+            continue
+        if account:
             current[socket["key"]] = {"account_id": account["account_id"],
-                                     **socket}
+                                      **socket}
+    if _table_exists(db, "ssh_tunnel_seen"):
+        for port, account_id in live_by_peer_port.items():
+            db.conn.execute(
+                "INSERT INTO ssh_tunnel_seen(peer_port,account_id,passes) "
+                "VALUES(?,?,0) ON CONFLICT(peer_port) DO UPDATE SET "
+                "account_id=excluded.account_id,passes=0",
+                (port, account_id))
+        db.conn.execute(
+            "UPDATE ssh_tunnel_seen SET passes=passes+1")
+        db.conn.execute(
+            "DELETE FROM ssh_tunnel_seen WHERE passes>?",
+            (LEDGER_TTL_PASSES,))
     previous = {r["socket_key"]: dict(r) for r in db.conn.execute(
         "SELECT socket_key,account_id,uplink_bytes,downlink_bytes FROM ssh_socket_samples")}
     deltas = {}
@@ -103,15 +212,36 @@ def collect_ssh_usage(db, output=None, uid_lookup=None):
             "account_id=excluded.account_id,uplink_bytes=excluded.uplink_bytes,"
             "downlink_bytes=excluded.downlink_bytes",
             (key, socket["account_id"], socket["uplink"], socket["downlink"]))
-    for key, old in previous.items():
+    for key in previous:
         if key not in current:
             db.conn.execute("DELETE FROM ssh_socket_samples WHERE socket_key=?", (key,))
-            if key in all_keys:
-                # Still present but no longer attributable to a managed account.
-                continue
-            deltas.setdefault(old["account_id"], [0, 0])
-            deltas[old["account_id"]][0] += old["uplink_bytes"]
-            deltas[old["account_id"]][1] += old["downlink_bytes"]
+            # Item 4: NEVER re-add a disappeared socket's last total. It was
+            # already counted as deltas while alive; the relay ledger covers
+            # bytes after the final sample. (10M -> 20M bug.)
+    # Socket totals already counted per peer port: live sockets use the
+    # current sample; disappeared sockets use their last stored sample.
+    socket_totals_by_port = {}
+    for socket in current.values():
+        port = _peer_port(socket["peer"])
+        if port is not None:
+            prev = socket_totals_by_port.get(port, (0, 0))
+            socket_totals_by_port[port] = (prev[0] + socket["uplink"],
+                                           prev[1] + socket["downlink"])
+    for key, old in previous.items():
+        if key in current:
+            continue
+        port = _peer_port(key.rsplit(":", 1)[-1]) if ":" in key else None
+        # socket_key ends with the peer field (host:port); take its port.
+        try:
+            port = int(key.rsplit(":", 1)[-1])
+        except (ValueError, IndexError):
+            port = None
+        if port is not None:
+            prev = socket_totals_by_port.get(port, (0, 0))
+            socket_totals_by_port[port] = (
+                max(prev[0], int(old["uplink_bytes"])),
+                max(prev[1], int(old["downlink_bytes"])))
+    _apply_ledger(db, deltas, live_by_peer_port, socket_totals_by_port)
     updated = []
     total_up = total_down = 0
     for account_id, (up, down) in deltas.items():

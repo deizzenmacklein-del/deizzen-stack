@@ -1,0 +1,10 @@
+[Unit]
+Description=Deizzen Stack SSH account usage sampler (superseded by deizzen-stack-usage.service)
+After=ssh.service
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/bin/python3 /opt/deizzen-stack/lib/stack/ssh_usage_worker.py
+StandardOutput=journal
+StandardError=journal

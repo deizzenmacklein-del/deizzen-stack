@@ -13,6 +13,45 @@ CAP = 16384
 
 log = logging.getLogger("deizzen.ssh_http")
 
+# --- Per-tunnel traffic ledger (Phase 2 item 5) -------------------------
+# The relay counts the exact bytes it pumps for every tunnel. On close it
+# appends one row to ssh_tunnel_ledger keyed by the backend connection's
+# peer port (the ephemeral port sshd sees). The root collector maps that
+# port to the account that owned the sshd-session socket and applies the
+# bytes exactly once — so tunnels that open and close between socket
+# samples are still counted, and upload/download are counted once each.
+# Ledger writes are best-effort: accounting must never break a tunnel.
+_LEDGER_DB = None
+
+def _ledger_db_path():
+    return (os.environ.get("DEIZZEN_DB_PATH")
+            or "/var/lib/deizzen-stack/deizzen.db")
+
+def _ledger_record(peer_port, uplink, downlink):
+    global _LEDGER_DB
+    if not peer_port or (not uplink and not downlink):
+        return
+    try:
+        import sqlite3
+        if _LEDGER_DB is None:
+            _LEDGER_DB = sqlite3.connect(_ledger_db_path(), timeout=5)
+            _LEDGER_DB.execute("PRAGMA journal_mode=WAL")
+        _LEDGER_DB.execute(
+            "INSERT INTO ssh_tunnel_ledger(peer_port,uplink_bytes,downlink_bytes) "
+            "VALUES(?,?,?)", (int(peer_port), int(uplink), int(downlink)))
+        _LEDGER_DB.commit()
+    except Exception:
+        pass
+
+def _backend_peer_port(bw):
+    try:
+        info = bw.get_extra_info("sockname") if bw is not None else None
+        # Our own local (ephemeral) port on the backend connection is the
+        # peer port sshd reports for its side of the same connection.
+        return int(info[1]) if info else None
+    except Exception:
+        return None
+
 def _load_payload_config():
     extra_verbs, allowed_hosts = [], []
     try:
@@ -184,13 +223,16 @@ async def _swallow_extra_block(reader, first_chunk, timeout=1.0):
         return await _swallow_extra_block(reader, rest, timeout=0.5)
     return rest or b""
 
-async def _relay(src, dst):
+async def _relay(src, dst, counter=None):
     """Copy src -> dst until EOF, then half-close dst's write side.
 
     Half-close (not full close) is essential: when the client pauses
     during SSH key exchange, the reverse direction must stay alive.
     Cancelling both directions on first EOF caused the
     'Premature connection close' failures.
+
+    When ``counter`` (a one-element list) is given, the exact bytes
+    written to ``dst`` are added to it — one direction per _relay call.
     """
     try:
         while True:
@@ -199,6 +241,8 @@ async def _relay(src, dst):
                 break
             dst.write(chunk)
             await dst.drain()
+            if counter is not None:
+                counter[0] += len(chunk)
     except (ConnectionError, asyncio.CancelledError):
         pass
     except Exception:
@@ -239,7 +283,7 @@ def _could_be_http_start(data, verbs=None):
             return True
     return len(u) < 5 and b"HTTP/".startswith(u)
 
-async def _relay_guarded(src, dst):
+async def _relay_guarded(src, dst, counter=None):
     """Client->sshd pump that swallows stray HTTP payload blocks.
 
     Chained-payload apps (HTTP Custom Payload 1) may flush their
@@ -280,6 +324,13 @@ async def _relay_guarded(src, dst):
     banner_done = False
     want = None  # bytes remaining in the current SSH packet (incl. length)
     armed = True  # False once NEWKEYS passed: raw forwarding
+
+    async def _forward(data):
+        dst.write(data)
+        await dst.drain()
+        if counter is not None:
+            counter[0] += len(data)
+
     try:
         while True:
             if armed:
@@ -296,23 +347,20 @@ async def _relay_guarded(src, dst):
             if not chunk:
                 break
             if not armed:
-                dst.write(chunk)
-                await dst.drain()
+                await _forward(chunk)
                 continue
             buf += chunk
             while buf:
                 if want is not None:
                     # Inside an SSH packet: forward verbatim.
                     take = buf[:want]
-                    dst.write(take)
-                    await dst.drain()
+                    await _forward(take)
                     buf = buf[len(take):]
                     want -= len(take)
                     if want == 0:
                         want = None
                         if not armed and buf:
-                            dst.write(buf)
-                            await dst.drain()
+                            await _forward(buf)
                             buf = b""
                     continue
                 if not banner_done:
@@ -331,12 +379,10 @@ async def _relay_guarded(src, dst):
                     if nl < 0:
                         # Banner fragment (e.g. split `SS|H-2.0-...`):
                         # forward as-is; sshd buffers partial lines.
-                        dst.write(buf)
-                        await dst.drain()
+                        await _forward(buf)
                         buf = b""
                         continue
-                    dst.write(buf[:nl + 1])
-                    await dst.drain()
+                    await _forward(buf[:nl + 1])
                     buf = buf[nl + 1:]
                     banner_done = True
                     continue
@@ -365,8 +411,7 @@ async def _relay_guarded(src, dst):
                 # handshake — after it, lengths are encrypted.
                 if plen >= 2 and len(buf) >= 6 and buf[5] == 21:
                     armed = False
-                    dst.write(buf)
-                    await dst.drain()
+                    await _forward(buf)
                     buf = b""
                     want = None
                     break
@@ -374,15 +419,12 @@ async def _relay_guarded(src, dst):
         # EOF: flush any remainder that is not a stray HTTP block.
         if buf:
             if want is not None or not armed:
-                dst.write(buf)
-                await dst.drain()
+                await _forward(buf)
             elif banner_done:
                 if not _starts_http(buf, verbs):
-                    dst.write(buf)
-                    await dst.drain()
+                    await _forward(buf)
             elif not _starts_http(buf, verbs):
-                dst.write(buf)
-                await dst.drain()
+                await _forward(buf)
     except (ConnectionError, asyncio.CancelledError):
         pass
     except Exception:
@@ -405,20 +447,23 @@ def _looks_partial_http(data):
             return True
     return b"HTTP/" in u or b"UPGRADE:" in u
 
-async def _pump(cr, cw, br, bw):
+async def _pump(cr, cw, br, bw, counters=None):
     """Run both directions independently until BOTH finish."""
-    t1 = asyncio.create_task(_relay(cr, bw))
-    t2 = asyncio.create_task(_relay(br, cw))
+    up = counters[0] if counters else None
+    down = counters[1] if counters else None
+    t1 = asyncio.create_task(_relay(cr, bw, up))
+    t2 = asyncio.create_task(_relay(br, cw, down))
     try:
         await asyncio.gather(t1, t2, return_exceptions=True)
     finally:
         for t in (t1, t2):
             if not t.done(): t.cancel()
 
-async def _pump_guarded(cr, cw, br, bw):
+async def _pump_guarded(cr, cw, br, bw, counters=None):
     """Both directions, with the client->sshd side HTTP-guarded."""
-    t1 = asyncio.create_task(_relay_guarded(cr, bw))
-    t2 = asyncio.create_task(_relay(br, cw))
+    up = counters[0] if counters else None
+    t1 = asyncio.create_task(_relay_guarded(cr, bw, up))
+    t2 = asyncio.create_task(_relay(br, cw, counters[1] if counters else None))
     try:
         await asyncio.gather(t1, t2, return_exceptions=True)
     finally:
@@ -557,13 +602,17 @@ async def _handle(cr, cw, th, tp):
             log.info("tunnel open peer=%s verb=%s handshake_ms=%d ws=%s",
                      _peer, _verb, int((_time2.monotonic() - _t0) * 1000),
                      _is_websocket_upgrade(headers) if http else False)
+        # Exact per-tunnel byte counters for the accounting ledger.
+        _counters = [[0], [0]]
+        _backend_port = _backend_peer_port(bw)
         # Non-WebSocket tunnels use the HTTP-guarded pump so a late
         # second payload block can never poison sshd, whenever it
         # arrives. WebSocket tunnels keep the plain raw pump.
         if http and not _is_websocket_upgrade(headers):
-            await _pump_guarded(cr, cw, br, bw)
+            await _pump_guarded(cr, cw, br, bw, _counters)
         else:
-            await _pump(cr, cw, br, bw)
+            await _pump(cr, cw, br, bw, _counters)
+        _ledger_record(_backend_port, _counters[0][0], _counters[1][0])
     except (ConnectionError, asyncio.CancelledError):
         pass
     except Exception:

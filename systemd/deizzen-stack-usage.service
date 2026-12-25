@@ -1,0 +1,15 @@
+[Unit]
+Description=Deizzen Stack usage collector (Xray + SSH, every 5 seconds)
+After=network.target xray.service ssh.service
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/python3 /opt/deizzen-stack/lib/stack/usage_worker.py --loop 5
+Restart=on-failure
+RestartSec=2s
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

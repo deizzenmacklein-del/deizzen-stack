@@ -62,13 +62,15 @@ def test_db_migrations():
     from stack.db import DB
     db = DB()
     versions = {r[0] for r in db.conn.execute("SELECT version FROM schema_migrations")}
-    assert {1, 2, 3, 4, 5, 6, 7, 8}.issubset(versions), f"missing: {versions}"
+    assert {1, 2, 3, 4, 5, 6, 7, 8, 9}.issubset(versions), f"missing: {versions}"
     assert db.conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ssh_socket_samples'").fetchone()
+    assert db.conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ssh_tunnel_ledger'").fetchone()
     db.close()
     db = DB()
     count = db.conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
-    assert count == 8, f"expected 8 migrations, got {count}"
+    assert count == 9, f"expected 9 migrations, got {count}"
     db.close()
 
 def test_config_validation():
@@ -462,8 +464,11 @@ def test_bandwidth_timer_is_minutely_and_menu_refresh_is_automatic():
     timer = installer.write_bandwidth_units.__code__
     assert timer  # installer function remains importable
     source = (REPO / "lib" / "stack" / "installer.py").read_text()
-    assert "Description=Deizzen Stack bandwidth timer (every minute)" in source
-    assert "OnCalendar=*-*-* *:*:00" in source
+    # Phase 2 item 10: the single 5-second usage collector replaced the
+    # minute timers (which are disabled so counters reset exactly once).
+    assert "deizzen-stack-usage.service" in source
+    assert "--loop 5" in source
+    assert "LEGACY_USAGE_UNITS" in source
     assert "refreshes automatically every 5 seconds" in Path(REPO / "lib/stack/actions.py").read_text()
     menu = (REPO / "bin" / "menu").read_text()
     assert "select.select([sys.stdin], [], [], 5)" in menu
@@ -524,14 +529,16 @@ def test_ssh_usage_socket_deltas():
             '0 0 10.0.0.5:40000 198.51.100.2:443 users:(("sshd",pid=123,fd=3))\n'
             '     cubic rtt:1 bytes_sent:1500 bytes_received:4000\n')
         result = ssh_usage.collect_ssh_usage(db, second, lambda pid: 1001)
-        # Includes the final counters of the socket that disappeared.
-        assert result["total_uplink"] == 400 and result["total_downlink"] == 800
-        assert used() == 6100
+        # Phase 2 item 4: a disappeared socket's last total is NEVER added
+        # again (it was already counted as deltas). Only the live socket's
+        # own delta counts here.
+        assert result["total_uplink"] == 300 and result["total_downlink"] == 600
+        assert used() == 5800
         reset = second.replace("bytes_sent:1500", "bytes_sent:1400").replace(
             "bytes_received:4000", "bytes_received:3900")
         result = ssh_usage.collect_ssh_usage(db, reset, lambda pid: 1001)
         assert result["total_uplink"] == 1400 and result["total_downlink"] == 3900
-        assert used() == 11400
+        assert used() == 11100
         samples = db.conn.execute("SELECT COUNT(*) FROM usage_samples WHERE account_id=?", (aid,)).fetchone()[0]
         assert samples == 3
         root_only = fixture.split("\n", 1)[0] + "\n     cubic bytes_sent:9 bytes_received:9\n"
@@ -540,6 +547,113 @@ def test_ssh_usage_socket_deltas():
         assert result["updated"] == [] and used() == before
     finally:
         db.close()
+
+def test_phase2_ssh_usage_never_double_counts_on_close():
+    from stack.db import DB
+    from stack import ssh_usage
+    db = DB()
+    try:
+        db.conn.execute("INSERT INTO accounts(username,protocol,status,created_at,expires_at) "
+                        "VALUES('p2double','ssh','active','2026-01-01',NULL)")
+        aid = db.conn.execute("SELECT id FROM accounts WHERE username='p2double'").fetchone()[0]
+        db.conn.execute("INSERT INTO ssh_account_map(account_id,linux_username,uid) VALUES(?,?,?)",
+                        (aid, "p2double", 1002))
+        db.conn.commit()
+        fixture = ('0 0 10.0.0.5:22 127.0.0.1:51234 users:(("sshd",pid=321,fd=3))\n'
+                   '     cubic rtt:1 bytes_sent:6000000 bytes_received:4000000\n')
+        ssh_usage.collect_ssh_usage(db, fixture, lambda pid: 1002)
+        used = lambda: db.conn.execute("SELECT used_bytes FROM accounts WHERE id=?", (aid,)).fetchone()[0]
+        assert used() == 10_000_000
+        ssh_usage.collect_ssh_usage(db, "", lambda pid: 1002)
+        assert used() == 10_000_000, "disappeared socket must not be added again"
+        ssh_usage.collect_ssh_usage(db, "", lambda pid: 1002)
+        assert used() == 10_000_000
+    finally:
+        db.close()
+
+def test_phase2_relay_ledger_short_tunnel_counted_once():
+    from stack.db import DB
+    from stack import ssh_usage
+    db = DB()
+    try:
+        db.conn.execute("INSERT INTO accounts(username,protocol,status,created_at,expires_at) "
+                        "VALUES('p2ledger','ssh','active','2026-01-01',NULL)")
+        aid = db.conn.execute("SELECT id FROM accounts WHERE username='p2ledger'").fetchone()[0]
+        db.conn.execute("INSERT INTO ssh_account_map(account_id,linux_username,uid) VALUES(?,?,?)",
+                        (aid, "p2ledger", 1003))
+        db.conn.commit()
+        used = lambda: db.conn.execute("SELECT used_bytes FROM accounts WHERE id=?", (aid,)).fetchone()[0]
+        # Tunnel seen alive once at 6000/4000, closes; relay ledger final 6500/4600.
+        live = ('0 0 10.0.0.5:22 127.0.0.1:51234 users:(("sshd",pid=322,fd=3))\n'
+                '     cubic rtt:1 bytes_sent:6000 bytes_received:4000\n')
+        ssh_usage.collect_ssh_usage(db, live, lambda pid: 1003)
+        assert used() == 10_000
+        db.conn.execute("INSERT INTO ssh_tunnel_ledger(peer_port,uplink_bytes,downlink_bytes) VALUES(51234,6500,4600)")
+        db.conn.commit()
+        ssh_usage.collect_ssh_usage(db, "", lambda pid: 1003)
+        assert used() == 11_100, used()  # only the 500/600 tail, once each
+        ssh_usage.collect_ssh_usage(db, "", lambda pid: 1003)
+        assert used() == 11_100
+        # A ledger row never attributable is dropped, never guessed.
+        db.conn.execute("INSERT INTO ssh_tunnel_ledger(peer_port,uplink_bytes,downlink_bytes) VALUES(51999,100000,200000)")
+        db.conn.commit()
+        for _ in range(ssh_usage.LEDGER_TTL_PASSES + 2):
+            ssh_usage.collect_ssh_usage(db, "", lambda pid: 1003)
+        assert used() == 11_100
+        assert db.conn.execute("SELECT COUNT(*) FROM ssh_tunnel_ledger").fetchone()[0] == 0
+    finally:
+        db.close()
+
+def test_phase2_xray_online_name_normalization():
+    from stack.ssh_usage import normalize_xray_online_name
+    assert normalize_xray_online_name("user>>>alice@vless>>>online") == "alice@vless"
+    assert normalize_xray_online_name("user>>>bob@trojan>>>online") == "bob@trojan"
+    assert normalize_xray_online_name("carol@vmess") == "carol@vmess"
+    assert normalize_xray_online_name("  user>>>dave@vless>>>online ") == "dave@vless"
+    assert normalize_xray_online_name("") == ""
+
+def test_phase2_ssh_devices_counted_per_connection():
+    from unittest.mock import patch
+    from stack import online
+    managed = {"alice": "alice"}
+    def fake_run(cmd, timeout=4):
+        if cmd[0] == "who":
+            return 0, ("alice pts/0 2026-12-25 10:00 (198.51.100.1)\n"
+                       "alice pts/1 2026-12-25 10:05 (198.51.100.2)\n"), ""
+        if cmd[0] == "ps":
+            return 0, ("alice 111 pts/0 sshd: alice@pts/0\n"
+                       "alice 112 pts/1 sshd-session: alice@pts/1\n"
+                       "root 113 ? sshd: root\n"), ""
+        return 1, "", ""
+    with patch.object(online, "_run", side_effect=fake_run):
+        result = online._ssh_sessions(managed)
+    assert result["accounts"] == ["alice"]
+    assert result["devices_by_user"] == {"alice": 2}, result
+
+def test_phase2_sshd_keepalive_in_dropin():
+    from stack.banner import FAST_SSHD_CONTENT
+    assert "ClientAliveInterval 30" in FAST_SSHD_CONTENT
+    assert "ClientAliveCountMax 3" in FAST_SSHD_CONTENT
+
+def test_phase2_xray_trusted_x_forwarded_for():
+    text = (REPO / "lib" / "stack" / "installer.py").read_text()
+    assert text.count("trustedXForwardedFor") >= 3
+    assert '"X-Real-IP"' in text
+    updater = (REPO / "lib" / "stack" / "updater.py").read_text()
+    assert "ensure_trusted_x_forwarded_for" in updater
+    assert "install_systemd_units" in updater
+
+def test_phase2_single_usage_collector():
+    from stack import usage_worker
+    assert callable(usage_worker.collect_once)
+    installer = (REPO / "lib" / "stack" / "installer.py").read_text()
+    assert "deizzen-stack-usage.service" in installer
+    assert "--loop 5" in installer
+    assert "LEGACY_USAGE_UNITS" in installer
+    repo_timer = (REPO / "systemd" / "deizzen-stack-bandwidth.timer").read_text()
+    assert "15 min" not in repo_timer
+    assert (REPO / "systemd" / "deizzen-stack-usage.service").is_file()
+    assert (REPO / "systemd" / "deizzen-stack-ssh-usage.timer").is_file()
 
 def test_smoke_checks_are_reachable():
     text = (REPO / "tests" / "smoke.sh").read_text()
@@ -2099,6 +2213,13 @@ def main():
     run("phase1_parse_size_bare_suffixes", test_phase1_parse_size_bare_suffixes)
     run("phase1_unit_tuple_not_string", test_phase1_unit_tuple_not_string)
     run("phase1_domain_rollback_catches_systemexit", test_phase1_domain_rollback_catches_systemexit)
+    run("phase2_no_double_count_on_close", test_phase2_ssh_usage_never_double_counts_on_close)
+    run("phase2_relay_ledger_short_tunnel", test_phase2_relay_ledger_short_tunnel_counted_once)
+    run("phase2_xray_online_names", test_phase2_xray_online_name_normalization)
+    run("phase2_ssh_devices_per_connection", test_phase2_ssh_devices_counted_per_connection)
+    run("phase2_sshd_keepalive", test_phase2_sshd_keepalive_in_dropin)
+    run("phase2_trusted_x_forwarded_for", test_phase2_xray_trusted_x_forwarded_for)
+    run("phase2_single_usage_collector", test_phase2_single_usage_collector)
     print()
     print(f"Result: {PASS} passed, {FAIL} failed")
     if FAILED:

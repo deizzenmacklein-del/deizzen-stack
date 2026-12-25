@@ -313,15 +313,18 @@ def write_xray_config(args, creds):
             {"listen": "127.0.0.1", "port": args.vless_port, "protocol": "vless",
              "settings": {"clients": [{"id": creds["vless"], "email": f"default@{args.domain}"}],
                           "decryption": "none"},
-             "streamSettings": {"network": "ws", "wsSettings": {"path": "/vless"}},
+             "streamSettings": {"network": "ws", "wsSettings": {"path": "/vless"},
+                                "sockopt": {"trustedXForwardedFor": ["X-Real-IP"]}},
              "tag": "vless-ws"},
             {"listen": "127.0.0.1", "port": args.vmess_port, "protocol": "vmess",
              "settings": {"clients": [{"id": creds["vmess"], "email": f"default@{args.domain}"}]},
-             "streamSettings": {"network": "ws", "wsSettings": {"path": "/vmess"}},
+             "streamSettings": {"network": "ws", "wsSettings": {"path": "/vmess"},
+                                "sockopt": {"trustedXForwardedFor": ["X-Real-IP"]}},
              "tag": "vmess-ws"},
             {"listen": "127.0.0.1", "port": args.trojan_port, "protocol": "trojan",
              "settings": {"clients": [{"password": creds["trojan"], "email": f"default@{args.domain}"}]},
-             "streamSettings": {"network": "ws", "wsSettings": {"path": "/trojan-ws"}},
+             "streamSettings": {"network": "ws", "wsSettings": {"path": "/trojan-ws"},
+                                "sockopt": {"trustedXForwardedFor": ["X-Real-IP"]}},
              "tag": "trojan-ws"},
             {"listen": "127.0.0.1", "port": args.xray_api_port, "protocol": "dokodemo-door",
              "settings": {"address": "127.0.0.1"}, "tag": "api"},
@@ -751,74 +754,61 @@ WantedBy=timers.target
         warn(f"expiry timer not active: {out.strip()}")
 
 
-def write_bandwidth_units():
-    """Install systemd service + timer for the bandwidth collector."""
-    svc = Path("/etc/systemd/system/deizzen-stack-bandwidth.service")
-    tmr = Path("/etc/systemd/system/deizzen-stack-bandwidth.timer")
-    svc.write_text("""[Unit]
-Description=Deizzen Stack bandwidth collector
-After=network.target xray.service
+USAGE_SERVICE_CONTENT = """[Unit]
+Description=Deizzen Stack usage collector (Xray + SSH, every 5 seconds)
+After=network.target xray.service ssh.service
 
 [Service]
-Type=oneshot
+Type=simple
 User=root
-ExecStart=/usr/bin/python3 /opt/deizzen-stack/lib/stack/bandwidth_worker.py
+ExecStart=/usr/bin/python3 /opt/deizzen-stack/lib/stack/usage_worker.py --loop 5
+Restart=on-failure
+RestartSec=2s
 StandardOutput=journal
 StandardError=journal
-""")
-    tmr.write_text("""[Unit]
-Description=Deizzen Stack bandwidth timer (every minute)
-
-[Timer]
-OnCalendar=*-*-* *:*:00
-Persistent=true
-RandomizedDelaySec=5
 
 [Install]
-WantedBy=timers.target
-""")
+WantedBy=multi-user.target
+"""
+
+# Legacy minute timers: superseded by the single usage service. They are
+# disabled (never run alongside it) so Xray counters are reset by exactly
+# one collector (Phase 2 item 10).
+LEGACY_USAGE_UNITS = (
+    "deizzen-stack-bandwidth.timer",
+    "deizzen-stack-bandwidth.service",
+    "deizzen-stack-ssh-usage.timer",
+    "deizzen-stack-ssh-usage.service",
+)
+
+
+def write_usage_units():
+    """Install the single coordinated 5-second usage collector service.
+
+    Disables the legacy bandwidth/SSH-usage minute timers first so bytes
+    can never be collected (and Xray counters reset) by two collectors.
+    """
+    for unit in LEGACY_USAGE_UNITS:
+        run(["systemctl", "disable", "--now", unit])
+    svc = Path("/etc/systemd/system/deizzen-stack-usage.service")
+    svc.write_text(USAGE_SERVICE_CONTENT)
     run(["systemctl", "daemon-reload"])
-    run(["systemctl", "enable", "--now", "deizzen-stack-bandwidth.timer"])
-    rc, out, _ = run(["systemctl", "is-active", "deizzen-stack-bandwidth.timer"])
+    run(["systemctl", "enable", "--now", "deizzen-stack-usage.service"])
+    rc, out, _ = run(["systemctl", "is-active", "deizzen-stack-usage.service"])
     if out.strip() == "active":
-        ok("bandwidth timer active (every minute)")
+        ok("usage collector active (every 5 seconds, single collector)")
     else:
-        warn(f"bandwidth timer not active: {out.strip()}")
+        warn(f"usage collector not active: {out.strip()}")
+
+
+def write_bandwidth_units():
+    """Back-compat alias: bandwidth is now part of the usage service."""
+    write_usage_units()
 
 
 def write_ssh_usage_units():
-    """Sample SSH forwarding traffic every minute (best effort)."""
-    svc = Path("/etc/systemd/system/deizzen-stack-ssh-usage.service")
-    tmr = Path("/etc/systemd/system/deizzen-stack-ssh-usage.timer")
-    svc.write_text("""[Unit]
-Description=Deizzen Stack SSH account usage sampler
-After=ssh.service
-
-[Service]
-Type=oneshot
-User=root
-ExecStart=/usr/bin/python3 /opt/deizzen-stack/lib/stack/ssh_usage_worker.py
-StandardOutput=journal
-StandardError=journal
-""")
-    tmr.write_text("""[Unit]
-Description=Deizzen Stack SSH usage timer (every minute)
-
-[Timer]
-OnCalendar=*-*-* *:*:00
-Persistent=false
-RandomizedDelaySec=5
-
-[Install]
-WantedBy=timers.target
-""")
-    run(["systemctl", "daemon-reload"])
-    run(["systemctl", "enable", "--now", "deizzen-stack-ssh-usage.timer"])
-    rc, out, _ = run(["systemctl", "is-active", "deizzen-stack-ssh-usage.timer"])
-    if out.strip() == "active":
-        ok("SSH usage timer active (every minute, best effort)")
-    else:
-        warn(f"SSH usage timer not active: {out.strip()}")
+    """Back-compat alias: SSH usage is now part of the usage service."""
+    write_usage_units()
 
 
 def verify_deployment(args):

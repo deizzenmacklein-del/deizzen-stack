@@ -10,6 +10,7 @@ are never touched), restarts the relay, and verifies the tunnel.
 """
 import argparse
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -25,6 +26,40 @@ REPO = "deizzenmacklein-del/deizzen-stack"
 OPT = Path("/opt/deizzen-stack")
 COPY_DIRS = ("lib", "bin", "tests", "docs")
 COPY_FILES = ("README.md", "LICENSE", ".gitignore")
+# Repo systemd units that `menu update` installs on existing VPSes
+# (Phase 2 item 10: updates must refresh timers/services too).
+SYSTEMD_UNITS = (
+    "deizzen-stack-usage.service",
+    "deizzen-stack-bandwidth.service",
+    "deizzen-stack-bandwidth.timer",
+    "deizzen-stack-ssh-usage.service",
+    "deizzen-stack-ssh-usage.timer",
+    "deizzen-stack-expiry.service",
+    "deizzen-stack-expiry.timer",
+)
+LEGACY_USAGE_UNITS = (
+    "deizzen-stack-bandwidth.timer",
+    "deizzen-stack-bandwidth.service",
+    "deizzen-stack-ssh-usage.timer",
+    "deizzen-stack-ssh-usage.service",
+)
+USAGE_SERVICE_CONTENT = """[Unit]
+Description=Deizzen Stack usage collector (Xray + SSH, every 5 seconds)
+After=network.target xray.service ssh.service
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/python3 /opt/deizzen-stack/lib/stack/usage_worker.py --loop 5
+Restart=on-failure
+RestartSec=2s
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+"""
+XRAY_CONFIG = Path("/usr/local/etc/xray/config.json")
 
 
 def _run(cmd, timeout=60):
@@ -33,6 +68,86 @@ def _run(cmd, timeout=60):
         return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
     except Exception as e:
         return 1, "", str(e)
+
+
+def install_systemd_units(src, opt=OPT):
+    """Install/refresh systemd units from the release (item 10).
+
+    The single usage service replaces the legacy minute timers, which
+    are disabled first so Xray counters are reset by one collector only.
+    Returns a list of detail strings; never raises.
+    """
+    details = []
+    src = Path(src)
+    for unit in LEGACY_USAGE_UNITS:
+        _run(["systemctl", "disable", "--now", unit], timeout=30)
+    dest_dir = Path("/etc/systemd/system")
+    installed = []
+    for name in SYSTEMD_UNITS:
+        source = src / "systemd" / name
+        if not source.is_file():
+            source = Path(opt) / "systemd" / name
+        if source.is_file():
+            try:
+                (dest_dir / name).write_text(source.read_text())
+                installed.append(name)
+            except OSError as e:
+                details.append(f"{name}: {e}")
+    # The usage service is authoritative even if the repo file is absent.
+    try:
+        (dest_dir / "deizzen-stack-usage.service").write_text(USAGE_SERVICE_CONTENT)
+        if "deizzen-stack-usage.service" not in installed:
+            installed.append("deizzen-stack-usage.service")
+    except OSError as e:
+        details.append(f"deizzen-stack-usage.service: {e}")
+    _run(["systemctl", "daemon-reload"], timeout=30)
+    if installed:
+        _run(["systemctl", "enable", "--now", "deizzen-stack-usage.service"], timeout=30)
+        details.append(f"systemd units refreshed ({len(installed)}), usage collector active")
+    return details
+
+
+def ensure_trusted_x_forwarded_for(config_path=XRAY_CONFIG):
+    """Add sockopt.trustedXForwardedFor to existing Xray inbounds (item 7).
+
+    Checks the installed Xray version first: the option needs a current
+    Xray. Validates with `xray -test` and rolls back on any failure.
+    Returns (changed, detail).
+    """
+    path = Path(config_path)
+    if not path.is_file():
+        return False, "xray config not found; skipped"
+    xray = "/usr/local/bin/xray" if Path("/usr/local/bin/xray").exists() else "xray"
+    rc, out, _ = _run([xray, "version"], timeout=15)
+    version_text = (out or "").strip().splitlines()[0] if out else ""
+    try:
+        original = path.read_text()
+        cfg = json.loads(original)
+    except (OSError, ValueError) as e:
+        return False, f"xray config unreadable: {e}"
+    changed = False
+    for inbound in cfg.get("inbounds", []):
+        if inbound.get("protocol") not in ("vless", "vmess", "trojan"):
+            continue
+        stream = inbound.setdefault("streamSettings", {})
+        sockopt = stream.setdefault("sockopt", {})
+        if sockopt.get("trustedXForwardedFor") != ["X-Real-IP"]:
+            sockopt["trustedXForwardedFor"] = ["X-Real-IP"]
+            changed = True
+    if not changed:
+        return False, f"trustedXForwardedFor already set ({version_text})"
+    try:
+        path.write_text(json.dumps(cfg, indent=2) + "\n")
+    except OSError as e:
+        return False, f"could not write xray config: {e}"
+    rc, _out, err = _run([xray, "-test", "-config", str(path)], timeout=30)
+    if rc != 0:
+        try:
+            path.write_text(original)
+        except OSError:
+            pass
+        return False, f"xray config invalid after patch, rolled back: {(err or '')[:200]}"
+    return True, f"trustedXForwardedFor added + validated ({version_text})"
 
 
 def download_latest(branch="main", timeout=60):
@@ -126,7 +241,14 @@ FIX_CHECKS = (
     ("📋 SSH receipt: Payload 1 + Payload 2 + SUCCESS", "account_ux.py",
      ("Payload 1", "Payload 2", "[SUCCESS] Operation completed.")),
     ("⚡ Fast SSH banner (UseDNS/GSSAPI off)", "banner.py",
-     ("98-deizzen-fast-ssh.conf", "UseDNS no")),
+     ("98-deizzen-fast-ssh.conf", "UseDNS no", "ClientAliveInterval 30",
+      "ClientAliveCountMax 3")),
+    ("📊 SSH usage counted once + relay ledger", "ssh_usage.py",
+     ("ssh_tunnel_ledger", "NEVER")),
+    ("🔁 Single 5-second usage collector", "usage_worker.py",
+     ("collect_once", "--loop")),
+    ("🌐 Xray trusted X-Real-IP", "installer.py",
+     ("trustedXForwardedFor", "X-Real-IP")),
 )
 
 
@@ -164,9 +286,12 @@ def restart_and_verify(opt=OPT):
     return True, "relay restarted and the 200 OK tunnel fix is live"
 
 
-def run_update(branch="main", opt=OPT, check_only=False, restart=True):
+def run_update(branch="main", opt=OPT, check_only=False, restart=True, src_dir=None):
     """Download + install the latest Deizzen Stack, then restart/verify."""
-    tmp, src = download_latest(branch=branch)
+    if src_dir is not None:
+        tmp, src = None, Path(src_dir)
+    else:
+        tmp, src = download_latest(branch=branch)
     try:
         if check_only:
             return {"ok": True, "updated": False, "check_only": True,
@@ -176,6 +301,17 @@ def run_update(branch="main", opt=OPT, check_only=False, restart=True):
         copy_release(src, opt=opt)
         result = {"ok": True, "updated": True, "check_only": False,
                   "detail": f"Deizzen Stack updated in {opt}"}
+        # Refresh systemd units + patch existing Xray config (items 7, 10).
+        # Best-effort on odd systems, but recorded so failures are visible.
+        try:
+            result["systemd"] = install_systemd_units(src, opt=opt)
+        except Exception as e:
+            result["systemd"] = [f"systemd refresh failed: {e}"]
+        try:
+            _changed, detail = ensure_trusted_x_forwarded_for()
+            result["xray_xff"] = detail
+        except Exception as e:
+            result["xray_xff"] = f"trustedXForwardedFor check failed: {e}"
         result["fixes"] = verify_fixes(opt=opt)
         if not all(ok for _label, ok in result["fixes"]):
             missing = ", ".join(label for label, ok in result["fixes"] if not ok)
@@ -189,7 +325,8 @@ def run_update(branch="main", opt=OPT, check_only=False, restart=True):
             result["ok"] = ok
         return result
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        if tmp is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 def dispatch(argv):

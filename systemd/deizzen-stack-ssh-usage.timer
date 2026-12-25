@@ -1,0 +1,10 @@
+[Unit]
+Description=Deizzen Stack SSH usage timer (superseded by deizzen-stack-usage.service)
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+Persistent=false
+RandomizedDelaySec=5
+
+[Install]
+WantedBy=timers.target
