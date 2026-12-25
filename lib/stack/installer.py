@@ -837,12 +837,24 @@ def verify_deployment(args):
                           ("stack.conf", stack_conf.is_file())):
         (ok if passed else fail)(f"{label} {'present' if passed else 'missing'}")
         all_ok = all_ok and passed
-    for timer in ("deizzen-stack-expiry.timer", "deizzen-stack-bandwidth.timer",
-                  "deizzen-stack-ssh-usage.timer"):
+    for timer in ("deizzen-stack-expiry.timer",):
         _, active, err = run(["systemctl", "is-active", timer])
         passed = active.strip() == "active"
         (ok if passed else fail)(f"timer {timer} {'active' if passed else 'inactive'}{'' if passed else ' — ' + (err or active).strip()}")
         all_ok = all_ok and passed
+    # Phase 2 item 10: the single 5s usage collector REPLACED the legacy
+    # bandwidth/ssh-usage minute timers (which are deliberately disabled
+    # so Xray counters are reset by exactly one collector). Verify the
+    # replacement service — and that the legacy timers stay OFF.
+    _, usage_active, _ = run(["systemctl", "is-active", "deizzen-stack-usage.service"])
+    passed = usage_active.strip() == "active"
+    (ok if passed else fail)(f"usage collector deizzen-stack-usage.service {'active' if passed else 'inactive'}")
+    all_ok = all_ok and passed
+    for legacy in LEGACY_USAGE_UNITS:
+        _, legacy_state, _ = run(["systemctl", "is-active", legacy])
+        if legacy_state.strip() == "active":
+            fail(f"legacy unit {legacy} is active (must stay disabled — single collector only)")
+            all_ok = False
     print(f"LOCAL verify: {'PASS' if all_ok else 'FAIL'}")
     external_ok = True
     for url in (f"https://{args.domain}/vless", f"http://{args.domain}/"):
@@ -1009,6 +1021,12 @@ def main():
     write_ssh_http_unit(args)
     start_ssh_http_and_verify(args)
     try:
+        # The installer runs as a loose script (not a package), so
+        # `stack` is not importable until lib/ is on sys.path. Without
+        # this the drop-in was silently skipped on fresh installs.
+        _lib = str(Path(__file__).resolve().parent.parent)
+        if _lib not in sys.path:
+            sys.path.insert(0, _lib)
         from stack.banner import ensure_fast_sshd
         fast = ensure_fast_sshd()
         if fast.get("dropin"):

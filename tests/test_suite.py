@@ -977,6 +977,22 @@ def test_phase6_speedtest_live_progress_callback():
     src = (REPO / "lib" / "stack" / "submenu_speedtest.py").read_text()
     assert "RESULT LINK" in src and "result_link" in src
 
+def test_installer_verify_and_fast_sshd_regressions():
+    text = (REPO / "lib" / "stack" / "installer.py").read_text()
+    # Fresh-install log (2026-12-25): verify demanded the retired
+    # bandwidth/ssh-usage timers be active -> false FAIL. It must
+    # check the single usage service and that legacy units stay OFF.
+    assert "deizzen-stack-usage.service" in text
+    verify = text[text.index("def verify_deployment"):]
+    verify = verify[:verify.index("def print_summary")]
+    assert "deizzen-stack-bandwidth.timer" not in verify
+    assert "deizzen-stack-ssh-usage.timer" not in verify
+    assert "legacy unit" in verify
+    # Fast-SSH drop-in was skipped with "No module named 'stack'"
+    # because the loose installer script had no lib/ on sys.path.
+    assert "sys.path.insert(0, _lib)" in text
+    assert "from stack.banner import ensure_fast_sshd" in text
+
 def test_smoke_checks_are_reachable():
     text = (REPO / "tests" / "smoke.sh").read_text()
     assert text.rfind("exit ") > text.find("bandwidth timer active")
@@ -2557,6 +2573,7 @@ def main():
     run("phase4_domain_transaction", test_phase4_domain_cert_first_and_full_rollback)
     run("phase5_server_message_unlimited_edit", test_phase5_server_message_unlimited_and_edit)
     run("phase6_speedtest_live_progress", test_phase6_speedtest_live_progress_callback)
+    run("installer_verify_fastsshd_regressions", test_installer_verify_and_fast_sshd_regressions)
     print()
     print(f"Result: {PASS} passed, {FAIL} failed")
     if FAILED:
