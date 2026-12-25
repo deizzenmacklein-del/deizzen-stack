@@ -88,7 +88,7 @@ def render_network(snap, w):
     lines.append(kv("🌊", "Download today", snap.get("download_today", "—"), w, 20, C))
     lines.append(kv("🪁", "Upload today", snap.get("upload_today", "—"), w, 20, C))
     lines.append(kv("🗓️", "Month-to-date", snap.get("monthly_total", "—"), w, 20, C))
-    lines.append(row(f"{L}Tracked VPN accounts; SSH-WS shares SSH. Periods in UTC.{R}", w))
+    lines.append(row(f"{L}Tracked VPN accounts. Periods in UTC.{R}", w))
     lines.append(kv("🔌", "Interface", snap.get("interface", "—"), w, 20, C))
     lines.append(box_bot(w))
     return lines
@@ -290,7 +290,6 @@ def render_protocols(snap, w):
                 f"{V}{pad_right(f'{icon} {name}', 12)} {col}{pad_right(st, 10)} "
                 f"{C}{pad_right(str(p.get('accounts', '—')), 7)} {C}{pad_right(str(p.get('port', '—')), 6)} "
                 f"{V}{str(p.get('online', '—')):>6} {C}{pad_right(str(bw), 11)}{R}", w))
-        lines.append(row(f"{L}🧮 Month-to-date. SSH sampled per minute; SSH-WS shares SSH.{R}", w))
     else:
         for p in prots:
             name = p.get("name", "—"); st = p.get("status", "—")

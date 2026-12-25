@@ -176,7 +176,7 @@ def collect():
         usage = usage_summary(db)
         network = {key: format_bytes(usage[key]) for key in
                    ("download_today", "upload_today", "monthly_total")}
-        network["network_scope"] = "Tracked Xray + SSH accounts; SSH-WS shares SSH"
+        network["network_scope"] = "Tracked Xray + SSH accounts"
     except Exception:
         network["network_scope"] = "Xray account usage not available"
     finally:
@@ -226,10 +226,6 @@ def protocols(presence=None):
     pin = _proto_inbounds()
     xray_on = _run(["systemctl", "is-active", "xray"]) == "active"
     ssh_on = _run(["systemctl", "is-active", "ssh"]) == "active"
-    relay_on = any(
-        _run(["systemctl", "is-active", u]) == "active"
-        for u in ("deizzen-ssh-http", "neverbandits-ssh-http")
-    )
     month_usage = {}
     db = None
     try:
@@ -252,10 +248,6 @@ def protocols(presence=None):
          "accounts": presence["ssh_account_count"] if presence else "—",
          "port": ssh_port(), "online": len(ssh_names) if presence else "—",
          "online_accounts": ssh_names, "bandwidth": month_usage.get("ssh", 0) if presence else "—"},
-        {"name": "SSH-WS", "status": "ACTIVE" if relay_on else "DOWN",
-         "accounts": presence["ssh_account_count"] if presence else "—",
-         "port": relay_port(), "online": "same" if presence else "—",
-         "online_accounts": ssh_names, "bandwidth": "same" if presence else "—"},
     ]
     for key, label in [("trojan", "Trojan"), ("vless", "VLESS"), ("vmess", "VMess")]:
         if key in pin:

@@ -935,7 +935,7 @@ def main():
     if args.skip_packages:
         warn("skipped")
     else:
-        apt_install(["nginx", "certbot", "curl", "ufw", "openssl"])
+        apt_install(["nginx", "certbot", "curl", "ufw", "openssl", "python3-pil", "speedtest-cli"])
     print()
     info("STEP 3: xray")
     if args.skip_xray:

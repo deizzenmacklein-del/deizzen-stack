@@ -238,3 +238,10 @@ def _m005(conn):
         );
         CREATE INDEX idx_speedtest_ts ON speedtest_results(ts);
     """)
+
+@_migration(7, "local speed-test reports")
+def _m007(conn):
+    conn.executescript("""
+        ALTER TABLE speedtest_results ADD COLUMN report_path TEXT;
+        ALTER TABLE speedtest_results ADD COLUMN json_path TEXT;
+    """)

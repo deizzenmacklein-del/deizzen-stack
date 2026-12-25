@@ -14,6 +14,7 @@ os.environ["DEIZZEN_DB_PATH"] = str(TEST_DIR / "test.db")
 os.environ["DEIZZEN_XRAY_CONFIG"] = str(TEST_DIR / "xray.json")
 os.environ["DEIZZEN_BACKUP_DIR"] = str(TEST_DIR / "backups")
 os.environ["DEIZZEN_CONFIG_PATH"] = str(TEST_DIR / "stack.conf")
+os.environ["DEIZZEN_SPEEDTEST_DIR"] = str(TEST_DIR / "speedtest-reports")
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
@@ -61,13 +62,13 @@ def test_db_migrations():
     from stack.db import DB
     db = DB()
     versions = {r[0] for r in db.conn.execute("SELECT version FROM schema_migrations")}
-    assert {1, 2, 3, 4, 5, 6}.issubset(versions), f"missing: {versions}"
+    assert {1, 2, 3, 4, 5, 6, 7}.issubset(versions), f"missing: {versions}"
     assert db.conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ssh_socket_samples'").fetchone()
     db.close()
     db = DB()
     count = db.conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
-    assert count == 6, f"expected 6 migrations, got {count}"
+    assert count == 7, f"expected 7 migrations, got {count}"
     db.close()
 
 def test_config_validation():
@@ -193,7 +194,7 @@ def test_dashboard_protocol_and_database_status_are_real():
         "download_today": "300 B", "upload_today": "100 B",
         "monthly_total": "430 B", "interface": "eth0"}, w=70))
     assert "Download today" in network and "Month-to-date" in network
-    assert "SSH-WS shares SSH" in network and "430 B" in network
+    assert "SSH-WS shares SSH" not in network and "430 B" in network
     for icon in ("🛰️", "🌊", "🪁", "🗓️"):
         assert icon in network
     for old in ("📥", "📤", "📊", "Xray download today"):
@@ -271,11 +272,10 @@ def test_real_online_account_presence():
              patch.object(sysinfo, "_run", return_value="active"):
             rows = {r["name"]: r for r in sysinfo.protocols()}
         assert rows["SSH"]["online"] == 1 and rows["SSH"]["accounts"] == 1
-        assert rows["SSH-WS"]["online"] == "same"
+        assert "SSH-WS" not in rows, "SSH-WS is a transport, not a duplicate protocol row"
         assert rows["Trojan"]["online"] == 1
         assert rows["VLESS"]["online"] == rows["VMess"]["online"] == 0
         assert rows["SSH"]["bandwidth"] == 500
-        assert rows["SSH-WS"]["bandwidth"] == "same"
         assert rows["Trojan"]["bandwidth"] == 1000
         assert rows["VMess"]["bandwidth"] == 0
         presence["xray"]["available"] = False
@@ -719,7 +719,7 @@ def test_speedtest_json_parse():
     assert result["ping_ms"] == 12.5
     assert result["download_mbps"] == 100.0
     assert result["upload_mbps"] == 20.0
-    assert result["result_url"] == "https://www.speedtest.net/result/123"
+    assert result["result_url"] is None, "never rely on an external screenshot URL"
     assert result["server_name"] == "Test Server"
 
 def test_speedtest_simple_parse_sample():
@@ -727,6 +727,83 @@ def test_speedtest_simple_parse_sample():
     result=_parse("Ping: 9.25 ms\nDownload: 76.40 Mbit/s\nUpload: 18.20 Mbit/s\nShare results: https://www.speedtest.net/result/456")
     assert result["ping_ms"] == 9.25 and result["download_mbps"] == 76.4
     assert result["upload_mbps"] == 18.2 and result["result_url"].endswith("/456")
+
+
+def test_speedtest_ookla_nested_json():
+    from stack.speedtest_ui import parse_json
+    result = parse_json(json.dumps({
+        "type": "result", "timestamp": "2026-12-25T05:00:00Z",
+        "ping": {"latency": 9.5, "jitter": 0.75},
+        "download": {"bandwidth": 12500000},
+        "upload": {"bandwidth": 2500000},
+        "packetLoss": 0, "isp": "Test ISP",
+        "server": {"id": 123, "name": "Real Test Server", "location": "Nairobi", "country": "Kenya"},
+        "result": {"id": "abc", "url": "https://www.speedtest.net/result/c/abc"},
+    }))
+    assert result["download_mbps"] == 100.0
+    assert result["upload_mbps"] == 20.0
+    assert result["ping_ms"] == 9.5 and result["jitter_ms"] == 0.75
+    assert result["server_name"] == "Real Test Server"
+    assert result["server_location"] == "Nairobi, Kenya"
+    assert result["result_url"] is None
+
+
+def test_speedtest_run_uses_json_not_share_and_saves_local_png():
+    from unittest.mock import patch
+    from stack import speedtest_ui as st
+    from stack.db import DB
+    fake = TEST_DIR / "fake-speedtest-cli"
+    arguments = TEST_DIR / "speedtest-argv.json"
+    fake.write_text("#!/usr/bin/env python3\n"
+                    "import json, pathlib, sys\n"
+                    f"pathlib.Path({str(arguments)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+                    "if '--version' in sys.argv:\n"
+                    "    print('speedtest-cli 2.1.3')\n"
+                    "else:\n"
+                    "    print(json.dumps({'ping': 12.5, 'download': 12500000, 'upload': 2500000,\n"
+                    "                      'server': {'name': 'Measured Test Server', 'location': 'Nairobi'},\n"
+                    "                      'share': 'https://www.speedtest.net/result/legacy'}))\n")
+    fake.chmod(0o700)
+    with patch.object(st, "_find_bin", return_value=str(fake)):
+        result = st.run_test(timeout=30)
+        rid = st.save_result(result)
+    argv = json.loads(arguments.read_text())
+    assert "--json" in argv and "--share" not in argv
+    assert "--secure" in argv and result["download_mbps"] == 100.0
+    assert result["upload_mbps"] == 20.0 and result["result_url"] is None
+    assert result["server_name"] == "Measured Test Server"
+    report = Path(result["report_path"])
+    snapshot = Path(result["json_path"])
+    assert report.exists() and snapshot.exists()
+    if result["report_format"] == "png":
+        assert report.read_bytes().startswith(b"\x89PNG")
+    else:
+        assert report.suffix == ".svg" and b"Measured Test Server" in report.read_bytes()
+    assert json.loads(snapshot.read_text())["download_mbps"] == 100.0
+    assert str(report) in st.format_result(result)
+    db = DB()
+    try:
+        row = db.conn.execute("SELECT * FROM speedtest_results WHERE id=?", (rid,)).fetchone()
+    finally:
+        db.close()
+    assert row["report_path"] == str(report) and row["json_path"] == str(snapshot)
+    assert row["result_url"] is None and row["server_name"] == "Measured Test Server"
+    history = st.history(1)[0]
+    assert history["report_path"] == str(report)
+
+
+def test_speedtest_artifact_is_unique_to_each_run():
+    from stack import speedtest_ui as st
+    first = st.save_artifacts({"download_mbps": 100.0, "upload_mbps": 20.0,
+                               "ping_ms": 12.5, "server_name": "First Test Server"})
+    first_snapshot = Path(first["json_path"]).read_text()
+    second = st.save_artifacts({"download_mbps": 250.0, "upload_mbps": 50.0,
+                                "ping_ms": 8.5, "server_name": "Second Test Server"})
+    assert first["report_path"] != second["report_path"]
+    assert Path(first["json_path"]).read_text() == first_snapshot
+    assert json.loads(first_snapshot)["download_mbps"] == 100.0
+    assert json.loads(Path(second["json_path"]).read_text())["download_mbps"] == 250.0
+
 
 def test_limits_module():
     from stack import limits as lm
@@ -1155,6 +1232,9 @@ def main():
     run("speedtest_parse", test_speedtest_parse)
     run("speedtest_json_parse", test_speedtest_json_parse)
     run("speedtest_simple_parse_sample", test_speedtest_simple_parse_sample)
+    run("speedtest_ookla_nested_json", test_speedtest_ookla_nested_json)
+    run("speedtest_run_no_share_local_png", test_speedtest_run_uses_json_not_share_and_saves_local_png)
+    run("speedtest_artifacts_unique", test_speedtest_artifact_is_unique_to_each_run)
     run("limits_module", test_limits_module)
     run("more_menu_extended", test_more_menu_extended)
     run("rate_limit_column", test_rate_limit_column)

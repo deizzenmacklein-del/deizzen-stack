@@ -89,14 +89,10 @@ def act_online(w):
         for row in rows:
             online = row.get("online", "—")
             names = row.get("online_accounts", [])
-            if online == "same":
-                lines.append(ui.row(f"  {ui.C}{row['name']:<8}{ui.R} "
-                                    f"{ui.L}same users as SSH{ui.R}", w))
-            else:
-                names_text = ", ".join(names[:4]) + ("…" if len(names) > 4 else "")
-                lines.append(ui.row(f"  {ui.C}{row['name']:<8}{ui.R} "
-                                    f"{ui.L}{online} online{ui.R}"
-                                    f"{' — ' + names_text if names else ''}", w))
+            names_text = ", ".join(names[:4]) + ("…" if len(names) > 4 else "")
+            lines.append(ui.row(f"  {ui.C}{row['name']:<8}{ui.R} "
+                                f"{ui.L}{online} online{ui.R}"
+                                f"{' — ' + names_text if names else ''}", w))
         lines.append(ui.row(f"{ui.L}Xray: active within 20s. SSH: live managed logins.{ui.R}", w))
         if not presence["xray"]["available"]:
             lines.append(ui.row(f"{ui.L}Xray presence unavailable; enable statsUserOnline.{ui.R}", w))
