@@ -48,6 +48,14 @@ Press L for More Actions (HTTP Custom, TLS, Nginx, Xray, Services, Security, Act
     menu config set DOMAIN new.example.com
     menu expiry run
 
+## Update
+
+A plain service restart only reloads the code already installed in `/opt/deizzen-stack` — it does not fetch fixes. To update a running VPS to the latest Deizzen Stack, run:
+
+    sudo menu update
+
+This downloads the latest release from GitHub, copies it into `/opt/deizzen-stack`, restarts `deizzen-ssh-http`, and verifies the SSH-HTTP tunnel. Your config (`/etc/deizzen-stack/stack.conf`), database, accounts and certificates are never touched. Use `sudo menu update --check` to only verify the latest release is reachable, or `--no-restart` to update files without restarting services. After updating, verify with `sudo menu selftest`.
+
 ## Layout
 
     install.sh, lib/stack/, bin/menu, tests/smoke.sh, systemd/, docs/

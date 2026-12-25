@@ -758,6 +758,36 @@ def test_services_has_timers():
     assert any("bandwidth.timer" in u for u in units)
     assert any("ssh-usage.timer" in u for u in units)
 
+def test_updater_copy_and_fix_detection():
+    import tempfile
+    from pathlib import Path
+    from stack.updater import copy_release, relay_has_fix
+    src = REPO
+    with tempfile.TemporaryDirectory() as td:
+        opt = Path(td) / "opt" / "deizzen-stack"
+        (opt / "lib" / "stack").mkdir(parents=True)
+        (opt / "lib" / "stack" / "ssh_http.py").write_text("# old relay\n")
+        assert relay_has_fix(opt) is False
+        copy_release(src, opt=opt)
+        assert relay_has_fix(opt) is True
+        text = (opt / "lib" / "stack" / "ssh_http.py").read_text()
+        assert "_tunnel_response" in text
+        assert (opt / "lib" / "stack" / "updater.py").is_file()
+        assert (opt / "bin" / "menu").is_file()
+
+def test_updater_rejects_bad_archive():
+    import tempfile
+    from pathlib import Path
+    from stack.updater import copy_release
+    with tempfile.TemporaryDirectory() as td:
+        bad = Path(td) / "not-deizzen"
+        bad.mkdir()
+        try:
+            copy_release(bad, opt=Path(td) / "opt")
+            raise AssertionError("copy_release should reject a non-Deizzen tree")
+        except ValueError:
+            pass
+
 
 
 
@@ -1419,6 +1449,8 @@ def main():
     run("domain_show", test_domain_show)
     run("services_module", test_services_module)
     run("services_has_timers", test_services_has_timers)
+    run("updater_copy_and_fix_detection", test_updater_copy_and_fix_detection)
+    run("updater_rejects_bad_archive", test_updater_rejects_bad_archive)
     run("speedtest_parse", test_speedtest_parse)
     run("speedtest_json_parse", test_speedtest_json_parse)
     run("speedtest_simple_parse_sample", test_speedtest_simple_parse_sample)

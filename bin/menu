@@ -64,6 +64,8 @@ Usage:
                         (create/list/info/renew/delete/expire)
   menu selftest         verify VLESS/VMess/Trojan tunnels and SSH-HTTP relay
                         (--domain D --protocol vless|vmess|trojan|all --insecure --json)
+  menu update           pull the latest Deizzen Stack, restart the SSH-HTTP
+                        relay and verify the tunnel (--check --no-restart)
   menu version          print version
   menu --help           this help
 
@@ -161,6 +163,9 @@ def main():
     elif cmd == "selftest":
         from stack.selftest import cli as selftest_cli
         return selftest_cli(args[1:])
+    elif cmd == "update":
+        from stack.updater import dispatch as update_dispatch
+        return update_dispatch(args[1:])
     elif cmd in ("vless", "vmess", "trojan"):
         from stack.cli_xray import dispatch as xray_dispatch
         return xray_dispatch(args)
