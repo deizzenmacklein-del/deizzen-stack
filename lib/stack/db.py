@@ -283,3 +283,9 @@ def _m009(conn):
             FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
         );
     """)
+
+
+@_migration(10, "SSH device limit per account")
+def _m010(conn):
+    conn.execute(
+        "ALTER TABLE accounts ADD COLUMN device_limit INTEGER NOT NULL DEFAULT 0")

@@ -130,10 +130,10 @@ def interactive():
                 run_action(key)
                 continue
         else:  # "more"
-            if c in ("22", "b", "back", "l"):
+            if c in ("21", "22", "b", "back", "l"):
                 screen = "main"; continue
             num = c.zfill(2)
-            if num.isdigit() and 13 <= int(num) <= 21:
+            if num.isdigit() and 13 <= int(num) <= 20:
                 idx = int(num) - 13
                 if 0 <= idx < len(ui.MORE_MENU) - 1:
                     key = ui.MORE_MENU[idx][3]

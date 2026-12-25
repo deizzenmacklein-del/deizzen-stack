@@ -35,7 +35,15 @@ def collect_once(db):
     except Exception as e:
         summary["ssh"] = {"error": str(e)}
     try:
-        summary["quotas"] = bandwidth.check_quotas(db)
+        # Phase 3: quota exhaustion disconnects live sessions (SSH) /
+        # disables via Xray API (no restart), device limits refuse new
+        # devices, and speed limits are re-applied from the DB so they
+        # survive reboot. This replaces the old lock-password-only path.
+        from . import account_limits
+        enforced = account_limits.enforce_all_limits(db)
+        summary["quotas"] = enforced.get("quotas", [])
+        summary["devices"] = enforced.get("devices", [])
+        summary["speed"] = enforced.get("speed", [])
     except Exception as e:
         summary["quotas"] = [{"error": str(e)}]
     return summary

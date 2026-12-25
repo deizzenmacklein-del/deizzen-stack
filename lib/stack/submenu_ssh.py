@@ -81,6 +81,8 @@ def _create():
         days = days_s or "30"
         pw = _read_password()
         quota_s = input(f"  {ui.C}Bandwidth quota (GB, lifetime; 0 = unlimited) [0]: {ui.R}").strip()
+        devices_s = input(f"  {ui.C}Device limit (0 = unlimited) [0]: {ui.R}").strip()
+        speed_s = input(f"  {ui.C}Speed per device (Mbps, 0 = unlimited, min 1) [0]: {ui.R}").strip()
         notes = input(f"  {ui.C}Notes (optional): {ui.R}").strip()
     except (KeyboardInterrupt, EOFError):
         print(); return
@@ -91,18 +93,18 @@ def _create():
     db = DB()
     try:
         info = ssh.create_ssh_account(db, username, days=days, password=pw, notes=notes)
+        # Phase 3: quota/devices/speed at creation (0/Enter = unlimited).
         quota_bytes = 0
         try:
-            quota_gb = float(quota_s) if str(quota_s).strip() else 0
-        except ValueError:
-            quota_gb = 0
-        if quota_gb and quota_gb > 0:
-            quota_bytes = int(quota_gb * (1024 ** 3))
-            try:
-                from .bandwidth import set_quota
-                set_quota(db, "ssh", username, quota_bytes)
-            except Exception:
-                quota_bytes = 0
+            from . import account_limits as al
+            lim = al.set_creation_limits(
+                db, "ssh", username,
+                quota_gb=float(quota_s) if quota_s else 0,
+                device_limit=int(devices_s) if devices_s else 0,
+                speed_mbps=float(speed_s) if speed_s else 0)
+            quota_bytes = lim["quota_bytes"]
+        except Exception as e:
+            print(f"  {ui.L}⚠ limits not applied: {e}{ui.R}")
         _clear()
         w = ui.box_w()
         info["quota_bytes"] = quota_bytes

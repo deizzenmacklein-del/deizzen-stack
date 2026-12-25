@@ -40,24 +40,97 @@ def cmd_create(args):
     db=DB()
     try:
         info=ssh.create_ssh_account(db,args.username,days=args.days,password=args.password,notes=args.notes or "")
+        # Phase 3: data quota (GB), device limit and per-device speed are
+        # set at creation (0/Enter = unlimited, speed minimum 1 Mbps).
         quota_bytes = 0
-        quota_gb = getattr(args, "quota_gb", 0) or 0
         try:
-            quota_gb = float(quota_gb)
-        except (TypeError, ValueError):
-            quota_gb = 0
-        if quota_gb and quota_gb > 0:
-            quota_bytes = int(quota_gb * (1024 ** 3))
-            try:
-                from .bandwidth import set_quota
-                set_quota(db, "ssh", args.username, quota_bytes)
-            except Exception:
-                quota_bytes = 0
+            from . import account_limits as al
+            lim = al.set_creation_limits(
+                db, "ssh", args.username,
+                quota_gb=getattr(args, "quota_gb", 0) or 0,
+                device_limit=getattr(args, "devices", 0) or 0,
+                speed_mbps=getattr(args, "speed_mbps", 0) or 0)
+            quota_bytes = lim["quota_bytes"]
+        except Exception as e:
+            print(f"  ⚠ limits not applied: {e}")
         info["quota_bytes"] = quota_bytes
         for line in _ssh_receipt(info, quota_bytes=quota_bytes): print(line)
         _copy_prompt(ssh_receipt_text(info, quota_bytes=quota_bytes), getattr(args, "copy", False)); return 0
     except Exception as e: print(f"❌ {e}"); return 1
     finally: db.close()
+
+def cmd_off(args):
+    db = DB()
+    try:
+        from . import account_limits as al
+        r = al.turn_off_ssh(db, args.username)
+        print(f"✅ {args.username} turned OFF — disconnected {r['sessions_disconnected']} session(s), internet stopped. Nothing deleted.")
+        return 0
+    except Exception as e:
+        print(f"❌ {e}"); return 1
+    finally:
+        db.close()
+
+def cmd_on(args):
+    db = DB()
+    try:
+        from . import account_limits as al
+        r = al.turn_on_ssh(db, args.username)
+        if r["on"]:
+            print(f"✅ {args.username} turned ON with the same username and password.")
+        else:
+            print(f"⚠ {args.username} stays OFF: {r.get('detail', '')}")
+        return 0
+    except Exception as e:
+        print(f"❌ {e}"); return 1
+    finally:
+        db.close()
+
+def cmd_limits(args):
+    db = DB()
+    try:
+        from . import account_limits as al
+        r = al.edit_limits(db, "ssh", args.username,
+                           quota_gb=args.quota_gb, device_limit=args.devices,
+                           speed_mbps=args.speed_mbps,
+                           add_quota_gb=args.add_quota_gb,
+                           reset_used=bool(args.reset_used))
+        print(f"✅ limits updated for {args.username}: {r['updates']}")
+        return 0
+    except Exception as e:
+        print(f"❌ {e}"); return 1
+    finally:
+        db.close()
+
+def cmd_password(args):
+    db = DB()
+    try:
+        from . import account_limits as al
+        pw = args.password
+        if not pw:
+            import getpass
+            pw = getpass.getpass("New SSH password: ")
+            if not pw:
+                print("❌ password cannot be empty"); return 1
+        al.change_ssh_password(db, args.username, pw)
+        print(f"✅ SSH password changed for {args.username}.")
+        return 0
+    except Exception as e:
+        print(f"❌ {e}"); return 1
+    finally:
+        db.close()
+
+def cmd_disconnect(args):
+    db = DB()
+    try:
+        from . import account_limits as al
+        r = al.disconnect_ssh_sessions(db, args.username)
+        print(f"✅ disconnected {r['disconnected']} session(s) of {args.username} (the account itself stays ON).")
+        return 0
+    except Exception as e:
+        print(f"❌ {e}"); return 1
+    finally:
+        db.close()
 
 def cmd_list(args):
     db = DB()
@@ -147,6 +220,8 @@ def dispatch(argv):
     pc.add_argument("--password", default=None, help="auto-generated if omitted")
     pc.add_argument("--notes", default="")
     pc.add_argument("--quota-gb", type=float, default=0, help="lifetime bandwidth quota in GB (0 = unlimited)")
+    pc.add_argument("--devices", type=int, default=0, help="SSH device limit (0 = unlimited)")
+    pc.add_argument("--speed-mbps", type=float, default=0, help="SSH speed per device in Mbps (0 = unlimited, min 1)")
     pc.add_argument("--copy", action="store_true")
     pc.set_defaults(func=cmd_create)
 
@@ -172,6 +247,32 @@ def dispatch(argv):
 
     pe = sub.add_parser("expire", help="run expiry worker now")
     pe.set_defaults(func=cmd_expire)
+
+    poff = sub.add_parser("off", help="turn off (disconnect + stop internet, nothing deleted)")
+    poff.add_argument("username")
+    poff.set_defaults(func=cmd_off)
+
+    pon = sub.add_parser("on", help="turn on with the same username/password")
+    pon.add_argument("username")
+    pon.set_defaults(func=cmd_on)
+
+    plim = sub.add_parser("limits", help="edit data/devices/speed limits")
+    plim.add_argument("username")
+    plim.add_argument("--quota-gb", type=float, default=None)
+    plim.add_argument("--add-quota-gb", type=float, default=None)
+    plim.add_argument("--devices", type=int, default=None)
+    plim.add_argument("--speed-mbps", type=float, default=None)
+    plim.add_argument("--reset-used", action="store_true")
+    plim.set_defaults(func=cmd_limits)
+
+    ppw = sub.add_parser("password", help="change SSH password")
+    ppw.add_argument("username")
+    ppw.add_argument("--password", default=None, help="new password (prompted if omitted)")
+    ppw.set_defaults(func=cmd_password)
+
+    pdc = sub.add_parser("disconnect", help="disconnect live SSH sessions")
+    pdc.add_argument("username")
+    pdc.set_defaults(func=cmd_disconnect)
 
     args = p.parse_args(argv)
     return args.func(args) or 0

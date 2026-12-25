@@ -185,8 +185,7 @@ MORE_MENU = [
     ("18", "🔒 SECURITY & ADMINISTRATION", "🔒 SECURITY", "security"),
     ("19", "📋 ACTION DIRECTORY", "📋 ACTIONS", "actions"),
     ("20", "⚡ SPEED TEST", "⚡ SPEEDTEST", "speedtest"),
-    ("21", "🚦 BANDWIDTH LIMITS", "🚦 LIMITS", "limit"),
-    ("22", "🔙 BACK TO MAIN MENU", "🔙 BACK", "back"),
+    ("21", "🔙 BACK TO MAIN MENU", "🔙 BACK", "back"),
 ]
 
 def render_protocols(snap, w):

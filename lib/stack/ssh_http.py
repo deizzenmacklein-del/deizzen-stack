@@ -52,6 +52,75 @@ def _backend_peer_port(bw):
     except Exception:
         return None
 
+# --- Per-connection speed limit (Phase 3) --------------------------------
+# Each tunnel gets its OWN token bucket, so a speed limit is per
+# device/connection and never shared between devices on the account.
+# The account is unknown at connect time (sshd authenticates later), so
+# the limit is looked up by the backend peer port -> account mapping the
+# collector maintains in ssh_tunnel_seen, refreshed from the DB. The
+# lookup is cached briefly and re-read when it changes, so edits apply
+# to live tunnels. No mapping / no limit = unlimited, exactly as before.
+_SPEED_CACHE = {"at": 0.0, "map": {}}
+
+def _speed_kbps_for_port(peer_port):
+    """rate_limit_kbps for the account owning this backend port (0 = none)."""
+    if not peer_port:
+        return 0
+    import time as _t
+    now = _t.monotonic()
+    if now - _SPEED_CACHE["at"] > 2.0:
+        fresh = {}
+        try:
+            import sqlite3
+            conn = sqlite3.connect(f"file:{_ledger_db_path()}?mode=ro", uri=True, timeout=3)
+            try:
+                for port, kbps in conn.execute(
+                        "SELECT s.peer_port, a.rate_limit_kbps FROM ssh_tunnel_seen s "
+                        "JOIN accounts a ON a.id=s.account_id "
+                        "WHERE a.protocol='ssh' AND a.rate_limit_kbps>0"):
+                    fresh[int(port)] = int(kbps or 0)
+            finally:
+                conn.close()
+        except Exception:
+            fresh = _SPEED_CACHE["map"]  # keep last known on DB hiccup
+        _SPEED_CACHE["map"] = fresh
+        _SPEED_CACHE["at"] = now
+    return _SPEED_CACHE["map"].get(int(peer_port), 0)
+
+class _TokenBucket:
+    """One bucket per tunnel direction: full limit per connection."""
+    __slots__ = ("rate", "tokens", "last", "peer_port")
+    def __init__(self, kbps=0, peer_port=None):
+        self.peer_port = peer_port
+        self.rate = kbps * 1024.0 / 8.0  # bytes per second
+        self.tokens = self.rate  # start with a 1-second burst allowance
+        import time as _t
+        self.last = _t.monotonic()
+    def _refresh(self):
+        # Account becomes known only after sshd authenticates and the
+        # collector maps the port; re-read so the limit starts applying
+        # to this live tunnel and edits take effect without reconnect.
+        if self.peer_port:
+            kbps = _speed_kbps_for_port(self.peer_port)
+            new_rate = kbps * 1024.0 / 8.0
+            if new_rate != self.rate:
+                self.rate = new_rate
+                self.tokens = min(self.tokens, self.rate) if self.rate else 0.0
+    async def take(self, n):
+        self._refresh()
+        if self.rate <= 0:
+            return
+        import time as _t
+        now = _t.monotonic()
+        self.tokens = min(self.rate, self.tokens + (now - self.last) * self.rate)
+        self.last = now
+        if n > self.tokens:
+            await asyncio.sleep((n - self.tokens) / self.rate)
+            self.tokens = 0.0
+            self.last = _t.monotonic()
+        else:
+            self.tokens -= n
+
 def _load_payload_config():
     extra_verbs, allowed_hosts = [], []
     try:
@@ -223,7 +292,7 @@ async def _swallow_extra_block(reader, first_chunk, timeout=1.0):
         return await _swallow_extra_block(reader, rest, timeout=0.5)
     return rest or b""
 
-async def _relay(src, dst, counter=None):
+async def _relay(src, dst, counter=None, limiter=None):
     """Copy src -> dst until EOF, then half-close dst's write side.
 
     Half-close (not full close) is essential: when the client pauses
@@ -233,12 +302,16 @@ async def _relay(src, dst, counter=None):
 
     When ``counter`` (a one-element list) is given, the exact bytes
     written to ``dst`` are added to it — one direction per _relay call.
+    When ``limiter`` (a _TokenBucket for THIS tunnel/direction) is
+    given, bytes are throttled to the account's per-connection speed.
     """
     try:
         while True:
             chunk = await src.read(65536)
             if not chunk:
                 break
+            if limiter is not None:
+                await limiter.take(len(chunk))
             dst.write(chunk)
             await dst.drain()
             if counter is not None:
@@ -283,7 +356,7 @@ def _could_be_http_start(data, verbs=None):
             return True
     return len(u) < 5 and b"HTTP/".startswith(u)
 
-async def _relay_guarded(src, dst, counter=None):
+async def _relay_guarded(src, dst, counter=None, limiter=None):
     """Client->sshd pump that swallows stray HTTP payload blocks.
 
     Chained-payload apps (HTTP Custom Payload 1) may flush their
@@ -326,6 +399,8 @@ async def _relay_guarded(src, dst, counter=None):
     armed = True  # False once NEWKEYS passed: raw forwarding
 
     async def _forward(data):
+        if limiter is not None and data:
+            await limiter.take(len(data))
         dst.write(data)
         await dst.drain()
         if counter is not None:
@@ -447,23 +522,29 @@ def _looks_partial_http(data):
             return True
     return b"HTTP/" in u or b"UPGRADE:" in u
 
-async def _pump(cr, cw, br, bw, counters=None):
+async def _pump(cr, cw, br, bw, counters=None, peer_port=None):
     """Run both directions independently until BOTH finish."""
     up = counters[0] if counters else None
     down = counters[1] if counters else None
-    t1 = asyncio.create_task(_relay(cr, bw, up))
-    t2 = asyncio.create_task(_relay(br, cw, down))
+    # One bucket per direction PER TUNNEL: the full account speed limit
+    # applies to this connection alone, in both directions.
+    lim_up = _TokenBucket(peer_port=peer_port)
+    lim_down = _TokenBucket(peer_port=peer_port)
+    t1 = asyncio.create_task(_relay(cr, bw, up, lim_up))
+    t2 = asyncio.create_task(_relay(br, cw, down, lim_down))
     try:
         await asyncio.gather(t1, t2, return_exceptions=True)
     finally:
         for t in (t1, t2):
             if not t.done(): t.cancel()
 
-async def _pump_guarded(cr, cw, br, bw, counters=None):
+async def _pump_guarded(cr, cw, br, bw, counters=None, peer_port=None):
     """Both directions, with the client->sshd side HTTP-guarded."""
     up = counters[0] if counters else None
-    t1 = asyncio.create_task(_relay_guarded(cr, bw, up))
-    t2 = asyncio.create_task(_relay(br, cw, counters[1] if counters else None))
+    lim_up = _TokenBucket(peer_port=peer_port)
+    lim_down = _TokenBucket(peer_port=peer_port)
+    t1 = asyncio.create_task(_relay_guarded(cr, bw, up, lim_up))
+    t2 = asyncio.create_task(_relay(br, cw, counters[1] if counters else None, lim_down))
     try:
         await asyncio.gather(t1, t2, return_exceptions=True)
     finally:
@@ -609,9 +690,9 @@ async def _handle(cr, cw, th, tp):
         # second payload block can never poison sshd, whenever it
         # arrives. WebSocket tunnels keep the plain raw pump.
         if http and not _is_websocket_upgrade(headers):
-            await _pump_guarded(cr, cw, br, bw, _counters)
+            await _pump_guarded(cr, cw, br, bw, _counters, _backend_port)
         else:
-            await _pump(cr, cw, br, bw, _counters)
+            await _pump(cr, cw, br, bw, _counters, _backend_port)
         _ledger_record(_backend_port, _counters[0][0], _counters[1][0])
     except (ConnectionError, asyncio.CancelledError):
         pass

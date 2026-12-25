@@ -62,15 +62,17 @@ def test_db_migrations():
     from stack.db import DB
     db = DB()
     versions = {r[0] for r in db.conn.execute("SELECT version FROM schema_migrations")}
-    assert {1, 2, 3, 4, 5, 6, 7, 8, 9}.issubset(versions), f"missing: {versions}"
+    assert {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}.issubset(versions), f"missing: {versions}"
     assert db.conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ssh_socket_samples'").fetchone()
     assert db.conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ssh_tunnel_ledger'").fetchone()
+    cols = {r[1] for r in db.conn.execute("PRAGMA table_info(accounts)")}
+    assert "device_limit" in cols, f"device_limit missing: {sorted(cols)}"
     db.close()
     db = DB()
     count = db.conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
-    assert count == 9, f"expected 9 migrations, got {count}"
+    assert count == 10, f"expected 10 migrations, got {count}"
     db.close()
 
 def test_config_validation():
@@ -655,6 +657,226 @@ def test_phase2_single_usage_collector():
     assert (REPO / "systemd" / "deizzen-stack-usage.service").is_file()
     assert (REPO / "systemd" / "deizzen-stack-ssh-usage.timer").is_file()
 
+def _phase3_seed_ssh(db, username, **over):
+    vals = {"status": "active", "created_at": "2026-01-01T00:00:00Z",
+            "expires_at": "2999-01-01T00:00:00Z"}
+    vals.update(over)
+    cols = ", ".join(vals)
+    ph = ", ".join("?" for _ in vals)
+    db.conn.execute(f"INSERT INTO accounts(username,protocol,{cols}) VALUES(?, 'ssh', {ph})",
+                    (username, *vals.values()))
+    aid = db.conn.execute("SELECT id FROM accounts WHERE username=?", (username,)).fetchone()[0]
+    db.conn.execute("INSERT INTO ssh_account_map(account_id,linux_username,uid) VALUES(?,?,?)",
+                    (aid, username.lower(), 1001))
+    db.conn.commit()
+    return aid
+
+def test_phase3_limit_validation():
+    from stack import account_limits as al
+    assert al.validate_speed_mbps(0) == 0
+    assert al.validate_speed_mbps("") == 0
+    assert al.validate_speed_mbps(None) == 0
+    assert al.validate_speed_mbps(1) == 1
+    assert al.validate_speed_mbps(2.5) == 2.5
+    for bad in (0.5, -1):
+        try:
+            al.validate_speed_mbps(bad); raise AssertionError(f"{bad} must fail")
+        except ValueError:
+            pass
+    assert al.validate_device_limit(0) == 0
+    assert al.validate_device_limit("") == 0
+    assert al.validate_device_limit(3) == 3
+    try:
+        al.validate_device_limit(-1); raise AssertionError("negative devices must fail")
+    except ValueError:
+        pass
+    assert al.validate_quota_gb(0) == 0
+    assert al.validate_quota_gb(1) == 1024 ** 3
+    try:
+        al.validate_quota_gb(-1); raise AssertionError("negative quota must fail")
+    except ValueError:
+        pass
+
+def test_phase3_creation_limits_persisted():
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import account_limits as al
+    db = DB()
+    try:
+        _phase3_seed_ssh(db, "limituser")
+        with patch.object(al, "apply_ssh_speed_limit", return_value={"ok": True}) as app:
+            r = al.set_creation_limits(db, "ssh", "limituser",
+                                       quota_gb=2, device_limit=3, speed_mbps=5)
+        row = db.conn.execute(
+            "SELECT quota_bytes, device_limit, rate_limit_kbps FROM accounts WHERE username='limituser'").fetchone()
+        assert row[0] == 2 * 1024 ** 3 and row[1] == 3 and row[2] == 5 * 1024, row
+        assert r["speed_applied"] == {"ok": True}
+        app.assert_called_once()
+        # 0 = unlimited on all three.
+        al.set_creation_limits(db, "ssh", "limituser", quota_gb=0, device_limit=0, speed_mbps=0)
+        row = db.conn.execute(
+            "SELECT quota_bytes, device_limit, rate_limit_kbps FROM accounts WHERE username='limituser'").fetchone()
+        assert row[0] == 0 and row[1] == 0 and row[2] == 0, row
+    finally:
+        db.close()
+
+def test_phase3_ssh_off_on_isolated():
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import account_limits as al
+    db = DB()
+    try:
+        _phase3_seed_ssh(db, "offuser")
+        _phase3_seed_ssh(db, "otheruser")
+        calls = []
+        def fake_run(cmd, timeout=15):
+            calls.append(cmd)
+            if cmd[0] == "pgrep":
+                return 0, "4242\n", ""
+            return 0, "", ""
+        with patch.object(al, "_run", side_effect=fake_run):
+            r = al.turn_off_ssh(db, "offuser")
+        assert r["sessions_disconnected"] == 1
+        assert any(c[0] == "usermod" and "-L" in c and c[-1] == "offuser" for c in calls), calls
+        assert any(c[0] == "kill" for c in calls), calls
+        assert not any("otheruser" in c for c in calls), calls
+        st = db.conn.execute("SELECT status FROM accounts WHERE username='offuser'").fetchone()[0]
+        assert st == "suspended", st
+        st2 = db.conn.execute("SELECT status FROM accounts WHERE username='otheruser'").fetchone()[0]
+        assert st2 == "active", st2
+        with patch.object(al, "_run", return_value=(0, "", "")):
+            r = al.turn_on_ssh(db, "offuser")
+        assert r["on"] is True
+        st = db.conn.execute("SELECT status FROM accounts WHERE username='offuser'").fetchone()[0]
+        assert st == "active", st
+    finally:
+        db.close()
+
+def test_phase3_turn_on_reports_expired_and_out_of_data():
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import account_limits as al
+    db = DB()
+    try:
+        _phase3_seed_ssh(db, "expuser", expires_at="2000-01-01T00:00:00Z", status="suspended")
+        _phase3_seed_ssh(db, "fulluser", quota_bytes=100, used_bytes=100, status="suspended")
+        with patch.object(al, "_run", return_value=(0, "", "")):
+            r1 = al.turn_on_ssh(db, "expuser")
+            r2 = al.turn_on_ssh(db, "fulluser")
+        assert r1["on"] is False and "expired" in r1["detail"], r1
+        assert r2["on"] is False and "out of data" in r2["detail"], r2
+    finally:
+        db.close()
+
+def test_phase3_adjust_expiry_add_and_reduce():
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import account_limits as al
+    db = DB()
+    try:
+        _phase3_seed_ssh(db, "dayuser", expires_at="2999-01-31T00:00:00Z")
+        with patch.object(al, "_run", return_value=(0, "", "")):
+            r = al.adjust_expiry(db, "ssh", "dayuser", 10)
+            assert r["expires_at"] == "2999-02-10T00:00:00Z", r
+            r = al.adjust_expiry(db, "ssh", "dayuser", -5)
+            assert r["expires_at"] == "2999-02-05T00:00:00Z", r
+    finally:
+        db.close()
+
+def test_phase3_edit_limits_and_reset():
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import account_limits as al
+    db = DB()
+    try:
+        _phase3_seed_ssh(db, "edituser", quota_bytes=1024 ** 3, used_bytes=500)
+        with patch.object(al, "apply_ssh_speed_limit", return_value={"ok": True}):
+            r = al.edit_limits(db, "ssh", "edituser", add_quota_gb=1,
+                               device_limit=2, speed_mbps=4, reset_used=True)
+        row = db.conn.execute(
+            "SELECT quota_bytes, used_bytes, device_limit, rate_limit_kbps FROM accounts WHERE username='edituser'").fetchone()
+        assert row[0] == 2 * 1024 ** 3 and row[1] == 0 and row[2] == 2 and row[3] == 4 * 1024, row
+        assert "speed" in r
+    finally:
+        db.close()
+
+def test_phase3_device_limit_kills_only_newest_excess():
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import account_limits as al
+    db = DB()
+    try:
+        _phase3_seed_ssh(db, "devuser", device_limit=2)
+        calls = []
+        def fake_run(cmd, timeout=15):
+            calls.append(cmd)
+            if cmd[0] == "pgrep":
+                return 0, "100\n101\n102\n", ""
+            return 0, "", ""
+        with patch.object(al, "_run", side_effect=fake_run):
+            r = al.enforce_ssh_device_limit(db, "devuser")
+        assert r["live"] == 3 and r["disconnected"] == 1, r
+        kills = [c for c in calls if c[0] == "kill"]
+        assert kills and kills[0][-1] == "102", kills  # newest only; existing kept
+    finally:
+        db.close()
+
+def test_phase3_quota_exhaustion_disconnects_live_ssh():
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import account_limits as al
+    db = DB()
+    try:
+        _phase3_seed_ssh(db, "quotauser", quota_bytes=100, used_bytes=150)
+        calls = []
+        def fake_run(cmd, timeout=15):
+            calls.append(cmd)
+            if cmd[0] == "pgrep":
+                return 0, "777\n", ""
+            return 0, "", ""
+        with patch.object(al, "_run", side_effect=fake_run), \
+             patch.object(al, "reapply_all_ssh_speed_limits", return_value=[]):
+            r = al.enforce_all_limits(db)
+        mine = [q for q in r["quotas"] if q.get("username") == "quotauser"]
+        assert mine and mine[0]["sessions_disconnected"] == 1, r
+        assert any(c[0] == "kill" for c in calls), calls
+        st = db.conn.execute("SELECT status FROM accounts WHERE username='quotauser'").fetchone()[0]
+        assert st == "suspended", st
+    finally:
+        db.close()
+
+def test_phase3_receipt_titles_in_copy_text():
+    from stack.account_ux import ssh_receipt_text
+    from stack.cli_xray import _receipt
+    info = {"username": "alice", "password": "secret1", "expires_at": "2999-01-01T00:00:00Z",
+            "uid": 1001, "linux_username": "alice"}
+    text = ssh_receipt_text(info)
+    assert text.splitlines()[0] == "✅ SSH ACCOUNT CREATED", text[:200]
+    rows = _receipt("vless", "bob", {"credential": "uuid-1",
+                                     "expires_at": "2999-01-01T00:00:00Z"}, "vless://link")
+    plain = "\n".join(rows)
+    assert "✅ VLESS ACCOUNT CREATED" in plain, plain
+
+def test_phase3_relay_token_bucket_per_connection():
+    import asyncio as _aio
+    from stack import ssh_http
+    async def _scenario():
+        # 1 Mbps bucket: 128 KiB/s. Taking 256 KiB must wait ~1s (after
+        # the initial 1s burst allowance is spent).
+        import time as _t
+        b = ssh_http._TokenBucket(kbps=1024)
+        await b.take(128 * 1024)  # spend the burst allowance
+        t0 = _t.monotonic()
+        await b.take(128 * 1024)
+        return _t.monotonic() - t0
+    waited = _aio.run(_scenario())
+    assert waited >= 0.7, waited
+    # Unlimited bucket never waits.
+    async def _unlimited():
+        b = ssh_http._TokenBucket(kbps=0)
+        await b.take(10 * 1024 * 1024)
+    _aio.run(_unlimited())
+
 def test_smoke_checks_are_reachable():
     text = (REPO / "tests" / "smoke.sh").read_text()
     assert text.rfind("exit ") > text.find("bandwidth timer active")
@@ -1150,9 +1372,11 @@ def test_more_menu_extended():
     from stack import ui
     keys = [m[3] for m in ui.MORE_MENU]
     assert "speedtest" in keys
-    assert "limit" in keys
+    # Phase 3: limits live in account creation/edit now; menu 21 as a
+    # separate screen is removed (the `menu limit` CLI still exists).
+    assert "limit" not in keys
     assert ui.MORE_MENU[-1][3] == "back"
-    assert ui.MORE_MENU[-1][0] == "22"
+    assert ui.MORE_MENU[-1][0] == "21"
 
 def test_rate_limit_column():
     from stack.db import DB
@@ -2220,6 +2444,16 @@ def main():
     run("phase2_sshd_keepalive", test_phase2_sshd_keepalive_in_dropin)
     run("phase2_trusted_x_forwarded_for", test_phase2_xray_trusted_x_forwarded_for)
     run("phase2_single_usage_collector", test_phase2_single_usage_collector)
+    run("phase3_limit_validation", test_phase3_limit_validation)
+    run("phase3_creation_limits_persisted", test_phase3_creation_limits_persisted)
+    run("phase3_ssh_off_on_isolated", test_phase3_ssh_off_on_isolated)
+    run("phase3_turn_on_reports", test_phase3_turn_on_reports_expired_and_out_of_data)
+    run("phase3_adjust_expiry", test_phase3_adjust_expiry_add_and_reduce)
+    run("phase3_edit_limits_reset", test_phase3_edit_limits_and_reset)
+    run("phase3_device_limit", test_phase3_device_limit_kills_only_newest_excess)
+    run("phase3_quota_disconnects", test_phase3_quota_exhaustion_disconnects_live_ssh)
+    run("phase3_receipt_titles", test_phase3_receipt_titles_in_copy_text)
+    run("phase3_relay_token_bucket", test_phase3_relay_token_bucket_per_connection)
     print()
     print(f"Result: {PASS} passed, {FAIL} failed")
     if FAILED:

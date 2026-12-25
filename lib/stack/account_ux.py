@@ -34,10 +34,12 @@ def expiry_details(expires_at):
     return exp_date.isoformat(), max(0, (exp_date - date.today()).days)
 
 
-def boxed_receipt(title, fields, width=None, link=None):
+def boxed_receipt(title, fields, width=None, link=None, title_line=None):
     width = width or ui.box_w()
     inner = max(20, width - 4)
     lines = [ui.box_top(width), ui.row(f"{ui.H}{title}{ui.R}", width), ui.divider(width)]
+    if title_line:
+        lines.append(ui.row(f"{ui.G}{title_line}{ui.R}", width))
     for key, value in fields:
         lines.append(ui.kv("•", key, str(value), width, max(12, len(key)), ui.V))
     if link is not None:
@@ -114,7 +116,7 @@ def ssh_receipt_fields(info, cfg=None, quota_bytes=None):
 def ssh_receipt_text(info, cfg=None, quota_bytes=None):
     """Plain-text (ANSI-free) version of the standard SSH receipt, for copy/print."""
     fields = ssh_receipt_fields(info, cfg=cfg, quota_bytes=quota_bytes)
-    lines = []
+    lines = ["✅ SSH ACCOUNT CREATED"]
     for icon, key, value in fields:
         if key.startswith("Payload"):
             lines.append(f"{key} :")
@@ -132,7 +134,7 @@ def ssh_receipt_lines(info, cfg=None, quota_bytes=None, width=None):
     """Boxed terminal lines for the standard SSH receipt (menu + CLI)."""
     width = width or ui.box_w()
     fields = ssh_receipt_fields(info, cfg=cfg, quota_bytes=quota_bytes)
-    lines = [ui.box_top(width), ui.row(f"{ui.H}🚀 DEIZZEN STACK  ┃ 🔐 SSH ACCOUNT{ui.R}", width), ui.divider(width)]
+    lines = [ui.box_top(width), ui.row(f"{ui.H}🚀 DEIZZEN STACK  ┃ 🔐 SSH ACCOUNT{ui.R}", width), ui.divider(width), ui.row(f"{ui.G}✅ SSH ACCOUNT CREATED{ui.R}", width)]
     inner = max(20, width - 4)
 
     def _wrap(text, color):

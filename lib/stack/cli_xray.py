@@ -117,6 +117,7 @@ def dispatch(argv):
         p = argparse.ArgumentParser(prog=f"menu {proto} create")
         p.add_argument("username")
         p.add_argument("--days", default="30")
+        p.add_argument("--quota-gb", type=float, default=0, help="lifetime bandwidth quota in GB (0 = unlimited)")
         p.add_argument("--notes", default="")
         p.add_argument("--copy", action="store_true")
         return _do_create(proto, p.parse_args(rest))
@@ -141,10 +142,68 @@ def dispatch(argv):
         return _do_delete(proto, p.parse_args(rest))
     if subcmd == "expire":
         return _do_expire()
+    if subcmd in ("off", "on"):
+        p = argparse.ArgumentParser(prog=f"menu {proto} {subcmd}")
+        p.add_argument("username")
+        return _do_onoff(proto, p.parse_args(rest), enabled=(subcmd == "on"))
+    if subcmd == "limits":
+        p = argparse.ArgumentParser(prog=f"menu {proto} limits")
+        p.add_argument("username")
+        p.add_argument("--quota-gb", type=float, default=None)
+        p.add_argument("--add-quota-gb", type=float, default=None)
+        p.add_argument("--reset-used", action="store_true")
+        return _do_limits(proto, p.parse_args(rest))
+    if subcmd == "adjust-days":
+        p = argparse.ArgumentParser(prog=f"menu {proto} adjust-days")
+        p.add_argument("username")
+        p.add_argument("--add-days", type=int, required=True,
+                       help="positive adds days, negative reduces days")
+        return _do_adjust_days(proto, p.parse_args(rest))
     print(f"❌ unknown subcommand: {subcmd}")
     return 1
 
 # --- Phase 2d.1: share-link-aware overrides ---
+
+def _do_onoff(proto, a, enabled):
+    db = DB()
+    try:
+        from . import account_limits as al
+        r = al.set_xray_account_enabled(db, proto, a.username, enabled)
+        state = "ON" if enabled else "OFF"
+        print(f"✅ {a.username} ({proto}) turned {state} (Xray API, no restart).")
+        if not r.get("api_ok"):
+            print(f"  ⚠ API note: {r.get('api_detail')}")
+        return 0
+    except Exception as e:
+        print(f"❌ {e}"); return 1
+    finally:
+        db.close()
+
+def _do_limits(proto, a):
+    db = DB()
+    try:
+        from . import account_limits as al
+        r = al.edit_limits(db, proto, a.username, quota_gb=a.quota_gb,
+                           add_quota_gb=a.add_quota_gb,
+                           reset_used=bool(a.reset_used))
+        print(f"✅ limits updated for {a.username} ({proto}): {r['updates']}")
+        return 0
+    except Exception as e:
+        print(f"❌ {e}"); return 1
+    finally:
+        db.close()
+
+def _do_adjust_days(proto, a):
+    db = DB()
+    try:
+        from . import account_limits as al
+        r = al.adjust_expiry(db, proto, a.username, a.add_days)
+        print(f"✅ {a.username} ({proto}) now expires {r['expires_at']} (status {r['status']}).")
+        return 0
+    except Exception as e:
+        print(f"❌ {e}"); return 1
+    finally:
+        db.close()
 
 def _receipt(proto, name, info, link):
     from . import state
@@ -154,7 +213,7 @@ def _receipt(proto, name, info, link):
     port=cfg.get("TLS_PORT", "443")
     path = "/trojan-ws" if proto == "trojan" else f"/{proto}"
     fields=[("Username",name),("Protocol",proto),("Credential/UUID/password",info.get("credential") or "—"),("Xray ID",f"{name}@{proto}"),("Expires",f"{exp} ({left} days)"),("Server",host),("Port",port),("Path",path),("Transport","ws"),("TLS","tls")]
-    return boxed_receipt(f"🚀 DEIZZEN STACK  ┃ {proto.upper()} ACCOUNT RECEIPT",fields,link=link)
+    return boxed_receipt(f"🚀 DEIZZEN STACK  ┃ {proto.upper()} ACCOUNT RECEIPT",fields,link=link,title_line=f"✅ {proto.upper()} ACCOUNT CREATED")
 
 def _copy_prompt(text, enabled=False):
     if enabled:
@@ -172,6 +231,12 @@ def _do_create(proto,a):
     db=DB()
     try:
         info=xray.create_xray_account(db,proto,a.username,days=a.days,notes=a.notes or "")
+        try:
+            from . import account_limits as al
+            al.set_creation_limits(db, proto, a.username,
+                                   quota_gb=getattr(a, "quota_gb", 0) or 0)
+        except Exception as e:
+            print(f"  ⚠ limits not applied: {e}")
         link=xray.share_link(proto,a.username,info["credential"])
         lines=_receipt(proto,a.username,info,link)
         for line in lines: print(line)
