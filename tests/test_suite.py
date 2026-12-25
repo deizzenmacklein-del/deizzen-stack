@@ -702,10 +702,16 @@ def test_selftest_protocol_configs():
     vless = selftest._protocol_config("vless", "vpn.example.test", "uuid-v", "default@vpn.example.test", 10808, False)
     vmess = selftest._protocol_config("vmess", "vpn.example.test", "uuid-m", "default@vpn.example.test", 10809, False)
     trojan = selftest._protocol_config("trojan", "vpn.example.test", "secret-t", "default@vpn.example.test", 10810, True)
-    assert vless["outbounds"][0]["settings"]["vnext"][0]["users"][0]["encryption"] == "none"
-    assert vless["outbounds"][0]["settings"]["vnext"][0]["users"][0]["flow"] == ""
-    assert vmess["outbounds"][0]["settings"]["vnext"][0]["users"][0]["alterId"] == 0
-    assert trojan["outbounds"][0]["settings"]["servers"][0]["password"] == "secret-t"
+    assert vless["outbounds"][0]["settings"]["id"] == "uuid-v"
+    assert vless["outbounds"][0]["settings"]["encryption"] == "none"
+    assert vless["outbounds"][0]["settings"]["flow"] == ""
+    assert vmess["outbounds"][0]["settings"]["id"] == "uuid-m"
+    assert vmess["outbounds"][0]["settings"]["security"] == "auto"
+    assert trojan["outbounds"][0]["settings"]["password"] == "secret-t"
+    for cfg in (vless, vmess, trojan):
+        settings = cfg["outbounds"][0]["settings"]
+        assert settings["address"] == "127.0.0.1" and settings["port"] == 443
+        assert "vnext" not in settings and "servers" not in settings
     stream = trojan["outbounds"][0]["streamSettings"]
     assert stream["wsSettings"]["path"] == "/trojan-ws"
     assert stream["wsSettings"]["headers"]["Host"] == "vpn.example.test"

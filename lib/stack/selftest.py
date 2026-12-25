@@ -88,16 +88,14 @@ def _port_open(port, host="127.0.0.1", timeout=1):
 
 def _protocol_config(proto, domain, credential, email, local_port, insecure):
     if proto == "vless":
-        user = {"id": credential, "encryption": "none", "flow": "", "email": email}
+        settings = {"address": "127.0.0.1", "port": 443, "id": credential,
+                    "encryption": "none", "flow": "", "email": email}
     elif proto == "vmess":
-        user = {"id": credential, "alterId": 0, "security": "auto", "email": email}
+        settings = {"address": "127.0.0.1", "port": 443, "id": credential,
+                    "security": "auto", "email": email}
     else:
-        user = {"password": credential, "email": email}
-    if proto == "trojan":
-        settings = {"servers": [{"address": "127.0.0.1", "port": 443,
-                                 "password": credential}]}
-    else:
-        settings = {"vnext": [{"address": "127.0.0.1", "port": 443, "users": [user]}]}
+        settings = {"address": "127.0.0.1", "port": 443,
+                    "password": credential, "email": email}
     outbound = {"protocol": proto, "settings": settings,
                 "streamSettings": {"network": "ws", "security": "tls",
                     "tlsSettings": {"serverName": domain, "allowInsecure": bool(insecure)},
