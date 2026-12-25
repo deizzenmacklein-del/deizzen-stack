@@ -390,7 +390,7 @@ def act_http_custom(w):
     host = conf.get("DOMAIN") or "<your-host>"
 
     active_unit = None
-    for unit in ("deizzen-stack-bridge"):
+    for unit in ("deizzen-stack-bridge",):
         rc, out, _ = _run(["systemctl", "is-active", unit])
         if out.strip() == "active":
             active_unit = unit
@@ -428,7 +428,7 @@ def act_http_custom(w):
     host = conf.get("DOMAIN") or "<your-host>"
 
     active_unit = None
-    for unit in ("deizzen-stack-relay"):
+    for unit in ("deizzen-stack-relay",):
         rc, out, _ = _run(["systemctl", "is-active", unit])
         if out.strip() == "active":
             active_unit = unit
@@ -503,7 +503,7 @@ def act_http_custom(w):
     host = conf.get("DOMAIN") or "<your-host>"
 
     active_unit = None
-    for unit in ("deizzen-ssh-http"):
+    for unit in ("deizzen-ssh-http",):
         rc, out, _ = _run(["systemctl", "is-active", unit])
         if out.strip() == "active":
             active_unit = unit
@@ -910,7 +910,7 @@ def act_http_custom(w):
         ws_port, host, cfg = "80", "<your-host>", {}
 
     active_unit = None
-    for unit in ("deizzen-ssh-http"):
+    for unit in ("deizzen-ssh-http",):
         rc, out, _ = _run(["systemctl", "is-active", unit])
         if out.strip() == "active":
             active_unit = unit

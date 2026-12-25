@@ -94,7 +94,11 @@ def _cmd_set(a):
             if rc != 0:
                 raise RuntimeError(f"nginx reload failed: {err}")
             print(f"  ✅ nginx site validated and reloaded for {new}")
-        except Exception as e:
+        except (Exception, SystemExit) as e:
+            # write_nginx_conf() calls sys.exit(1) on validation failure,
+            # which raises SystemExit — NOT an Exception subclass. Without
+            # catching it here the rollback below never ran and the saved
+            # DOMAIN + half-written Nginx site were left broken.
             state.save(original)
             try:
                 if prior_site is None:

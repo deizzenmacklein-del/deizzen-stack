@@ -1971,6 +1971,47 @@ def test_ssh_receipt_template_dynamic():
         assert "Copied to your clipboard" in buf.getvalue(), mod.__name__
 
 
+def test_phase1_parse_size_bare_suffixes():
+    # Phase 1 bug 3: screens suggest 10G / 500M but parse_size only
+    # accepted GB/MB forms, rejecting bare K/M/G/T/P suffixes.
+    from stack.bandwidth import parse_size
+    assert parse_size("10G") == 10 * 1024**3
+    assert parse_size("500M") == 500 * 1024**2
+    assert parse_size("1K") == 1024
+    assert parse_size("2T") == 2 * 1024**4
+    assert parse_size("3P") == 3 * 1024**5
+    # Existing forms must keep working.
+    assert parse_size("10GB") == 10 * 1024**3
+    assert parse_size("500MB") == 500 * 1024**2
+    assert parse_size("2TiB") == 2 * 1024**4
+    assert parse_size("1024") == 1024
+
+
+def test_phase1_unit_tuple_not_string():
+    # Phase 1 bug 2: `for unit in ("deizzen-ssh-http")` iterates single
+    # characters, so Menu 13 always reported the relay inactive.
+    # Guard the source so the string form can never return.
+    import pathlib
+    src = pathlib.Path(__file__).resolve().parent.parent / "lib" / "stack" / "actions.py"
+    text = src.read_text()
+    for bad in ('for unit in ("deizzen-ssh-http"):',
+                'for unit in ("deizzen-stack-bridge"):',
+                'for unit in ("deizzen-stack-relay"):'):
+        assert bad not in text, f"string-iteration bug still present: {bad}"
+    assert 'for unit in ("deizzen-ssh-http",):' in text
+
+
+def test_phase1_domain_rollback_catches_systemexit():
+    # Phase 1 bug 1: installer.write_nginx_conf calls sys.exit(1) on
+    # nginx validation failure. SystemExit is not an Exception, so the
+    # domain_ui rollback (except Exception) never ran, leaving the new
+    # DOMAIN saved with a broken Nginx site. The handler must catch it.
+    import pathlib
+    src = pathlib.Path(__file__).resolve().parent.parent / "lib" / "stack" / "domain_ui.py"
+    text = src.read_text()
+    assert "except (Exception, SystemExit)" in text, "rollback must catch SystemExit"
+
+
 def main():
     print(f"Test dir: {TEST_DIR}")
     print()
@@ -2055,6 +2096,9 @@ def main():
     run("selftest_relay_banner_timeout_reported", test_selftest_relay_banner_timeout_is_reported_not_raised)
     run("installer_self_signed_mode", test_installer_self_signed_mode_without_email)
     run("selfsigned_nginx_server_name", test_selfsigned_nginx_server_name)
+    run("phase1_parse_size_bare_suffixes", test_phase1_parse_size_bare_suffixes)
+    run("phase1_unit_tuple_not_string", test_phase1_unit_tuple_not_string)
+    run("phase1_domain_rollback_catches_systemexit", test_phase1_domain_rollback_catches_systemexit)
     print()
     print(f"Result: {PASS} passed, {FAIL} failed")
     if FAILED:
