@@ -163,24 +163,35 @@ def render_protocols(snap, w):
     inner = w - 2
     prots = snap.get("protocols", [])
     if inner >= 52:
-        # Proportional columns: spread the table across the FULL box width
-        # (instead of a fixed ~58-char block hugging the left edge), with a
-        # clear gap between Online and Bandwidth so they never collide.
+        # Proportional columns spread across the FULL box width. The bug this
+        # layout fixes: Online numbers were right-aligned, so a short value
+        # like "0" sat flush at the column edge, only `gap` spaces from
+        # Bandwidth, and read as one merged field ("0  1.5 GiB"). Instead:
+        # Online gets a wider column and its values are CENTERED under the
+        # header, and Bandwidth is set off by a "│" separator with padding
+        # on both sides — so the two columns can never visually merge.
         gap = 2
-        avail = inner - gap * 5
+        sep = f" {D}│{R} "
+        avail = inner - gap * 4 - vlen(sep)
         # Shares of `avail` that always sum to exactly avail (no minimum can
         # overflow the box at narrower widths); Bandwidth takes the remainder.
-        widths = [avail * 20 // 100, avail * 14 // 100, avail * 15 // 100,
-                  avail * 10 // 100, avail * 13 // 100]
+        widths = [avail * 19 // 100, avail * 13 // 100, avail * 14 // 100,
+                  avail * 10 // 100, avail * 16 // 100]
         widths.append(avail - sum(widths))
+        def _center(text, width):
+            text = fit(str(text), width)
+            total = max(0, width - vlen(text))
+            left = total // 2
+            return " " * left + text + " " * (total - left)
         def _cells(vals, color):
             parts = []
             for i, val in enumerate(vals):
-                text = fit(str(val), widths[i])
-                if i == 4:  # Online: right-align numbers under the header
-                    text = text.rjust(widths[i])
-                parts.append(f"{color}{pad_right(text, widths[i])}{R}")
-            return (" " * gap).join(parts)
+                if i == 4:  # Online: centered under its header
+                    parts.append(f"{color}{_center(val, widths[i])}{R}")
+                else:
+                    parts.append(f"{color}{pad_right(fit(str(val), widths[i]), widths[i])}{R}")
+            joined = (" " * gap).join(parts[:5])
+            return joined + sep + parts[5]
         lines.append(row(_cells(["Protocol", "Status", "Accounts", "Port", "Online", "Bandwidth"], H), w))
         lines.append(row(f"{D}{'━'*inner}{R}", w))
         for p in prots:

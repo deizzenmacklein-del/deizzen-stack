@@ -212,10 +212,34 @@ def test_dashboard_protocol_table_spacing():
         plain = _re.sub(r"\033\[[0-9;]*m", "", "\n".join(ui.render_protocols(snap, width)))
         # Bandwidth values are never truncated and Online never touches them.
         assert "234.5 GB" in plain, (width, plain)
-        assert "45  234.5 GB" in plain, (width, plain)
         assert "1000" in plain
         for line in plain.splitlines():
             assert ui.vlen(line) <= width + 2, (width, line)
+
+    # Regression (user's VPS, width 88): a short Online value ("0") must
+    # never sit flush against Bandwidth. It is centered under the header
+    # and separated from Bandwidth by "│" with clear space on both sides.
+    user_snap = {"protocols": [
+        {"name": "SSH", "status": "ACTIVE", "accounts": 4, "port": 22, "online": 0, "bandwidth": "1.5 GiB"},
+        {"name": "Trojan", "status": "ACTIVE", "accounts": 3, "port": 10003, "online": 0, "bandwidth": "1.1 GiB"},
+        {"name": "VLESS", "status": "ACTIVE", "accounts": 1, "port": 10001, "online": 0, "bandwidth": "0 B"},
+        {"name": "VMess", "status": "ACTIVE", "accounts": 3, "port": 10002, "online": 0, "bandwidth": "0 B"},
+    ]}
+    for width in (96, 90, 88, 80, 64, 56):
+        plain_lines = [_re.sub(r"\033\[[0-9;]*m", "", line)
+                       for line in ui.render_protocols(user_snap, width)]
+        header = next(line for line in plain_lines if "Online" in line)
+        assert "│" in header and "Bandwidth" in header, (width, header)
+        assert header.index("Bandwidth") > header.index("│"), (width, header)
+        for line in plain_lines:
+            if "GiB" not in line and "0 B" not in line:
+                continue
+            assert "│" in line, (width, line)
+            before_sep, after_sep = line.split("│", 1)
+            # At least 3 clear spaces between the Online value and "│".
+            assert len(before_sep) - len(before_sep.rstrip()) >= 3, (width, line)
+            assert after_sep.startswith(" "), (width, line)
+            assert "0  1.5 GiB" not in line and "0  1.1 GiB" not in line, (width, line)
 
 def test_real_online_account_presence():
     from unittest.mock import patch
