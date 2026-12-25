@@ -1130,6 +1130,7 @@ def test_relay_survives_pause_and_200_first_try():
         ssh_port = ssh_srv.sockets[0].getsockname()[1]
         relay = await asyncio.start_server(lambda r, w: _handle(r, w, "127.0.0.1", ssh_port), "127.0.0.1", 0)
         relay_port = relay.sockets[0].getsockname()[1]
+        w = None
         try:
             r, w = await asyncio.open_connection("127.0.0.1", relay_port)
             w.write(b"CONNECT login.example:GET HTTP/1.1\r\nHost: node.example.com\r\n\r\n")
@@ -1140,14 +1141,17 @@ def test_relay_survives_pause_and_200_first_try():
                 if not chunk:
                     break
                 buf += chunk
-            assert buf.startswith(b"HTTP/1.1 200"), buf[:80]
+            # Chained payloads legitimately get `100 Continue` first;
+            # the final tunnel response must still be 200 + banner.
+            assert b"HTTP/1.1 200" in buf, buf[:80]
             assert b"SSH-2.0" in buf
             w.write(b"hello-after-pause")
             await w.drain()
             echo = await asyncio.wait_for(r.read(4096), 3)
             assert echo.startswith(b"ECHO:hello-after-pause"), echo
-            w.close()
         finally:
+            if w is not None:
+                w.close()
             ssh_srv.close(); relay.close()
             await ssh_srv.wait_closed(); await relay.wait_closed()
     asyncio.run(run_case())
@@ -1186,6 +1190,7 @@ def test_relay_flushes_banner_with_200_and_fails_fast_on_hung_sshd():
         ssh_port = ssh_srv.sockets[0].getsockname()[1]
         relay = await asyncio.start_server(lambda r, w: _handle(r, w, "127.0.0.1", ssh_port), "127.0.0.1", 0)
         relay_port = relay.sockets[0].getsockname()[1]
+        w = None
         try:
             r, w = await asyncio.open_connection("127.0.0.1", relay_port)
             started = _time.monotonic()
@@ -1196,19 +1201,23 @@ def test_relay_flushes_banner_with_200_and_fails_fast_on_hung_sshd():
                 if not chunk: break
                 buf += chunk
             elapsed = _time.monotonic() - started
-            w.close()
             return buf, elapsed
         finally:
+            if w is not None:
+                w.close()
             ssh_srv.close(); relay.close()
             await ssh_srv.wait_closed(); await relay.wait_closed()
     async def main():
         buf, elapsed = await run(fast_ssh)
-        assert buf.startswith(b"HTTP/1.1 200 OK"), buf[:80]
+        assert b"HTTP/1.1 200 OK" in buf, buf[:80]
         assert b"SSH-2.0" in buf, buf[:80]
-        assert elapsed < 2.0, elapsed
+        # Chained single-block clients wait up to 1s for block 2, then
+        # the banner is flushed — allow that bounded wait.
+        assert elapsed < 3.0, elapsed
         buf, elapsed = await run(silent_ssh)
-        assert buf.startswith(b"HTTP/1.1 502"), buf[:80]
-        assert elapsed < 5.0, elapsed
+        # Chained clients first receive 100 Continue, then the fast 502.
+        assert b"HTTP/1.1 502" in buf, buf[:80]
+        assert elapsed < 6.0, elapsed
     asyncio.run(main())
 
 def test_header_end_crlf_and_lf():
@@ -1221,6 +1230,127 @@ def test_header_end_crlf_and_lf():
     assert e2 == b"BODY"
     h3, e3 = _header_end(b"incomplete")
     assert h3 is None and e3 is None
+
+def test_chained_payload_detector():
+    from stack.ssh_http import _is_chained_payload
+    assert _is_chained_payload(b"CONNECT node.example.com:GET HTTP/1.1\r\nHost: node.example.com")
+    assert _is_chained_payload(b"CONNECT any:GET HTTP/1.1")
+    assert _is_chained_payload(b"connect node.example.com:GET HTTP/1.1")
+    assert not _is_chained_payload(b"GET / HTTP/1.1\r\nHost: node.example.com")
+    assert not _is_chained_payload(b"CONNECT node.example.com:80 HTTP/1.1")
+    assert not _is_chained_payload(b"")
+
+def test_relay_chained_payload_100_then_200_no_garbage():
+    """Root cause of the intermittent HTTP Custom delay: Payload 1 is a
+    TWO-BLOCK payload. The app sends block 1, waits for 100 Continue,
+    sends block 2. The old relay answered block 1 with 200+banner and
+    forwarded block 2 raw into sshd (premature close / retry loop).
+    The relay must now: 100 Continue -> consume block 2 -> 200+banner,
+    and sshd must receive ONLY the client's SSH bytes."""
+    import asyncio
+    from stack.ssh_http import _handle
+    BLOCK1 = b"CONNECT node.example.com:GET HTTP/1.1\r\nHost: node.example.com\r\n\r\n"
+    BLOCK2 = b"GET / HTTP/1.1\r\nHost: node.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+    received = []
+    async def spy_ssh(reader, writer):
+        writer.write(b"SSH-2.0-OpenSSH_test\r\n"); await writer.drain()
+        try:
+            while True:
+                data = await asyncio.wait_for(reader.read(4096), 4)
+                if not data: break
+                received.append(data)
+                writer.write(b"ECHO:" + data); await writer.drain()
+        except Exception:
+            pass
+        finally:
+            writer.close()
+    async def read_until(r, needle, buf=b"", timeout=5):
+        while needle not in buf:
+            chunk = await asyncio.wait_for(r.read(4096), timeout)
+            if not chunk: break
+            buf += chunk
+        return buf
+    async def run_case(mode):
+        received.clear()
+        ssh_srv = await asyncio.start_server(spy_ssh, "127.0.0.1", 0)
+        ssh_port = ssh_srv.sockets[0].getsockname()[1]
+        relay = await asyncio.start_server(lambda r, w: _handle(r, w, "127.0.0.1", ssh_port), "127.0.0.1", 0)
+        relay_port = relay.sockets[0].getsockname()[1]
+        w = None
+        try:
+            r, w = await asyncio.open_connection("127.0.0.1", relay_port)
+            if mode == "together":
+                w.write(BLOCK1 + BLOCK2 + b"SSH-2.0-client\r\n"); await w.drain()
+                buf = await read_until(r, b"ECHO:")
+                assert buf.startswith(b"HTTP/1.1 200 OK"), buf[:80]
+                assert b"100 Continue" not in buf, buf[:120]
+            elif mode == "sequential":
+                w.write(BLOCK1); await w.drain()
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    chunk = await asyncio.wait_for(r.read(4096), 5)
+                    if not chunk: break
+                    buf += chunk
+                assert b"100 Continue" in buf, buf[:120]
+                assert b"200 OK" not in buf, buf[:120]
+                w.write(BLOCK2 + b"SSH-2.0-client\r\n"); await w.drain()
+                buf = await read_until(r, b"ECHO:", buf)
+                assert b"HTTP/1.1 200 OK" in buf, buf[:160]
+            else:  # single block only — relay sends 100, waits briefly, then 200
+                w.write(BLOCK1); await w.drain()
+                buf = await read_until(r, b"SSH-2.0", timeout=6)
+                assert b"HTTP/1.1 200 OK" in buf, buf[:80]
+                w.write(b"SSH-2.0-client\r\n"); await w.drain()
+                buf = await read_until(r, b"ECHO:", buf)
+            await asyncio.sleep(0.2)
+            seen = b"".join(received)
+            assert b"GET / HTTP/1.1" not in seen, f"block2 leaked into sshd: {seen[:120]}"
+            assert b"CONNECT " not in seen, f"block1 leaked into sshd: {seen[:120]}"
+            assert b"SSH-2.0-client" in seen, f"client banner missing at sshd: {seen[:120]}"
+        finally:
+            if w is not None:
+                w.close()
+            ssh_srv.close(); relay.close()
+            await ssh_srv.wait_closed(); await relay.wait_closed()
+    async def main():
+        await run_case("sequential")
+        await run_case("together")
+        await run_case("single")
+    asyncio.run(main())
+
+def test_relay_websocket_upgrade_still_101():
+    import asyncio
+    from stack.ssh_http import _handle
+    async def fake_ssh(reader, writer):
+        writer.write(b"SSH-2.0-OpenSSH_test\r\n"); await writer.drain()
+        try:
+            while True:
+                data = await reader.read(4096)
+                if not data: break
+        except Exception:
+            pass
+        finally:
+            writer.close()
+    async def main():
+        ssh_srv = await asyncio.start_server(fake_ssh, "127.0.0.1", 0)
+        ssh_port = ssh_srv.sockets[0].getsockname()[1]
+        relay = await asyncio.start_server(lambda r, w: _handle(r, w, "127.0.0.1", ssh_port), "127.0.0.1", 0)
+        relay_port = relay.sockets[0].getsockname()[1]
+        try:
+            r, w = await asyncio.open_connection("127.0.0.1", relay_port)
+            w.write(b"GET / HTTP/1.1\r\nHost: node.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+            await w.drain()
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = await asyncio.wait_for(r.read(4096), 3)
+                if not chunk: break
+                buf += chunk
+            assert buf.startswith(b"HTTP/1.1 101"), buf[:80]
+            w.close()
+        finally:
+            ssh_srv.close(); relay.close()
+            await ssh_srv.wait_closed(); await relay.wait_closed()
+    asyncio.run(main())
 
 
 def test_installer_prompt_fallback():
@@ -1725,6 +1855,9 @@ def main():
     run("relay_survives_pause_and_200_first_try", test_relay_survives_pause_and_200_first_try)
     run("relay_flushes_banner_with_200", test_relay_flushes_banner_with_200_and_fails_fast_on_hung_sshd)
     run("header_end_crlf_and_lf", test_header_end_crlf_and_lf)
+    run("chained_payload_detector", test_chained_payload_detector)
+    run("relay_chained_payload_100_then_200", test_relay_chained_payload_100_then_200_no_garbage)
+    run("relay_websocket_upgrade_still_101", test_relay_websocket_upgrade_still_101)
     run("installer_prompt_fallback", test_installer_prompt_fallback)
     run("installer_dns_multi_a", test_installer_dns_accepts_matching_multi_a_record)
     run("installer_xray_permissions", test_installer_xray_config_permissions)

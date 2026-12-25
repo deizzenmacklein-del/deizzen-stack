@@ -109,6 +109,28 @@ def _tunnel_response(headers):
 def _is_websocket_upgrade(headers):
     return headers.get("upgrade", "").strip().lower() == "websocket"
 
+def _is_chained_payload(header_bytes):
+    """True for HTTP Custom chained CONNECT payloads (Payload 1 style).
+
+    Payload 1 expands to TWO HTTP blocks on one connection: block 1
+    `CONNECT host:GET HTTP/1.1`, then the app waits for
+    `100 Continue` and sends block 2 (the GET/websocket upgrade).
+    A relay that answers block 1 with the final 200 and forwards
+    block 2 raw into sshd feeds sshd HTTP garbage (premature close);
+    an app still waiting for its 100 stalls to timeout (connection
+    lost, retry). Timing decides which failure shows — that is the
+    intermittent delay. Detect the chain from the request line.
+    """
+    try:
+        first = header_bytes.split(b"\n", 1)[0].strip().upper()
+    except Exception:
+        return False
+    # Only the `:GET` authority form is chained. A plain
+    # `CONNECT host:80` is single-block and must get its 200 at once.
+    return b":GET " in first or first.endswith(b":GET")
+
+CONTINUE_100 = b"HTTP/1.1 100 Continue\r\n\r\n"
+
 async def _relay(src, dst):
     """Copy src -> dst until EOF, then half-close dst's write side.
 
@@ -192,6 +214,50 @@ async def _handle(cr, cw, th, tp):
                     log.warning("rejected host %s (not in allowlist)", host)
                     cw.write(FORBIDDEN); await cw.drain()
                     return
+            # Chained (two-block) payload handshake — the actual root
+            # cause of the intermittent HTTP Custom delay. Apps using
+            # Payload 1 send block 1, wait for `100 Continue`, then send
+            # block 2. If both blocks arrived together, block 2 is
+            # already in `extra`: consume it here, never forward it.
+            # If only block 1 arrived, answer 100 and read block 2.
+            # Single-block payloads simply time out this short wait and
+            # proceed straight to the final 200 + banner below.
+            if _is_chained_payload(header_bytes):
+                if extra:
+                    _h2, extra2 = _header_end(extra)
+                    if _h2 is not None:
+                        extra = extra2
+                else:
+                    cw.write(CONTINUE_100); await cw.drain()
+                    pending = b""
+                    try:
+                        # Chained apps answer 100 within one round-trip;
+                        # 1s covers mobile RTTs without punishing
+                        # single-block clients with a long stall.
+                        pending = await asyncio.wait_for(cr.read(8192), 1.0)
+                    except Exception:
+                        pending = b""
+                    # Block 2 may arrive fragmented: keep reading until
+                    # its header terminator, a short stall, or non-HTTP
+                    # bytes (real SSH client data) appear.
+                    while pending and _header_end(pending)[0] is None and _is_http(pending):
+                        try:
+                            more = await asyncio.wait_for(cr.read(8192), 0.5)
+                        except Exception:
+                            break
+                        if not more:
+                            break
+                        pending += more
+                        if len(pending) >= CAP:
+                            break
+                    if pending:
+                        _h2, extra2 = _header_end(pending)
+                        if _h2 is not None:
+                            extra = extra2
+                        elif _is_http(pending):
+                            extra = b""
+                        else:
+                            extra = pending
         try:
             br, bw = await asyncio.wait_for(asyncio.open_connection(th, tp), 5.0)
         except Exception:

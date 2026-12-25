@@ -102,11 +102,21 @@ def relay_has_fix(opt=OPT):
         return False
     return "_tunnel_response" in text and "_is_websocket_upgrade" in text
 
+def relay_has_chained_fix(opt=OPT):
+    """True when the installed relay handles two-block chained payloads."""
+    try:
+        text = (Path(opt) / "lib" / "stack" / "ssh_http.py").read_text(errors="ignore")
+    except OSError:
+        return False
+    return "_is_chained_payload" in text and "CONTINUE_100" in text
+
 
 # (label, file under lib/stack/, markers that must ALL be present)
 FIX_CHECKS = (
     ("🔐 SSH-HTTP 200 OK tunnel (no premature close)", "ssh_http.py",
      ("_tunnel_response", "_is_websocket_upgrade")),
+    ("⚡ HTTP Custom chained payload (100 Continue, no delay)", "ssh_http.py",
+     ("_is_chained_payload", "CONTINUE_100")),
     ("📊 Dashboard Online/Bandwidth spacing", "ui.py",
      ("Proportional columns",)),
     ("🔗 Speedtest result link (not a file path)", "speedtest_ui.py",
