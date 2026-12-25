@@ -1259,6 +1259,44 @@ def test_selftest_cli_exit_code():
          contextlib.redirect_stdout(io.StringIO()):
         assert selftest.cli(["--protocol", "all"]) == 0
 
+def test_selftest_relay_banner_timeout_is_reported_not_raised():
+    import socket as _socket
+    import threading
+    from stack import selftest
+    srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    srv.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    def serve_once():
+        try:
+            conn, _ = srv.accept()
+            conn.settimeout(5)
+            try:
+                conn.recv(4096)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n\r\n")
+                import time as _t
+                _t.sleep(6)  # banner never arrives within the test budget
+            except OSError:
+                pass
+            finally:
+                conn.close()
+        except OSError:
+            pass
+        finally:
+            srv.close()
+    t = threading.Thread(target=serve_once, daemon=True)
+    t.start()
+    old = selftest.PORTS["relay"]
+    selftest.PORTS["relay"] = port
+    try:
+        result = selftest._test_ssh_relay("node.example.com", 3)
+    finally:
+        selftest.PORTS["relay"] = old
+    assert result["passed"] is False
+    assert "SSH banner" in result["detail"], result
+    t.join(timeout=7)
+
 
 def test_installer_self_signed_mode_without_email():
     import contextlib, io
@@ -1490,6 +1528,7 @@ def main():
     run("selftest_protocol_success_mocked", test_selftest_protocol_success_mocked)
     run("selftest_prerequisite_failure", test_selftest_fails_if_services_and_ports_down)
     run("selftest_cli_exit_code", test_selftest_cli_exit_code)
+    run("selftest_relay_banner_timeout_reported", test_selftest_relay_banner_timeout_is_reported_not_raised)
     run("installer_self_signed_mode", test_installer_self_signed_mode_without_email)
     run("selfsigned_nginx_server_name", test_selfsigned_nginx_server_name)
     print()
