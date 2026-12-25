@@ -76,7 +76,7 @@ def act_server(w):
     return lines
 
 def act_online(w):
-    lines = ui.section("👥 ONLINE DEVICES / CONNECTIONS", w)
+    lines = ui.section("👥 ONLINE VPN ACCOUNTS", w)
     lines.append(ui.row(f"{ui.H}VPN ACCOUNTS ONLINE{ui.R}", w))
     lines.append(ui.divider(w))
     db = None
