@@ -1,0 +1,16 @@
+[Unit]
+Description=Deizzen Stack Telegram bot (admin-only account creation)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/python3 /opt/deizzen-stack/lib/stack/telegram_bot.py
+Restart=on-failure
+RestartSec=5s
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

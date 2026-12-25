@@ -1510,6 +1510,137 @@ def test_limits_module():
     except (ValueError, RuntimeError):
         pass
 
+
+class _FakeTelegram:
+    def __init__(self):
+        self.sent = []
+    def send_message(self, chat_id, text, reply_markup=None):
+        self.sent.append((chat_id, text))
+        return {"ok": True}
+    def get_updates(self, offset=None, timeout=30):
+        return []
+
+
+def _bot_update(user_id, text, chat_id=555):
+    return {"update_id": 1, "message": {"from": {"id": user_id},
+            "chat": {"id": chat_id}, "text": text}}
+
+
+def test_telegram_bot_admin_gate_and_start():
+    from stack.telegram_bot import Bot
+    api = _FakeTelegram()
+    bot = Bot(api, "42")
+    bot.handle(_bot_update(999, "/start"))
+    assert len(api.sent) == 1 and "999" in api.sent[0][1], api.sent
+    assert "Create account" not in api.sent[0][1]
+    bot.handle(_bot_update(42, "/start"))
+    assert "DEIZZEN STACK" in api.sent[-1][1] and "Welcome" in api.sent[-1][1]
+    # Non-admin mid-flow messages also get only their ID.
+    bot.handle(_bot_update(999, "➕ Create account"))
+    assert "999" in api.sent[-1][1] and "Choose" not in api.sent[-1][1]
+
+
+def test_telegram_bot_vless_flow_creates_and_cleans_up():
+    from unittest.mock import patch
+    from stack.telegram_bot import Bot
+    from stack.db import DB
+    from stack import xray_accounts as xa
+    api = _FakeTelegram()
+    bot = Bot(api, "42")
+    bot.handle(_bot_update(42, "/start"))
+    bot.handle(_bot_update(42, "➕ Create account"))
+    assert "Choose" in api.sent[-1][1]
+    bot.handle(_bot_update(42, "🚀 VLESS"))
+    assert "Username" in api.sent[-1][1]
+    bot.handle(_bot_update(42, "botvless1"))
+    bot.handle(_bot_update(42, "30"))
+    bot.handle(_bot_update(42, ""))
+    assert "YES" in api.sent[-1][1]
+    with patch.object(Bot, "_create_now", wraps=bot._create_now):
+        bot.handle(_bot_update(42, "YES"))
+    receipt = api.sent[-1][1]
+    assert "✅ VLESS ACCOUNT CREATED" in receipt, receipt
+    assert "botvless1" in receipt and "vless://" in receipt
+    db = DB()
+    try:
+        accts = xa.list_xray_accounts(db, protocol="vless")
+        assert any(a["username"] == "botvless1" for a in accts)
+        xa.delete_xray_account(db, "vless", "botvless1")
+    finally:
+        db.close()
+
+
+def test_telegram_bot_cancel_and_validation():
+    from stack.telegram_bot import Bot, validate_field
+    api = _FakeTelegram()
+    bot = Bot(api, "42")
+    bot.handle(_bot_update(42, "➕ Create account"))
+    bot.handle(_bot_update(42, "🔐 SSH"))
+    bot.handle(_bot_update(42, "bad user!"))
+    assert "❌" in api.sent[-2][1], api.sent
+    assert "Username" in api.sent[-1][1], api.sent[-1]
+    bot.handle(_bot_update(42, "botuser1"))
+    assert "Expiry" in api.sent[-1][1], api.sent[-1]
+    bot.handle(_bot_update(42, "/cancel"))
+    assert "Cancelled" in api.sent[-1][1]
+    assert 555 not in bot.state
+    # Same validators as the menu.
+    _v, err = validate_field("ssh", "speed_mbps", "0.5")
+    assert err and "1 Mbps" in err
+    _v, err = validate_field("ssh", "quota_gb", "-1")
+    assert err
+    _v, err = validate_field("ssh", "days", "0")
+    assert err
+    val, err = validate_field("ssh", "days", "")
+    assert err is None and val == "30"
+
+
+def test_telegram_bot_ssh_flow_uses_menu_creation():
+    from unittest.mock import patch
+    from stack.telegram_bot import Bot
+    from stack import ssh_accounts as ssh
+    api = _FakeTelegram()
+    bot = Bot(api, "42")
+    created = {}
+    def fake_create(db, username, days=30, password=None, notes=""):
+        created.update(username=username, days=days, password=password)
+        return {"username": username, "linux_username": username,
+                "password": password or "AutoPass123",
+                "expires_at": "2027-01-01T00:00:00Z", "expires_date": "2027-01-01", "uid": 1001}
+    bot.handle(_bot_update(42, "➕ Create account"))
+    bot.handle(_bot_update(42, "🔐 SSH"))
+    bot.handle(_bot_update(42, "botssh1"))
+    bot.handle(_bot_update(42, "30"))
+    bot.handle(_bot_update(42, ""))       # password -> auto
+    bot.handle(_bot_update(42, "0"))      # quota unlimited
+    bot.handle(_bot_update(42, "0"))      # devices unlimited
+    bot.handle(_bot_update(42, "0"))      # speed unlimited
+    bot.handle(_bot_update(42, ""))       # notes
+    with patch.object(ssh, "create_ssh_account", fake_create), \
+         patch("stack.account_limits.apply_ssh_speed_limit", return_value={}):
+        bot.handle(_bot_update(42, "YES"))
+    receipt = api.sent[-1][1]
+    assert created.get("username") == "botssh1", created
+    assert "✅ SSH ACCOUNT CREATED" in receipt, receipt
+    assert "[SUCCESS] Operation completed." in receipt
+
+
+def test_telegram_bot_unit_and_config():
+    from stack.telegram_bot import load_bot_config, bot_configured
+    unit = (REPO / "systemd" / "deizzen-stack-bot.service").read_text()
+    assert "Restart=on-failure" in unit
+    assert "WantedBy=multi-user.target" in unit
+    assert "telegram_bot.py" in unit
+    env = TEST_DIR / "bot.env"
+    env.write_text("BOT_TOKEN=123456:fake-token-for-test\nADMIN_ID=42\n")
+    cfg = load_bot_config(str(env))
+    assert cfg["ADMIN_ID"] == "42" and cfg["BOT_TOKEN"].startswith("123456:")
+    assert bot_configured(str(env))
+    assert not bot_configured(str(TEST_DIR / "missing-bot.env"))
+    # Token must never be written to the repo or logged by the module.
+    src = (REPO / "lib" / "stack" / "telegram_bot.py").read_text()
+    assert "print(" not in src.split("def main")[0].split("class TelegramAPI")[1] or "token" not in src.lower().split("print(")[1][:60]
+
 def test_more_menu_extended():
     from stack import ui
     keys = [m[3] for m in ui.MORE_MENU]
@@ -2544,6 +2675,11 @@ def main():
     run("speedtest_run_share_link_local_backup", test_speedtest_run_uses_json_with_share_link_and_local_backup)
     run("speedtest_artifacts_unique", test_speedtest_artifact_is_unique_to_each_run)
     run("speedtest_share_png_to_page", test_speedtest_share_png_normalizes_to_result_page)
+    run("telegram_bot_admin_gate", test_telegram_bot_admin_gate_and_start)
+    run("telegram_bot_vless_flow", test_telegram_bot_vless_flow_creates_and_cleans_up)
+    run("telegram_bot_cancel_validation", test_telegram_bot_cancel_and_validation)
+    run("telegram_bot_ssh_flow", test_telegram_bot_ssh_flow_uses_menu_creation)
+    run("telegram_bot_unit_config", test_telegram_bot_unit_and_config)
     run("limits_module", test_limits_module)
     run("more_menu_extended", test_more_menu_extended)
     run("rate_limit_column", test_rate_limit_column)

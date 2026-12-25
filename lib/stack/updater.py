@@ -36,6 +36,7 @@ SYSTEMD_UNITS = (
     "deizzen-stack-ssh-usage.timer",
     "deizzen-stack-expiry.service",
     "deizzen-stack-expiry.timer",
+    "deizzen-stack-bot.service",
 )
 LEGACY_USAGE_UNITS = (
     "deizzen-stack-bandwidth.timer",
@@ -104,6 +105,20 @@ def install_systemd_units(src, opt=OPT):
     if installed:
         _run(["systemctl", "enable", "--now", "deizzen-stack-usage.service"], timeout=30)
         details.append(f"systemd units refreshed ({len(installed)}), usage collector active")
+    # Telegram bot: unit is installed always, but only enabled/started when
+    # the operator has configured /etc/deizzen-stack/bot.env (token never
+    # logged). Without it the bot would just exit-loop.
+    if "deizzen-stack-bot.service" in installed:
+        try:
+            from .telegram_bot import bot_configured
+            configured = bot_configured()
+        except Exception:
+            configured = False
+        if configured:
+            _run(["systemctl", "enable", "--now", "deizzen-stack-bot.service"], timeout=30)
+            details.append("telegram bot configured: deizzen-stack-bot.service enabled")
+        else:
+            details.append("telegram bot not configured (no /etc/deizzen-stack/bot.env); unit installed but not started")
     return details
 
 

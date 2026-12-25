@@ -72,6 +72,10 @@ Usage:
   menu version          print version
   menu --help           this help
 
+Telegram bot (admin-only account creation):
+  menu bot              show bot service status
+  menu bot start|stop|restart|enable|disable
+
 Interactive keys:
   MAIN:   01-11 action, 12 exit, L → MORE ACTIONS
   MORE:   13-19 action, 20 back to MAIN, Q quit
@@ -226,6 +230,24 @@ def main():
         else:
             print("usage: menu expiry {run|status}")
             return 1
+    elif cmd == "bot":
+        import subprocess as sp
+        sub = args[1] if len(args) >= 2 else "status"
+        unit = "deizzen-stack-bot.service"
+        if sub == "status":
+            from stack.telegram_bot import bot_configured
+            configured = bot_configured()
+            for action in ("is-active", "is-enabled"):
+                r = sp.run(["systemctl", action, unit], capture_output=True, text=True)
+                print(f"  {unit} {action}: {r.stdout.strip() or 'unknown'}")
+            print(f"  bot.env configured: {'yes' if configured else 'no — create /etc/deizzen-stack/bot.env (mode 600)'}")
+            return 0
+        if sub in ("start", "stop", "restart", "enable", "disable"):
+            r = sp.run(["systemctl", sub, unit], capture_output=True, text=True)
+            print((r.stdout or r.stderr or f"{sub} {unit} done").strip())
+            return r.returncode
+        print("usage: menu bot [status|start|stop|restart|enable|disable]")
+        return 1
     else:
         show_help()
     return 0

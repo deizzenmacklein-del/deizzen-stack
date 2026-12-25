@@ -806,6 +806,52 @@ def write_bandwidth_units():
     write_usage_units()
 
 
+def write_bot_unit():
+    """Install the Telegram bot service (enabled only when bot.env exists).
+
+    The bot reads BOT_TOKEN/ADMIN_ID from /etc/deizzen-stack/bot.env
+    (mode 600, operator-entered, never committed). Without that file the
+    unit stays disabled so it cannot exit-loop on a fresh install.
+    """
+    svc = Path("/etc/systemd/system/deizzen-stack-bot.service")
+    try:
+        svc.write_text("""[Unit]
+Description=Deizzen Stack Telegram bot (admin-only account creation)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/python3 /opt/deizzen-stack/lib/stack/telegram_bot.py
+Restart=on-failure
+RestartSec=5s
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+""")
+    except OSError as e:
+        warn(f"telegram bot unit not written: {e}")
+        return
+    run(["systemctl", "daemon-reload"])
+    configured = False
+    try:
+        _lib = str(Path(__file__).resolve().parent.parent)
+        if _lib not in sys.path:
+            sys.path.insert(0, _lib)
+        from stack.telegram_bot import bot_configured
+        configured = bot_configured()
+    except Exception:
+        configured = False
+    if configured:
+        run(["systemctl", "enable", "--now", "deizzen-stack-bot.service"])
+        ok("telegram bot service active (deizzen-stack-bot)")
+    else:
+        info("telegram bot unit installed but not started (set /etc/deizzen-stack/bot.env to enable)")
+
+
 def write_ssh_usage_units():
     """Back-compat alias: SSH usage is now part of the usage service."""
     write_usage_units()
@@ -1041,6 +1087,7 @@ def main():
     write_expiry_units()
     write_bandwidth_units()
     write_ssh_usage_units()
+    write_bot_unit()
     print()
     info("STEP 13: ufw")
     configure_ufw_safely()

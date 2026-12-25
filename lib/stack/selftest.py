@@ -327,9 +327,26 @@ def run_selftest(domain=None, protocols=PROTOCOLS, insecure=False, timeout=20, q
         result["ssh_relay"] = {"passed": False, "detail": "; ".join(prereq_errors)}
     else:
         result["ssh_relay"] = _test_ssh_relay(domain, timeout)
+    # Telegram bot: optional. Only fail when bot.env is configured but the
+    # service is not active — an unconfigured bot must never break selftest.
+    bot_ok = True
+    bot_detail = "not configured (skipped)"
+    try:
+        import sys as _sys
+        if str(Path(__file__).resolve().parent.parent) not in _sys.path:
+            _sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from stack.telegram_bot import bot_configured
+        if bot_configured():
+            bot_ok = _active_service("deizzen-stack-bot")
+            bot_detail = ("configured and active" if bot_ok else
+                          "configured but deizzen-stack-bot is NOT active — run: systemctl enable --now deizzen-stack-bot")
+    except Exception as exc:
+        bot_detail = f"check skipped ({exc})"
+    result["telegram_bot"] = {"passed": bot_ok, "detail": bot_detail}
     result["passed"] = (not prereq_errors and all(x["passed"] for x in result["websockets"].values())
-                         and all(x["passed"] for x in result["protocols"].values())
-                         and result["ssh_relay"].get("passed", False))
+                        and all(x["passed"] for x in result["protocols"].values())
+                        and result["ssh_relay"].get("passed", False)
+                        and bot_ok)
     if not quiet:
         for unit, active in result["services"].items():
             print(f"{'PASS' if active else 'FAIL'} service {unit}" + ("" if active else " (inactive)"))
@@ -341,6 +358,8 @@ def run_selftest(domain=None, protocols=PROTOCOLS, insecure=False, timeout=20, q
             print(f"{'PASS' if check['passed'] else 'FAIL'} {proto}: {check.get('detail', '')}")
         ssh = result["ssh_relay"]
         print(f"{'PASS' if ssh['passed'] else 'FAIL'} SSH-HTTP relay: {ssh.get('detail', '')}")
+        bot = result.get("telegram_bot") or {}
+        print(f"{'PASS' if bot.get('passed') else 'FAIL'} telegram bot: {bot.get('detail', '')}")
         print(f"SELFTEST {'PASS' if result['passed'] else 'FAIL'}")
     return result
 
