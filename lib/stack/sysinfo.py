@@ -243,6 +243,7 @@ def protocols(presence=None):
             db.close()
     ssh_names = presence["ssh_usernames"] if presence else []
     xray_emails = presence["xray"]["emails"] if presence else []
+    protocol_by_email = presence["xray"].get("protocol_by_email", {}) if presence else {}
     out = [
         {"name": "SSH", "status": "ACTIVE" if ssh_on else "DOWN",
          "accounts": presence["ssh_account_count"] if presence else "—",
@@ -251,7 +252,8 @@ def protocols(presence=None):
     ]
     for key, label in [("trojan", "Trojan"), ("vless", "VLESS"), ("vmess", "VMess")]:
         if key in pin:
-            names = [e.split("@", 1)[0] for e in xray_emails if e.endswith("@" + key)]
+            names = [e.split("@", 1)[0] for e in xray_emails
+                     if protocol_by_email.get(e, e.rsplit("@", 1)[-1]) == key]
             online = len(names) if presence and presence["xray"]["available"] else "—"
             out.append({"name": label, "status": "ACTIVE" if xray_on else "DOWN",
                         "accounts": pin[key]["accounts"],

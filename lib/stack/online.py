@@ -86,11 +86,13 @@ def _xray_online(emails):
     rc, out, err = _run([xray, "api", "statsgetallonlineusers", f"-server={server}"], timeout=4)
     if rc == 0:
         try:
-            users = json.loads(out).get("users", [])
+            response = json.loads(out)
+            users = response.get("users") if isinstance(response, dict) else None
         except (ValueError, TypeError):
-            users = []
+            users = None
         if isinstance(users, list):
-            return {"emails": sorted(str(u) for u in users), "available": True}
+            return {"emails": sorted({str(u).strip() for u in users if str(u).strip()}),
+                    "available": True, "source": "getallonlineusers"}
 
     def query(email):
         rc, out, _ = _run([xray, "api", "statsonline", f"-server={server}",
@@ -101,8 +103,9 @@ def _xray_online(emails):
         result = list(pool.map(query, emails))
     found = [email for rc, email, value in result if rc == 0 and value > 0]
     # An API outage/policy error is not proof that all accounts are offline.
-    available = any(rc == 0 for rc, _, _ in result) or not emails
-    return {"emails": sorted(found), "available": available}
+    available = any(rc == 0 for rc, _, _ in result)
+    return {"emails": sorted(found), "available": available,
+            "source": "statsonline-fallback" if available else "unavailable"}
 
 
 def snapshot(db):
@@ -112,8 +115,12 @@ def snapshot(db):
     xray_accounts = db.conn.execute(
         "SELECT username, protocol FROM accounts WHERE status='active' "
         "AND protocol IN ('trojan','vless','vmess')").fetchall()
-    emails = [f"{r['username']}@{r['protocol']}" for r in xray_accounts]
+    from . import xray_stats
+    configured = xray_stats.client_protocols()
+    # Include legacy/manual clients as well as accounts in the Deizzen DB.
+    emails = sorted(set(configured) | {f"{r['username']}@{r['protocol']}" for r in xray_accounts})
     xray = _xray_online(emails)
+    xray["protocol_by_email"] = configured
     return {"ssh": ssh, "xray": xray,
             "ssh_usernames": [managed[u] for u in ssh["accounts"]],
             "ssh_account_count": len(managed)}

@@ -245,3 +245,20 @@ def _m007(conn):
         ALTER TABLE speedtest_results ADD COLUMN report_path TEXT;
         ALTER TABLE speedtest_results ADD COLUMN json_path TEXT;
     """)
+
+
+@_migration(8, "protocol usage samples for unmanaged Xray clients")
+def _m008(conn):
+    conn.executescript("""
+        CREATE TABLE protocol_usage_samples (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT NOT NULL,
+            protocol TEXT NOT NULL,
+            email TEXT NOT NULL,
+            uplink_bytes INTEGER NOT NULL DEFAULT 0,
+            downlink_bytes INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX idx_protocol_usage_ts ON protocol_usage_samples(ts);
+        CREATE INDEX idx_protocol_usage_protocol ON protocol_usage_samples(protocol);
+        CREATE INDEX idx_protocol_usage_email ON protocol_usage_samples(email);
+    """)

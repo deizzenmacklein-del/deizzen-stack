@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Deizzen Stack menu — dashboard and interactive manager."""
-import sys, os
+import sys, os, select
 
 for p in (
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"),
@@ -24,6 +24,22 @@ def render(screen="main"):
         print(line)
 
 def run_action(key):
+    if key == "online" and sys.stdin.isatty():
+        while True:
+            clear_screen()
+            w = ui.box_w()
+            snap = sysinfo.collect()
+            for line in ui.render_header(snap, w):
+                print(line)
+            for line in actions.run(key, w):
+                print(line)
+            print(f"\n  {ui.C}Refreshing every 5 seconds; press Q to return.{ui.R}")
+            ready, _, _ = select.select([sys.stdin], [], [], 5)
+            if ready:
+                command = sys.stdin.readline().strip().lower()
+                if command in ("q", "quit", "exit"):
+                    return
+
     clear_screen()
     w = ui.box_w()
     snap = sysinfo.collect()
@@ -82,7 +98,14 @@ def interactive():
         clear_screen()
         render(screen)
         try:
-            raw = input(f"\n  {ui.C}Select option (L = more, 12 = exit): {ui.R}")
+            sys.stdout.write(f"\n  {ui.C}Select option (L = more, 12 = exit): {ui.R}")
+            sys.stdout.flush()
+            ready, _, _ = select.select([sys.stdin], [], [], 5)
+            if not ready:
+                continue
+            raw = sys.stdin.readline()
+            if raw == "":
+                break
         except (KeyboardInterrupt, EOFError):
             print(); break
         c = raw.strip().lower()

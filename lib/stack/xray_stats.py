@@ -1,5 +1,6 @@
 """Query Xray stats API for per-user traffic."""
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -74,6 +75,33 @@ def parse_stats(output):
     except (json.JSONDecodeError, TypeError, ValueError):
         pass
     return _parse_text_stats(output)
+
+
+def client_protocols(config_path=None):
+    """Map every configured client email to its protocol, including legacy emails.
+
+    Deizzen-created accounts use `name@protocol`, but older/default clients may
+    have emails such as `default@example.com`. The inbound config is authoritative
+    and attributes those clients without guessing from the email suffix.
+    """
+    if config_path is None:
+        config_path = os.environ.get("DEIZZEN_XRAY_CONFIG", "/usr/local/etc/xray/config.json")
+    try:
+        config = json.loads(Path(config_path).read_text())
+    except (OSError, ValueError, TypeError):
+        return {}
+    out = {}
+    for inbound in config.get("inbounds", []):
+        protocol = inbound.get("protocol")
+        if protocol not in ("trojan", "vless", "vmess"):
+            continue
+        clients = inbound.get("settings", {}).get("clients", [])
+        for client in clients:
+            email = client.get("email")
+            if isinstance(email, str) and email:
+                out[email] = protocol
+    return out
+
 
 def query_stats(api_address="127.0.0.1:10085", pattern="user>>>", reset=True):
     """Return {email: {'uplink': N, 'downlink': N}}."""

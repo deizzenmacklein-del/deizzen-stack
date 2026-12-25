@@ -737,12 +737,12 @@ StandardOutput=journal
 StandardError=journal
 """)
     tmr.write_text("""[Unit]
-Description=Deizzen Stack bandwidth timer (every 15 min)
+Description=Deizzen Stack bandwidth timer (every minute)
 
 [Timer]
-OnCalendar=*:0/15
+OnCalendar=*-*-* *:*:00
 Persistent=true
-RandomizedDelaySec=90
+RandomizedDelaySec=5
 
 [Install]
 WantedBy=timers.target
@@ -751,7 +751,7 @@ WantedBy=timers.target
     run(["systemctl", "enable", "--now", "deizzen-stack-bandwidth.timer"])
     rc, out, _ = run(["systemctl", "is-active", "deizzen-stack-bandwidth.timer"])
     if out.strip() == "active":
-        ok("bandwidth timer active (every 15 min)")
+        ok("bandwidth timer active (every minute)")
     else:
         warn(f"bandwidth timer not active: {out.strip()}")
 

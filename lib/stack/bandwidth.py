@@ -41,6 +41,7 @@ def collect_and_update(db):
                 "total_uplink": 0, "total_downlink": 0}
     
     updated, unmatched = [], []
+    protocol_map = xray_stats.client_protocols()
     total_up = 0
     total_dn = 0
     ts = _now()
@@ -55,6 +56,11 @@ def collect_and_update(db):
         acct = _find_account_by_email(db, email)
         if not acct:
             unmatched.append(email)
+            protocol = protocol_map.get(email)
+            if protocol:
+                db.conn.execute(
+                    "INSERT INTO protocol_usage_samples (ts, protocol, email, uplink_bytes, downlink_bytes) "
+                    "VALUES (?, ?, ?, ?, ?)", (ts, protocol, email, up, dn))
             continue
         aid = acct["id"]
         db.conn.execute(
@@ -83,11 +89,13 @@ def usage_summary(db, day=None, month=None):
     day = day or now.strftime("%Y-%m-%d")
     month = month or now.strftime("%Y-%m")
     today = db.conn.execute(
-        "SELECT COALESCE(SUM(uplink_bytes),0), COALESCE(SUM(downlink_bytes),0) "
-        "FROM usage_samples WHERE substr(ts,1,10)=?", (day,)).fetchone()
+        "SELECT COALESCE(SUM(uplink_bytes),0), COALESCE(SUM(downlink_bytes),0) FROM ("
+        "SELECT ts,uplink_bytes,downlink_bytes FROM usage_samples UNION ALL "
+        "SELECT ts,uplink_bytes,downlink_bytes FROM protocol_usage_samples) WHERE substr(ts,1,10)=?", (day,)).fetchone()
     monthly = db.conn.execute(
-        "SELECT COALESCE(SUM(uplink_bytes + downlink_bytes),0) "
-        "FROM usage_samples WHERE substr(ts,1,7)=?", (month,)).fetchone()[0]
+        "SELECT COALESCE(SUM(uplink_bytes + downlink_bytes),0) FROM ("
+        "SELECT ts,uplink_bytes,downlink_bytes FROM usage_samples UNION ALL "
+        "SELECT ts,uplink_bytes,downlink_bytes FROM protocol_usage_samples) WHERE substr(ts,1,7)=?", (month,)).fetchone()[0]
     return {"upload_today": int(today[0]), "download_today": int(today[1]),
             "monthly_total": int(monthly), "period_timezone": "UTC"}
 
@@ -97,7 +105,13 @@ def protocol_usage(db, month=None):
     rows = db.conn.execute(
         "SELECT protocol, COALESCE(SUM(uplink_bytes + downlink_bytes),0) AS total "
         "FROM usage_samples WHERE substr(ts,1,7)=? GROUP BY protocol", (month,)).fetchall()
-    return {r["protocol"]: int(r["total"]) for r in rows}
+    totals = {r["protocol"]: int(r["total"]) for r in rows}
+    rows = db.conn.execute(
+        "SELECT protocol, COALESCE(SUM(uplink_bytes + downlink_bytes),0) AS total "
+        "FROM protocol_usage_samples WHERE substr(ts,1,7)=? GROUP BY protocol", (month,)).fetchall()
+    for r in rows:
+        totals[r["protocol"]] = totals.get(r["protocol"], 0) + int(r["total"])
+    return totals
 
 def check_quotas(db):
     """Suspend accounts that have reached their quota.

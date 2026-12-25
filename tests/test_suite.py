@@ -62,13 +62,13 @@ def test_db_migrations():
     from stack.db import DB
     db = DB()
     versions = {r[0] for r in db.conn.execute("SELECT version FROM schema_migrations")}
-    assert {1, 2, 3, 4, 5, 6, 7}.issubset(versions), f"missing: {versions}"
+    assert {1, 2, 3, 4, 5, 6, 7, 8}.issubset(versions), f"missing: {versions}"
     assert db.conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ssh_socket_samples'").fetchone()
     db.close()
     db = DB()
     count = db.conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
-    assert count == 7, f"expected 7 migrations, got {count}"
+    assert count == 8, f"expected 8 migrations, got {count}"
     db.close()
 
 def test_config_validation():
@@ -227,7 +227,8 @@ def test_real_online_account_presence():
         return 1, "", "unexpected"
     with patch.object(online, "_run", side_effect=fake_api):
         result = online._xray_online(["Rose@trojan", "Bob@vless"])
-    assert result == {"emails": ["Rose@trojan"], "available": True}
+    assert result["emails"] == ["Rose@trojan"] and result["available"]
+    assert result["source"] == "getallonlineusers"
 
     def fallback_api(cmd, timeout=4):
         if cmd[:3] == ["systemctl", "is-active", "xray"]:
@@ -239,10 +240,11 @@ def test_real_online_account_presence():
                    else '{"stat":{"name":"user>>>Bob@vless>>>online"}}'), ""
     with patch.object(online, "_run", side_effect=fallback_api):
         fallback = online._xray_online(["Rose@trojan", "Bob@vless"])
-        assert fallback == {"emails": ["Rose@trojan"], "available": True}
+        assert fallback["emails"] == ["Rose@trojan"] and fallback["available"]
+        assert fallback["source"] == "statsonline-fallback"
     with patch.object(online, "_run", side_effect=fallback_api):
         offline = online._xray_online(["Bob@vless"])
-        assert offline == {"emails": [], "available": True}
+        assert offline["emails"] == [] and offline["available"]
 
     db = DB()
     try:
@@ -316,6 +318,68 @@ def test_xray_bandwidth_stats_are_mapped_to_accounts():
         assert samples == 3
     finally:
         db.close()
+
+
+def test_legacy_xray_emails_map_online_and_unmatched_bandwidth():
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import bandwidth, online, sysinfo, xray_stats
+    cfg_path = TEST_DIR / "legacy-xray.json"
+    cfg_path.write_text(json.dumps({"inbounds": [
+        {"protocol": "trojan", "settings": {"clients": [
+            {"email": "default@vpn.example.test"}, {"email": "manual-user"}]}},
+        {"protocol": "vless", "settings": {"clients": [{"email": "legacy-vless"}]}}
+    ]}))
+    mapped = xray_stats.client_protocols(cfg_path)
+    assert mapped == {"default@vpn.example.test": "trojan", "manual-user": "trojan",
+                      "legacy-vless": "vless"}
+    presence = {"ssh_usernames": [], "ssh_account_count": 0,
+                "xray": {"available": True, "emails": ["default@vpn.example.test"],
+                         "protocol_by_email": mapped}}
+    db = DB()
+    try:
+        queried = []
+        with patch.object(online, "_ssh_accounts", return_value={}), \
+             patch.object(online, "_ssh_sessions", return_value={"accounts": [], "admin_sessions": [], "available": True}), \
+             patch.object(xray_stats, "client_protocols", return_value=mapped), \
+             patch.object(online, "_xray_online", side_effect=lambda emails: (queried.extend(emails) or {
+                 "emails": ["default@vpn.example.test"], "available": True})):
+            snap = online.snapshot(db)
+        assert "default@vpn.example.test" in queried and "manual-user" in queried
+        assert snap["xray"]["protocol_by_email"]["default@vpn.example.test"] == "trojan"
+        with patch.object(sysinfo, "_proto_inbounds", return_value={
+                "trojan": {"port": 10003, "accounts": 2}}), \
+             patch.object(sysinfo, "_run", return_value="active"):
+            trojan = next(r for r in sysinfo.protocols(presence=presence) if r["name"] == "Trojan")
+        assert trojan["online"] == 1 and trojan["online_accounts"] == ["default"], trojan
+        baseline = bandwidth.protocol_usage(db).get("trojan", 0)
+        stats = {"default@vpn.example.test": {"uplink": 2_000_000, "downlink": 210_000_000}}
+        with patch.object(bandwidth.xray_stats, "client_protocols", return_value=mapped), \
+             patch.object(bandwidth.xray_stats, "query_stats", return_value=stats):
+            collected = bandwidth.collect_and_update(db)
+        assert collected["updated"] == [], collected
+        assert collected["unmatched"] == ["default@vpn.example.test"], collected
+        assert collected["total_downlink"] == 210_000_000, collected
+        assert bandwidth.protocol_usage(db)["trojan"] == baseline + 212_000_000
+        summary = bandwidth.usage_summary(db)
+        assert summary["download_today"] >= 210_000_000, summary
+        assert db.conn.execute("SELECT COUNT(*) FROM protocol_usage_samples").fetchone()[0] == 1
+    finally:
+        db.close()
+
+
+def test_bandwidth_timer_is_minutely_and_menu_refresh_is_automatic():
+    from pathlib import Path
+    import installer
+    from stack import actions
+    timer = installer.write_bandwidth_units.__code__
+    assert timer  # installer function remains importable
+    source = (REPO / "lib" / "stack" / "installer.py").read_text()
+    assert "Description=Deizzen Stack bandwidth timer (every minute)" in source
+    assert "OnCalendar=*-*-* *:*:00" in source
+    assert "refreshes automatically every 5 seconds" in Path(REPO / "lib/stack/actions.py").read_text()
+    menu = (REPO / "bin" / "menu").read_text()
+    assert "select.select([sys.stdin], [], [], 5)" in menu
 
 def test_bandwidth_daily_and_monthly_summary():
     from stack.db import DB
@@ -1208,6 +1272,8 @@ def main():
     run("dashboard_live_status", test_dashboard_protocol_and_database_status_are_real)
     run("real_online_presence", test_real_online_account_presence)
     run("xray_bandwidth_stats", test_xray_bandwidth_stats_are_mapped_to_accounts)
+    run("legacy_xray_mapping_and_unmatched_bandwidth", test_legacy_xray_emails_map_online_and_unmatched_bandwidth)
+    run("bandwidth_timer_and_menu_refresh", test_bandwidth_timer_is_minutely_and_menu_refresh_is_automatic)
     run("bandwidth_daily_monthly", test_bandwidth_daily_and_monthly_summary)
     run("ssh_usage_socket_deltas", test_ssh_usage_socket_deltas)
     run("smoke_checks_reachable", test_smoke_checks_are_reachable)

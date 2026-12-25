@@ -93,9 +93,9 @@ def act_online(w):
             lines.append(ui.row(f"  {ui.C}{row['name']:<8}{ui.R} "
                                 f"{ui.L}{online} online{ui.R}"
                                 f"{' — ' + names_text if names else ''}", w))
-        lines.append(ui.row(f"{ui.L}Xray: active within 20s. SSH: live managed logins.{ui.R}", w))
+        lines.append(ui.row(f"{ui.L}Xray presence from live StatsService; SSH from live managed sessions.{ui.R}", w))
         if not presence["xray"]["available"]:
-            lines.append(ui.row(f"{ui.L}Xray presence unavailable; enable statsUserOnline.{ui.R}", w))
+            lines.append(ui.row(f"{ui.L}Xray API unavailable; check service/API address and statsUserOnline policy.{ui.R}", w))
         lines.append(ui.divider(w))
         lines.append(ui.row(f"{ui.H}ADMIN SSH (not VPN accounts){ui.R}", w))
         admin = presence["ssh"]["admin_sessions"]
@@ -110,7 +110,7 @@ def act_online(w):
     finally:
         if db is not None:
             db.close()
-    lines.append(ui.row(f"{ui.L}Refreshes each time this screen opens.{ui.R}", w))
+    lines.append(ui.row(f"{ui.L}This screen refreshes automatically every 5 seconds.{ui.R}", w))
     lines.append(ui.box_bot(w))
     return lines
 
