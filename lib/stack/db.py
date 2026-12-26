@@ -289,3 +289,66 @@ def _m009(conn):
 def _m010(conn):
     conn.execute(
         "ALTER TABLE accounts ADD COLUMN device_limit INTEGER NOT NULL DEFAULT 0")
+
+
+@_migration(11, "Telegram bot users/plans/ownership/state")
+def _m011(conn):
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS bot_plans (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT UNIQUE NOT NULL,
+            max_days INTEGER NOT NULL DEFAULT 30,
+            quota_gb REAL NOT NULL DEFAULT 0,
+            max_devices INTEGER NOT NULL DEFAULT 0,
+            speed_mbps REAL NOT NULL DEFAULT 0,
+            max_accounts INTEGER NOT NULL DEFAULT 2
+        );
+        CREATE TABLE IF NOT EXISTS bot_users (
+            tg_id INTEGER PRIMARY KEY,
+            first_name TEXT NOT NULL DEFAULT '',
+            username TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'new',
+            plan_id INTEGER,
+            joined_at TEXT NOT NULL,
+            requested_at TEXT,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_users_status ON bot_users(status);
+        CREATE TABLE IF NOT EXISTS bot_ownership (
+            account_id INTEGER PRIMARY KEY,
+            tg_id INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_ownership_tg ON bot_ownership(tg_id);
+        CREATE TABLE IF NOT EXISTS bot_notifications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tg_id INTEGER NOT NULL,
+            kind TEXT NOT NULL DEFAULT '',
+            text TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            seen INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_notif_tg ON bot_notifications(tg_id);
+        CREATE TABLE IF NOT EXISTS bot_conversations (
+            chat_id INTEGER PRIMARY KEY,
+            state_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS bot_admin_sessions (
+            tg_id INTEGER PRIMARY KEY,
+            created_at TEXT NOT NULL,
+            last_seen_at TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            authenticated INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS bot_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS bot_selections (
+            tg_id INTEGER PRIMARY KEY,
+            tg_ids_json TEXT NOT NULL DEFAULT '[]',
+            updated_at TEXT NOT NULL
+        );
+    """)

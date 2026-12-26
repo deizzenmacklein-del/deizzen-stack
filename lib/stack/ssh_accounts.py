@@ -72,8 +72,8 @@ def create_ssh_account(db, username, days=30, password=None, notes=""):
 
     if password is None:
         password = _generate_password()
-    if len(password) < 6:
-        raise ValueError("password must be at least 6 chars")
+    if len(password) < 3 or len(password) > 12:
+        raise ValueError("password must be 3 to 12 characters")
 
     # 1. create user
     rc, out, err = _run(_sudo(["useradd", "-m", "-s", "/bin/bash", username]))
@@ -254,8 +254,8 @@ def create_ssh_account(db, username, days=30, password=None, notes=""):
     if existing and existing["status"] != "deleted":
         raise ValueError(f"SSH account '{username}' already exists in DB")
     if password is None: password = _generate_password()
-    if not password or any(c in password for c in "\r\n:"):
-        raise ValueError("password must be non-empty and must not contain colon or newline")
+    if not password or len(password) < 3 or len(password) > 12 or any(c in password for c in "\r\n:"):
+        raise ValueError("password must be 3 to 12 characters, with no colon or newline")
     expires_at = datetime.combine(expdate, datetime.min.time(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     linux_username = username
     rc, out, err = _run(_sudo(["useradd", "-m", "-s", "/bin/bash", linux_username]))

@@ -1,0 +1,327 @@
+"""Persistent storage for the multi-user Telegram bot (Phase 1+).
+
+Tables (migration 11 in db.py):
+  bot_users        one row per Telegram user who ever tapped /start
+  bot_plans        named limit sets (Trial / Standard / custom)
+  bot_ownership    account_id -> owning Telegram user (NULL owner = terminal)
+  bot_notifications alerts shown on the Notifications screen
+  bot_conversations per-chat wizard state (survives restarts)
+  bot_admin_sessions admin-code sessions (30 min idle expiry)
+  bot_settings     key/value (maintenance mode, etc.)
+  bot_selections   admin request multi-select (persists across pages)
+
+All functions take an open DB. Passwords/tokens/admin codes are never
+stored here; activity goes to the existing `operations` log.
+"""
+import json
+from datetime import datetime, timezone
+
+DEFAULT_PLANS = (
+    # name, max_days, quota_gb, max_devices, speed_mbps (0=unlimited), max_accounts
+    ("Trial", 1, 1, 1, 0, 2),
+    ("Standard", 30, 50, 2, 0, 2),
+)
+
+
+def _now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ------------------------------------------------------------------ plans
+
+def ensure_default_plans(db):
+    for name, days, gb, devices, speed, accts in DEFAULT_PLANS:
+        row = db.conn.execute("SELECT id FROM bot_plans WHERE name=?", (name,)).fetchone()
+        if not row:
+            db.conn.execute(
+                "INSERT INTO bot_plans(name,max_days,quota_gb,max_devices,speed_mbps,max_accounts) "
+                "VALUES(?,?,?,?,?,?)", (name, days, gb, devices, speed, accts))
+    db.conn.commit()
+
+
+def list_plans(db):
+    ensure_default_plans(db)
+    return [dict(r) for r in db.conn.execute("SELECT * FROM bot_plans ORDER BY id")]
+
+
+def get_plan(db, plan_id=None, name=None):
+    ensure_default_plans(db)
+    if plan_id is not None:
+        row = db.conn.execute("SELECT * FROM bot_plans WHERE id=?", (plan_id,)).fetchone()
+    else:
+        row = db.conn.execute("SELECT * FROM bot_plans WHERE name=?", (name or "Standard",)).fetchone()
+    return dict(row) if row else None
+
+
+def default_plan(db):
+    return get_plan(db, name="Standard") or list_plans(db)[0]
+
+
+def create_plan(db, name, max_days, quota_gb, max_devices, speed_mbps, max_accounts):
+    db.conn.execute(
+        "INSERT INTO bot_plans(name,max_days,quota_gb,max_devices,speed_mbps,max_accounts) "
+        "VALUES(?,?,?,?,?,?)", (name, int(max_days), float(quota_gb), int(max_devices),
+                                float(speed_mbps), int(max_accounts)))
+    db.conn.commit()
+    return get_plan(db, name=name)
+
+
+def update_plan(db, plan_id, **fields):
+    allowed = {"name", "max_days", "quota_gb", "max_devices", "speed_mbps", "max_accounts"}
+    updates = {k: v for k, v in fields.items() if k in allowed}
+    if updates:
+        sets = ", ".join(f"{k}=?" for k in updates)
+        db.conn.execute(f"UPDATE bot_plans SET {sets} WHERE id=?", (*updates.values(), plan_id))
+        db.conn.commit()
+    return get_plan(db, plan_id=plan_id)
+
+
+# ------------------------------------------------------------------ users
+
+def get_user(db, tg_id):
+    row = db.conn.execute("SELECT * FROM bot_users WHERE tg_id=?", (int(tg_id),)).fetchone()
+    return dict(row) if row else None
+
+
+def upsert_user(db, tg_id, first_name="", username=""):
+    """Create/refresh a bot user. New users start as 'new' (no request yet)."""
+    existing = get_user(db, tg_id)
+    if existing:
+        if (existing.get("first_name") or "") != first_name or (existing.get("username") or "") != username:
+            db.conn.execute("UPDATE bot_users SET first_name=?, username=? WHERE tg_id=?",
+                            (first_name or existing.get("first_name") or "", username or "", int(tg_id)))
+            db.conn.commit()
+        return get_user(db, tg_id)
+    plan = default_plan(db)
+    db.conn.execute(
+        "INSERT INTO bot_users(tg_id,first_name,username,status,plan_id,joined_at,updated_at) "
+        "VALUES(?,?,?,'new',?,?,?)",
+        (int(tg_id), first_name or "", username or "", plan["id"] if plan else None, _now(), _now()))
+    db.conn.commit()
+    return get_user(db, tg_id)
+
+
+def set_user_status(db, tg_id, status):
+    db.conn.execute("UPDATE bot_users SET status=?, updated_at=? WHERE tg_id=?",
+                    (status, _now(), int(tg_id)))
+    db.conn.commit()
+    return get_user(db, tg_id)
+
+
+def request_access(db, tg_id):
+    """Move a user to 'pending' (one pending request per user)."""
+    user = get_user(db, tg_id)
+    if not user or user["status"] == "pending":
+        return user
+    db.conn.execute(
+        "UPDATE bot_users SET status='pending', requested_at=?, updated_at=? WHERE tg_id=?",
+        (_now(), _now(), int(tg_id)))
+    db.conn.commit()
+    return get_user(db, tg_id)
+
+
+def pending_users(db):
+    return [dict(r) for r in db.conn.execute(
+        "SELECT * FROM bot_users WHERE status='pending' ORDER BY requested_at, tg_id")]
+
+
+def list_users(db, status=None, search=""):
+    sql = "SELECT * FROM bot_users WHERE 1=1"
+    params = []
+    if status:
+        sql += " AND status=?"
+        params.append(status)
+    if search:
+        sql += " AND (first_name LIKE ? OR username LIKE ? OR CAST(tg_id AS TEXT) LIKE ?)"
+        params += [f"%{search}%"] * 3
+    sql += " ORDER BY joined_at, tg_id"
+    return [dict(r) for r in db.conn.execute(sql, params)]
+
+
+def user_counts(db):
+    counts = {"total": 0, "active": 0, "suspended": 0, "blocked": 0, "inactive": 0, "pending": 0}
+    for row in db.conn.execute("SELECT status, COUNT(*) c FROM bot_users GROUP BY status"):
+        counts[row["status"]] = row["c"]
+        counts["total"] += row["c"]
+    counts["inactive"] = counts["total"] - counts["active"] - counts["suspended"] - counts["blocked"] - counts["pending"]
+    return counts
+
+
+def set_user_plan(db, tg_id, plan_id):
+    db.conn.execute("UPDATE bot_users SET plan_id=?, updated_at=? WHERE tg_id=?",
+                    (int(plan_id), _now(), int(tg_id)))
+    db.conn.commit()
+
+
+# ------------------------------------------------------------------ ownership
+
+def set_owner(db, account_id, tg_id):
+    db.conn.execute(
+        "INSERT OR REPLACE INTO bot_ownership(account_id,tg_id,created_at) VALUES(?,?,?)",
+        (int(account_id), int(tg_id), _now()))
+    db.conn.commit()
+
+
+def owner_of(db, account_id):
+    row = db.conn.execute("SELECT tg_id FROM bot_ownership WHERE account_id=?",
+                          (int(account_id),)).fetchone()
+    return row[0] if row else None
+
+
+def user_account_ids(db, tg_id):
+    return [r[0] for r in db.conn.execute(
+        "SELECT account_id FROM bot_ownership WHERE tg_id=?", (int(tg_id),))]
+
+
+def count_user_accounts(db, tg_id):
+    row = db.conn.execute(
+        "SELECT COUNT(*) FROM bot_ownership o JOIN accounts a ON a.id=o.account_id "
+        "WHERE o.tg_id=? AND a.status!='deleted'", (int(tg_id),)).fetchone()
+    return row[0] if row else 0
+
+
+# ------------------------------------------------------------------ notifications
+
+def notify(db, tg_id, kind, text):
+    db.conn.execute(
+        "INSERT INTO bot_notifications(tg_id,kind,text,created_at,seen) VALUES(?,?,?,?,0)",
+        (int(tg_id), kind, text, _now()))
+    db.conn.commit()
+
+
+def recent_notifications(db, tg_id, limit=20):
+    return [dict(r) for r in db.conn.execute(
+        "SELECT * FROM bot_notifications WHERE tg_id=? ORDER BY id DESC LIMIT ?",
+        (int(tg_id), int(limit)))]
+
+
+def mark_notifications_seen(db, tg_id):
+    db.conn.execute("UPDATE bot_notifications SET seen=1 WHERE tg_id=? AND seen=0", (int(tg_id),))
+    db.conn.commit()
+
+
+# ------------------------------------------------------------------ conversations
+
+def save_conversation(db, chat_id, state):
+    db.conn.execute(
+        "INSERT OR REPLACE INTO bot_conversations(chat_id,state_json,updated_at) VALUES(?,?,?)",
+        (int(chat_id), json.dumps(state), _now()))
+    db.conn.commit()
+
+
+def load_conversation(db, chat_id):
+    row = db.conn.execute("SELECT state_json FROM bot_conversations WHERE chat_id=?",
+                          (int(chat_id),)).fetchone()
+    if not row:
+        return None
+    try:
+        return json.loads(row[0])
+    except (ValueError, TypeError):
+        return None
+
+
+def clear_conversation(db, chat_id):
+    db.conn.execute("DELETE FROM bot_conversations WHERE chat_id=?", (int(chat_id),))
+    db.conn.commit()
+
+
+# ------------------------------------------------------------------ admin sessions
+
+def start_admin_session(db, tg_id):
+    db.conn.execute(
+        "INSERT OR REPLACE INTO bot_admin_sessions(tg_id,created_at,last_seen_at,attempts,authenticated) "
+        "VALUES(?,?,?,0,1)", (int(tg_id), _now(), _now()))
+    db.conn.commit()
+
+
+def begin_admin_attempts(db, tg_id):
+    """Fresh code prompt: attempts reset, NOT authenticated."""
+    db.conn.execute(
+        "INSERT OR REPLACE INTO bot_admin_sessions(tg_id,created_at,last_seen_at,attempts,authenticated) "
+        "VALUES(?,?,?,0,0)", (int(tg_id), _now(), _now()))
+    db.conn.commit()
+
+
+def touch_admin_session(db, tg_id):
+    db.conn.execute("UPDATE bot_admin_sessions SET last_seen_at=? WHERE tg_id=?",
+                    (_now(), int(tg_id)))
+    db.conn.commit()
+
+
+def admin_session(db, tg_id, idle_seconds=1800):
+    row = db.conn.execute("SELECT * FROM bot_admin_sessions WHERE tg_id=?",
+                          (int(tg_id),)).fetchone()
+    if not row or not row["authenticated"]:
+        return None
+    try:
+        last = datetime.strptime(row["last_seen_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        return None
+    if (datetime.now(timezone.utc) - last).total_seconds() > idle_seconds:
+        db.conn.execute("DELETE FROM bot_admin_sessions WHERE tg_id=?", (int(tg_id),))
+        db.conn.commit()
+        return None
+    return dict(row)
+
+
+def end_admin_session(db, tg_id):
+    db.conn.execute("DELETE FROM bot_admin_sessions WHERE tg_id=?", (int(tg_id),))
+    db.conn.commit()
+
+
+def record_failed_attempt(db, tg_id):
+    row = db.conn.execute("SELECT attempts FROM bot_admin_sessions WHERE tg_id=?",
+                          (int(tg_id),)).fetchone()
+    attempts = (row[0] if row else 0) + 1
+    db.conn.execute(
+        "INSERT OR REPLACE INTO bot_admin_sessions(tg_id,created_at,last_seen_at,attempts,authenticated) "
+        "VALUES(?,?,?, ?,0)", (int(tg_id), _now(), _now(), attempts))
+    db.conn.commit()
+    return attempts
+
+
+# ------------------------------------------------------------------ settings / selections
+
+def get_setting(db, key, default=None):
+    row = db.conn.execute("SELECT value FROM bot_settings WHERE key=?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def set_setting(db, key, value):
+    db.conn.execute("INSERT OR REPLACE INTO bot_settings(key,value) VALUES(?,?)", (key, str(value)))
+    db.conn.commit()
+
+
+def maintenance_on(db):
+    return get_setting(db, "maintenance", "0") == "1"
+
+
+def get_selections(db, tg_id):
+    row = db.conn.execute("SELECT tg_ids_json FROM bot_selections WHERE tg_id=?",
+                          (int(tg_id),)).fetchone()
+    if not row:
+        return []
+    try:
+        return [int(x) for x in json.loads(row[0])]
+    except (ValueError, TypeError):
+        return []
+
+
+def set_selections(db, tg_id, tg_ids):
+    db.conn.execute(
+        "INSERT OR REPLACE INTO bot_selections(tg_id,tg_ids_json,updated_at) VALUES(?,?,?)",
+        (int(tg_id), json.dumps([int(x) for x in tg_ids]), _now()))
+    db.conn.commit()
+
+
+def clear_selections(db, tg_id):
+    db.conn.execute("DELETE FROM bot_selections WHERE tg_id=?", (int(tg_id),))
+    db.conn.commit()
+
+
+def log_activity(db, actor, action, target=None, detail=None):
+    """Activity log via the existing operations table. Never log secrets."""
+    try:
+        db.log_operation(actor, action, target, "ok", detail)
+    except Exception:
+        pass

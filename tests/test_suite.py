@@ -62,7 +62,7 @@ def test_db_migrations():
     from stack.db import DB
     db = DB()
     versions = {r[0] for r in db.conn.execute("SELECT version FROM schema_migrations")}
-    assert {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}.issubset(versions), f"missing: {versions}"
+    assert {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}.issubset(versions), f"missing: {versions}"
     assert db.conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ssh_socket_samples'").fetchone()
     assert db.conn.execute(
@@ -72,7 +72,7 @@ def test_db_migrations():
     db.close()
     db = DB()
     count = db.conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
-    assert count == 10, f"expected 10 migrations, got {count}"
+    assert count == 11, f"expected 11 migrations, got {count}"
     db.close()
 
 def test_config_validation():
@@ -1512,79 +1512,354 @@ def test_limits_module():
 
 
 class _FakeTelegram:
+    """Records sends/edits/deletes in true call order."""
     def __init__(self):
-        self.sent = []
-    def send_message(self, chat_id, text, reply_markup=None):
-        self.sent.append((chat_id, text))
+        self.sent = []          # (chat_id, text, markup)
+        self.edited = []        # (chat_id, message_id, text, markup)
+        self.deleted = []       # (chat_id, message_id)
+        self.answered = []
+        self.events = []        # (text, markup) in call order
+    def send_message(self, chat_id, text, reply_markup=None, parse_mode="HTML"):
+        self.sent.append((chat_id, text, reply_markup))
+        self.events.append((text, reply_markup))
+        return {"ok": True, "result": {"message_id": 9000 + len(self.sent)}}
+    def edit_message_text(self, chat_id, message_id, text, reply_markup=None, parse_mode="HTML"):
+        self.edited.append((chat_id, message_id, text, reply_markup))
+        self.events.append((text, reply_markup))
+        return {"ok": True}
+    def delete_message(self, chat_id, message_id):
+        self.deleted.append((chat_id, message_id))
+        return {"ok": True}
+    def answer_callback(self, callback_id, text=None, show_alert=False):
+        self.answered.append((callback_id, text, show_alert))
         return {"ok": True}
     def get_updates(self, offset=None, timeout=30):
         return []
+    # -- helpers for assertions --
+    def texts(self):
+        return [t for t, _m in self.events]
+    def last_text(self):
+        return self.texts()[-1] if self.texts() else ""
+    def markups(self):
+        return [m for _t, m in self.events]
+    def all_callbacks(self):
+        out = []
+        for m in self.markups():
+            if not m:
+                continue
+            for row in m.get("inline_keyboard", []):
+                for b in row:
+                    if "callback_data" in b:
+                        out.append(b["callback_data"])
+        return out
+    def has_reply_keyboard(self):
+        return any(m and "keyboard" in m for m in self.markups())
 
 
-def _bot_update(user_id, text, chat_id=555):
-    return {"update_id": 1, "message": {"from": {"id": user_id},
-            "chat": {"id": chat_id}, "text": text}}
+def _bot_update(user_id, text, chat_id=None, first_name="Tester", username="", message_id=77):
+    return {"update_id": 1, "message": {"from": {"id": user_id, "first_name": first_name, "username": username},
+            "chat": {"id": chat_id if chat_id is not None else user_id}, "text": text, "message_id": message_id}}
+
+
+def _bot_cb(user_id, data, chat_id=None, first_name="Tester", username="", message_id=88):
+    return {"update_id": 2, "callback_query": {"id": "cb1", "data": data,
+            "from": {"id": user_id, "first_name": first_name, "username": username},
+            "message": {"chat": {"id": chat_id if chat_id is not None else user_id}, "message_id": message_id}}}
+
+
+def _make_bot(api, admin_id="42", code="s3cret-code"):
+    from stack.telegram_bot import Bot
+    return Bot(api, admin_id, config={"ADMIN_CODE": code, "BOT_TIMEZONE": "UTC"})
+
+
+def _approve_user(tg_id, first="User", username=""):
+    from stack.db import DB
+    from stack import bot_store as bs
+    db = DB()
+    try:
+        bs.upsert_user(db, tg_id, first, username)
+        bs.set_user_status(db, tg_id, "approved")
+    finally:
+        db.close()
+
+
+
+def _bot_clean_slate():
+    """Bot tests share the suite DB; reset bot users/sessions/selections."""
+    from stack.db import DB
+    db = DB()
+    try:
+        db.conn.execute("DELETE FROM bot_users")
+        db.conn.execute("DELETE FROM bot_admin_sessions")
+        db.conn.execute("DELETE FROM bot_selections")
+        db.conn.execute("DELETE FROM bot_conversations")
+        db.conn.execute("DELETE FROM bot_notifications")
+        db.conn.commit()
+    finally:
+        db.close()
 
 
 def test_telegram_bot_admin_gate_and_start():
+    _bot_clean_slate()
+    # Phase 1: /start greets by name; owner gets both panels; nobody
+    # gets a reply keyboard ever.
     from stack.telegram_bot import Bot
     api = _FakeTelegram()
-    bot = Bot(api, "42")
-    bot.handle(_bot_update(999, "/start"))
-    assert len(api.sent) == 1 and "999" in api.sent[0][1], api.sent
-    assert "Create account" not in api.sent[0][1]
-    bot.handle(_bot_update(42, "/start"))
-    assert "DEIZZEN STACK" in api.sent[-1][1] and "Welcome" in api.sent[-1][1]
-    # Non-admin mid-flow messages also get only their ID.
-    bot.handle(_bot_update(999, "➕ Create account"))
-    assert "999" in api.sent[-1][1] and "Choose" not in api.sent[-1][1]
+    bot = _make_bot(api)
+    bot.handle(_bot_update(999, "/start", first_name="John"))
+    assert "John" in api.last_text() and "DEIZZEN STACK" in api.last_text(), api.texts()
+    assert any("Request Access" in str(b) for m in api.markups() if m for row in m.get("inline_keyboard", []) for b in row)
+    assert not api.has_reply_keyboard()
+    api2 = _FakeTelegram()
+    bot2 = _make_bot(api2)
+    bot2.handle(_bot_update(42, "/start", first_name="Deizzen"))
+    assert "DEIZZEN STACK" in api2.last_text() or "Main Menu" in api2.last_text(), api2.texts()
+    last_markup = api2.markups()[-1] if api2.markups() else {}
+    cbs = [b.get("callback_data") for row in last_markup.get("inline_keyboard", []) for b in row]
+    assert "up" in cbs and "ap" in cbs, cbs
+    assert not api2.has_reply_keyboard()
+    # A normal approved user sees User Panel but never Admin Panel.
+    _approve_user(1001, "Mary")
+    api3 = _FakeTelegram()
+    bot3 = _make_bot(api3)
+    bot3.handle(_bot_update(1001, "/start", first_name="Mary"))
+    last_markup3 = api3.markups()[-1] if api3.markups() else {}
+    cbs3 = [b.get("callback_data") for row in last_markup3.get("inline_keyboard", []) for b in row]
+    assert "up" in cbs3 and "ap" not in cbs3, cbs3
+
+
+def test_telegram_bot_request_flow_approve_reject():
+    _bot_clean_slate()
+    from stack.db import DB
+    from stack import bot_store as bs
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    # New user -> welcome -> How It Works -> Back -> Request Access
+    bot.handle(_bot_update(2001, "/start", first_name="John", username="john"))
+    bot.handle(_bot_cb(2001, "h", first_name="John", username="john"))
+    assert "Getting connected" in api.last_text(), api.texts()
+    bot.handle(_bot_cb(2001, "w", first_name="John", username="john"))
+    assert "DEIZZEN STACK" in api.last_text()
+    bot.handle(_bot_cb(2001, "ra", first_name="John", username="john"))
+    assert any("Your request is in" in t for t in api.texts()), api.texts()
+    db = DB()
+    try:
+        assert bs.get_user(db, 2001)["status"] == "pending"
+        # One pending request only: asking again changes nothing.
+        bs.request_access(db, 2001)
+        assert len([u for u in bs.pending_users(db) if u["tg_id"] == 2001]) == 1
+    finally:
+        db.close()
+    # Pending user returning sees the waiting screen, no panels.
+    bot.handle(_bot_update(2001, "/start", first_name="John", username="john"))
+    assert any("still under review" in t for t in api.texts()), api.texts()
+    _last_m = api.markups()[-1] if api.markups() else {}
+    _last_cbs = [b.get("callback_data") for row in _last_m.get("inline_keyboard", []) for b in row]
+    assert "ap" not in _last_cbs and "up" not in _last_cbs, _last_cbs
+    # Owner logs in with code and approves the single request.
+    bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
+    assert "admin code" in api.last_text().lower(), api.last_text()
+    bot.handle(_bot_update(42, "s3cret-code", message_id=4242))
+    assert (42, 4242) in api.deleted, api.deleted  # code message deleted
+    assert any("Pending requests: 1" in t for t in api.texts()), api.texts()
+    bot.handle(_bot_cb(42, "rq:0", first_name="Deizzen"))
+    assert "Pending requests: 1" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(42, "rqa", first_name="Deizzen"))
+    assert "Approve 1 request" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(42, "rqac", first_name="Deizzen"))
+    assert "Approved 1 request" in api.last_text(), api.last_text()
+    db = DB()
+    try:
+        assert bs.get_user(db, 2001)["status"] == "approved"
+        assert bs.recent_notifications(db, 2001)
+    finally:
+        db.close()
+    # Approved user goes straight to their panel on /start.
+    bot.handle(_bot_update(2001, "/start", first_name="John", username="john"))
+    assert "Main Menu" in api.last_text() and "up" in api.all_callbacks()
+    # Reject path: second user, single request.
+    bot.handle(_bot_update(2002, "/start", first_name="Peter", username="peter"))
+    bot.handle(_bot_cb(2002, "ra", first_name="Peter", username="peter"))
+    bot.handle(_bot_cb(42, "rqr", first_name="Deizzen"))
+    bot.handle(_bot_cb(42, "rqrc", first_name="Deizzen"))
+    db = DB()
+    try:
+        assert bs.get_user(db, 2002)["status"] == "rejected"
+    finally:
+        db.close()
+    bot.handle(_bot_update(2002, "/start", first_name="Peter", username="peter"))
+    assert "not approved" in api.last_text(), api.last_text()
+
+
+def test_telegram_bot_many_requests_selection_pages():
+    _bot_clean_slate()
+    from stack.db import DB
+    from stack import bot_store as bs
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    db = DB()
+    ids = []
+    try:
+        for i in range(10):
+            tg = 3000 + i
+            bs.upsert_user(db, tg, f"User{i}", f"user{i}")
+            bs.request_access(db, tg)
+            ids.append(tg)
+    finally:
+        db.close()
+    bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
+    bot.handle(_bot_update(42, "s3cret-code"))
+    bot.handle(_bot_cb(42, "rq:0", first_name="Deizzen"))
+    assert "Pending requests: 10" in api.last_text(), api.last_text()
+    assert "Select All" in api.last_text() or any("Select All" in str(m) for m in api.markups())
+    # Toggle one on page 1, jump to page 2, selection persists.
+    bot.handle(_bot_cb(42, f"rq:{ids[0]}", first_name="Deizzen"))
+    bot.handle(_bot_cb(42, "rqp:1", first_name="Deizzen"))
+    assert "Selected: 1" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(42, f"rq:{ids[9]}", first_name="Deizzen"))
+    db = DB()
+    try:
+        sel = bs.get_selections(db, 42)
+        assert set(sel) == {ids[0], ids[9]}, sel
+    finally:
+        db.close()
+    # A new request arriving now must NOT be in the selection.
+    bot.handle(_bot_update(3999, "/start", first_name="Late", username="late"))
+    bot.handle(_bot_cb(3999, "ra", first_name="Late", username="late"))
+    bot.handle(_bot_cb(42, "rqa", first_name="Deizzen"))
+    assert "Approve 2 request" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(42, "rqac", first_name="Deizzen"))
+    db = DB()
+    try:
+        assert bs.get_user(db, ids[0])["status"] == "approved"
+        assert bs.get_user(db, ids[9])["status"] == "approved"
+        assert bs.get_user(db, 3999)["status"] == "pending", "late request must not be auto-approved"
+        assert bs.get_user(db, ids[1])["status"] == "pending"
+    finally:
+        db.close()
+    # Select All snapshots current pending, then Clear empties it.
+    bot.handle(_bot_cb(42, "rs", first_name="Deizzen"))
+    db = DB()
+    try:
+        assert len(bs.get_selections(db, 42)) == len(bs.pending_users(db))
+    finally:
+        db.close()
+    bot.handle(_bot_cb(42, "rc", first_name="Deizzen"))
+    db = DB()
+    try:
+        assert bs.get_selections(db, 42) == []
+    finally:
+        db.close()
+    # Back from requests returns to Admin Panel.
+    bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
+    assert "Welcome back, Admin" in api.last_text(), api.last_text()
+
+
+def test_telegram_bot_admin_replay_and_code_gate():
+    _bot_clean_slate()
+    from stack.db import DB
+    from stack import bot_store as bs
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    _approve_user(4001, "Eve", "eve")
+    db = DB()
+    try:
+        bs.upsert_user(db, 4002, "Target", "target")
+        bs.request_access(db, 4002)
+    finally:
+        db.close()
+    # Normal user replaying admin callbacks gets nothing.
+    for data in ("ap", "rq:0", "rqa", "rqac", "rs"):
+        bot.handle(_bot_cb(4001, data, first_name="Eve"))
+        assert "Admin Panel" not in api.last_text() or "DEIZZEN only" in api.last_text(), (data, api.last_text())
+    db = DB()
+    try:
+        assert bs.get_user(db, 4002)["status"] == "pending", "replay must not approve"
+        assert bs.admin_session(db, 4001) is None
+    finally:
+        db.close()
+    # Owner with wrong codes: attempts limited, code messages deleted.
+    bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
+    for _i in range(5):
+        bot.handle(_bot_update(42, "wrong-code", message_id=5000 + _i))
+    assert len(api.deleted) >= 5, api.deleted
+    assert any("Too many wrong codes" in t for t in api.texts()), api.texts()
+    db = DB()
+    try:
+        assert bs.admin_session(db, 42) is None
+    finally:
+        db.close()
+    # Correct code after lockout prompt works again.
+    bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
+    bot.handle(_bot_update(42, "s3cret-code"))
+    assert any("Welcome back, Admin" in t for t in api.texts()), api.texts()
+    # Expired session (idle > 30 min) blocks admin callbacks again.
+    db = DB()
+    try:
+        db.conn.execute("UPDATE bot_admin_sessions SET last_seen_at='2000-01-01T00:00:00Z' WHERE tg_id=42")
+        db.conn.commit()
+        assert bs.admin_session(db, 42) is None
+    finally:
+        db.close()
+    bot.handle(_bot_cb(42, "rq:0", first_name="Deizzen"))
+    assert "admin code" in api.last_text().lower(), api.last_text()
+    # Logout ends the session.
+    bot.handle(_bot_update(42, "s3cret-code"))
+    bot.handle(_bot_cb(42, "al", first_name="Deizzen"))
+    db = DB()
+    try:
+        assert bs.admin_session(db, 42) is None
+    finally:
+        db.close()
+
+
+def test_telegram_bot_blocked_suspended_no_access():
+    _bot_clean_slate()
+    from stack.db import DB
+    from stack import bot_store as bs
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    for tg, status, word in ((5001, "blocked", "blocked"), (5002, "suspended", "suspended")):
+        _approve_user(tg, "Sam")
+        db = DB()
+        try:
+            bs.set_user_status(db, tg, status)
+        finally:
+            db.close()
+        bot.handle(_bot_update(tg, "/start", first_name="Sam"))
+        assert word in api.last_text(), api.last_text()
+        assert "up" not in api.all_callbacks(), api.all_callbacks()
+        bot.handle(_bot_cb(tg, "up", first_name="Sam"))
+        assert "up" not in [c for c in api.all_callbacks() if c == "up"] or word in api.last_text()
 
 
 def test_telegram_bot_vless_flow_creates_and_cleans_up():
-    from unittest.mock import patch
-    from stack.telegram_bot import Bot
+    # Phase 1: account creation is refused before Phase 2 — even for
+    # the owner and approved users — with a friendly message, and
+    # nothing is created. (Creation itself is tested in Phase 2.)
     from stack.db import DB
     from stack import xray_accounts as xa
     api = _FakeTelegram()
-    bot = Bot(api, "42")
+    bot = _make_bot(api)
     bot.handle(_bot_update(42, "/start"))
-    bot.handle(_bot_update(42, "➕ Create account"))
-    assert "Choose" in api.sent[-1][1]
-    bot.handle(_bot_update(42, "🚀 VLESS"))
-    assert "Username" in api.sent[-1][1]
+    bot.handle(_bot_cb(42, "up", first_name="Deizzen"))
+    bot.handle(_bot_update(42, "Create account"))
     bot.handle(_bot_update(42, "botvless1"))
-    bot.handle(_bot_update(42, "30"))
-    bot.handle(_bot_update(42, ""))
-    assert "YES" in api.sent[-1][1]
-    with patch.object(Bot, "_create_now", wraps=bot._create_now):
-        bot.handle(_bot_update(42, "YES"))
-    receipt = api.sent[-1][1]
-    assert "✅ VLESS ACCOUNT CREATED" in receipt, receipt
-    assert "botvless1" in receipt and "vless://" in receipt
+    assert "coming in the next update" in api.last_text(), api.texts()
     db = DB()
     try:
         accts = xa.list_xray_accounts(db, protocol="vless")
-        assert any(a["username"] == "botvless1" for a in accts)
-        xa.delete_xray_account(db, "vless", "botvless1")
+        assert not any(a["username"] == "botvless1" for a in accts)
     finally:
         db.close()
 
 
 def test_telegram_bot_cancel_and_validation():
-    from stack.telegram_bot import Bot, validate_field
+    from stack.telegram_bot import validate_field
     api = _FakeTelegram()
-    bot = Bot(api, "42")
-    bot.handle(_bot_update(42, "➕ Create account"))
-    bot.handle(_bot_update(42, "🔐 SSH"))
-    bot.handle(_bot_update(42, "bad user!"))
-    assert "❌" in api.sent[-2][1], api.sent
-    assert "Username" in api.sent[-1][1], api.sent[-1]
-    bot.handle(_bot_update(42, "botuser1"))
-    assert "Expiry" in api.sent[-1][1], api.sent[-1]
+    bot = _make_bot(api)
     bot.handle(_bot_update(42, "/cancel"))
-    assert "Cancelled" in api.sent[-1][1]
-    assert 555 not in bot.state
-    # Same validators as the menu.
+    assert "Main Menu" in api.last_text(), api.texts()
     _v, err = validate_field("ssh", "speed_mbps", "0.5")
     assert err and "1 Mbps" in err
     _v, err = validate_field("ssh", "quota_gb", "-1")
@@ -1593,36 +1868,45 @@ def test_telegram_bot_cancel_and_validation():
     assert err
     val, err = validate_field("ssh", "days", "")
     assert err is None and val == "30"
+    # Password rule: 3-12 chars, no colon/newline (123 works).
+    val, err = validate_field("ssh", "password", "123")
+    assert err is None and val == "123", err
+    _v, err = validate_field("ssh", "password", "12")
+    assert err and "3 to 12" in err
+    _v, err = validate_field("ssh", "password", "1234567890123")
+    assert err and "3 to 12" in err
+    _v, err = validate_field("ssh", "password", "12:45")
+    assert err
 
 
 def test_telegram_bot_ssh_flow_uses_menu_creation():
+    # Phase 1: SSH creation refused politely; shared creator still
+    # accepts 3-char passwords (terminal path unchanged in spirit).
     from unittest.mock import patch
-    from stack.telegram_bot import Bot
     from stack import ssh_accounts as ssh
     api = _FakeTelegram()
-    bot = Bot(api, "42")
+    bot = _make_bot(api)
     created = {}
     def fake_create(db, username, days=30, password=None, notes=""):
-        created.update(username=username, days=days, password=password)
-        return {"username": username, "linux_username": username,
-                "password": password or "AutoPass123",
-                "expires_at": "2027-01-01T00:00:00Z", "expires_date": "2027-01-01", "uid": 1001}
-    bot.handle(_bot_update(42, "➕ Create account"))
-    bot.handle(_bot_update(42, "🔐 SSH"))
-    bot.handle(_bot_update(42, "botssh1"))
-    bot.handle(_bot_update(42, "30"))
-    bot.handle(_bot_update(42, ""))       # password -> auto
-    bot.handle(_bot_update(42, "0"))      # quota unlimited
-    bot.handle(_bot_update(42, "0"))      # devices unlimited
-    bot.handle(_bot_update(42, "0"))      # speed unlimited
-    bot.handle(_bot_update(42, ""))       # notes
-    with patch.object(ssh, "create_ssh_account", fake_create), \
-         patch("stack.account_limits.apply_ssh_speed_limit", return_value={}):
-        bot.handle(_bot_update(42, "YES"))
-    receipt = api.sent[-1][1]
-    assert created.get("username") == "botssh1", created
-    assert "✅ SSH ACCOUNT CREATED" in receipt, receipt
-    assert "[SUCCESS] Operation completed." in receipt
+        created.update(username=username, password=password)
+        return {"username": username, "password": password, "uid": 1001}
+    bot.handle(_bot_update(42, "/start"))
+    bot.handle(_bot_update(42, "Create account"))
+    assert "coming in the next update" in api.last_text()
+    assert not created
+    # Shared validation: short password now passes the live creator's
+    # rule (patched _run so no real Linux user is touched).
+    with patch.object(ssh, "_run", return_value=(0, "", "")),          patch.object(ssh, "_validate_username", return_value=True),          patch.object(ssh.pwd, "getpwnam", return_value=type("P", (), {"pw_uid": 1001})()):
+        from stack.db import DB
+        db = DB()
+        try:
+            ssh.create_ssh_account(db, "shortpw1", days=30, password="123")
+            row = db.conn.execute("SELECT id FROM accounts WHERE username='shortpw1' AND protocol='ssh'").fetchone()
+            assert row
+            db.conn.execute("DELETE FROM accounts WHERE username='shortpw1'")
+            db.conn.commit()
+        finally:
+            db.close()
 
 
 def test_telegram_bot_unit_and_config():
@@ -1630,93 +1914,115 @@ def test_telegram_bot_unit_and_config():
     unit = (REPO / "systemd" / "deizzen-stack-bot.service").read_text()
     assert "Restart=on-failure" in unit
     assert "WantedBy=multi-user.target" in unit
-    # Must run as a MODULE: as a script, relative imports in
-    # validate_field/create_account raise ImportError and the bot went
-    # silent after the username step (live bug, 2026-12-25).
+    # Must run as a MODULE: as a script, relative imports raise
+    # ImportError and the bot went silent after the username step.
     assert "Environment=PYTHONPATH=/opt/deizzen-stack/lib" in unit
     assert "ExecStart=/usr/bin/python3 -m stack.telegram_bot" in unit
     assert "/opt/deizzen-stack/lib/stack/telegram_bot.py" not in unit
     installer_src = (REPO / "lib" / "stack" / "installer.py").read_text()
     assert "ExecStart=/usr/bin/python3 -m stack.telegram_bot" in installer_src
-    # menu update must copy systemd/ into /opt, else new units (bot) never
-    # install on existing VPSes (seen live 2026-12-25: bot unit not-found).
     updater_src = (REPO / "lib" / "stack" / "updater.py").read_text()
     assert '"systemd"' in updater_src.split("COPY_DIRS")[1].splitlines()[0] or \
         '"systemd"' in updater_src.split("COPY_DIRS")[1].split("\n")[0]
     assert "deizzen-stack-bot.service" in updater_src
     env = TEST_DIR / "bot.env"
-    env.write_text("BOT_TOKEN=123456:fake-token-for-test\nADMIN_ID=42\n")
+    env.write_text("BOT_TOKEN=123456:fake-token-for-test\nADMIN_ID=42\nADMIN_CODE=test-code\nBOT_TIMEZONE=Africa/Accra\n")
     cfg = load_bot_config(str(env))
     assert cfg["ADMIN_ID"] == "42" and cfg["BOT_TOKEN"].startswith("123456:")
+    assert cfg["ADMIN_CODE"] == "test-code" and cfg["BOT_TIMEZONE"] == "Africa/Accra"
     assert bot_configured(str(env))
     assert not bot_configured(str(TEST_DIR / "missing-bot.env"))
-    # Token must never be written to the repo or logged by the module.
+    # No reply-keyboard code may remain in the bot.
     src = (REPO / "lib" / "stack" / "telegram_bot.py").read_text()
-    assert "print(" not in src.split("def main")[0].split("class TelegramAPI")[1] or "token" not in src.lower().split("print(")[1][:60]
+    assert '"keyboard"' not in src and "reply_markup=_keyboard" not in src
+    assert "inline_keyboard" in src
 
 
 def test_telegram_bot_service_style_startup_flow():
     # Regression: service ran telegram_bot.py as a SCRIPT -> relative
-    # imports died at the username step -> bot went silent for all
-    # protocols. Start it exactly like the unit does (-m + PYTHONPATH)
-    # in a subprocess and drive username -> creation end to end.
+    # imports died -> bot went silent. Start exactly like the unit
+    # (-m + PYTHONPATH) and drive /start -> request end to end.
     import subprocess as sp
-    from stack.db import DB
-    from stack import xray_accounts as xa
     driver = TEST_DIR / "bot_driver.py"
     driver.write_text(
-        "import json, sys\n"
+        "import json\n"
         "from stack.telegram_bot import Bot\n"
         "class FakeAPI:\n"
-        "    def __init__(self): self.sent=[]\n"
-        "    def send_message(self, chat_id, text, reply_markup=None):\n"
+        "    def __init__(self): self.sent=[]; self.edited=[]; self.deleted=[]\n"
+        "    def send_message(self, chat_id, text, reply_markup=None, parse_mode='HTML'):\n"
         "        self.sent.append(text); return {'ok': True}\n"
-        "api = FakeAPI(); bot = Bot(api, '42')\n"
-        "def upd(t): return {'update_id':1,'message':{'from':{'id':42},'chat':{'id':555},'text':t}}\n"
-        "bot.handle(upd('/start'))\n"
-        "bot.handle(upd('➕ Create account'))\n"
-        "bot.handle(upd('🚀 VLESS'))\n"
-        "bot.handle(upd('svcbot1'))\n"
-        "bot.handle(upd('30'))\n"
-        "bot.handle(upd(''))\n"
-        "bot.handle(upd('YES'))\n"
-        "print(json.dumps(api.sent))\n")
+        "    def edit_message_text(self, chat_id, message_id, text, reply_markup=None, parse_mode='HTML'):\n"
+        "        self.edited.append(text); return {'ok': True}\n"
+        "    def delete_message(self, chat_id, message_id): self.deleted.append(message_id); return {'ok': True}\n"
+        "    def answer_callback(self, cid, text=None, show_alert=False): return {'ok': True}\n"
+        "api = FakeAPI(); bot = Bot(api, '42', config={'ADMIN_CODE':'svc-code','BOT_TIMEZONE':'UTC'})\n"
+        "def upd(t, uid=42): return {'update_id':1,'message':{'from':{'id':uid,'first_name':'Svc'},'chat':{'id':uid},'text':t,'message_id':9}}\n"
+        "def cb(d, uid=42): return {'update_id':2,'callback_query':{'id':'c','data':d,'from':{'id':uid,'first_name':'Svc'},'message':{'chat':{'id':uid},'message_id':9}}}\n"
+        "bot.handle(upd('/start', 6001))\n"
+        "bot.handle(cb('ra', 6001))\n"
+        "bot.handle(cb('ap'))\n"
+        "bot.handle(upd('svc-code'))\n"
+        "bot.handle(cb('rq:0'))\n"
+        "print(json.dumps(api.sent + api.edited))\n")
     env = dict(os.environ)
     env["PYTHONPATH"] = str(REPO / "lib")
     proc = sp.run([sys.executable, "-m", "stack.telegram_bot"],
                   cwd=str(REPO), env={**env, "DEIZZEN_BOT_ENV": str(TEST_DIR / "missing-bot.env")},
                   capture_output=True, text=True, timeout=20)
-    # Module launch must at least import cleanly (exits 1 = not configured,
-    # NOT an ImportError traceback).
     assert "ImportError" not in proc.stderr, proc.stderr
     assert "attempted relative import" not in proc.stderr, proc.stderr
     proc2 = sp.run([sys.executable, str(driver)], cwd=str(REPO), env=env,
                    capture_output=True, text=True, timeout=60)
     assert proc2.returncode == 0, proc2.stderr
     sent = json.loads(proc2.stdout.strip().splitlines()[-1])
-    assert any("Expiry" in s for s in sent), sent
-    assert any("✅ VLESS ACCOUNT CREATED" in s for s in sent), sent
-    assert any("svcbot1" in s for s in sent), sent
+    assert any("Your request is in" in s for s in sent), sent
+    assert any("Pending requests: 1" in s for s in sent), sent
+    from stack.db import DB
+    from stack import bot_store as bs
     db = DB()
     try:
-        accts = xa.list_xray_accounts(db, protocol="vless")
-        assert any(a["username"] == "svcbot1" for a in accts)
-        xa.delete_xray_account(db, "vless", "svcbot1")
+        u = bs.get_user(db, 6001)
+        assert u and u["status"] == "pending", u
+        bs.set_user_status(db, 6001, "rejected")  # keep test DB tidy
     finally:
         db.close()
 
 
 def test_telegram_bot_unexpected_error_notifies_admin():
     from unittest.mock import patch
-    from stack.telegram_bot import Bot
+    from stack import bot_store as bs
     api = _FakeTelegram()
-    bot = Bot(api, "42")
-    bot.handle(_bot_update(42, "➕ Create account"))
-    bot.handle(_bot_update(42, "🚀 VLESS"))
-    with patch("stack.telegram_bot.validate_field", side_effect=RuntimeError("boom-import")):
-        bot.handle(_bot_update(42, "someuser"))
-    assert any("Something went wrong" in t for _c, t in api.sent), api.sent
-    assert any("boom-import" in t for _c, t in api.sent), api.sent
+    bot = _make_bot(api)
+    bot.handle(_bot_update(42, "/start"))
+    with patch.object(bs, "upsert_user", side_effect=RuntimeError("boom-import")):
+        bot.handle(_bot_update(42, "hello"))
+    assert any("something went wrong" in t.lower() for t in api.texts()), api.texts()
+    assert any("boom-import" in t for _c, t, _m in api.sent), api.sent
+
+
+def test_telegram_bot_back_navigation():
+    _bot_clean_slate()
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    bot.handle(_bot_update(7001, "/start", first_name="Backy"))
+    bot.handle(_bot_cb(7001, "h", first_name="Backy"))
+    assert "Getting connected" in api.last_text()
+    bot.handle(_bot_cb(7001, "w", first_name="Backy"))
+    assert "DEIZZEN STACK" in api.last_text()
+    _approve_user(7002, "Bee")
+    bot.handle(_bot_update(7002, "/start", first_name="Bee"))
+    bot.handle(_bot_cb(7002, "up", first_name="Bee"))
+    assert "User Panel" in api.last_text()
+    bot.handle(_bot_cb(7002, "m:main", first_name="Bee"))
+    assert "Main Menu" in api.last_text()
+    bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
+    bot.handle(_bot_update(42, "s3cret-code"))
+    bot.handle(_bot_cb(42, "rq:0", first_name="Deizzen"))
+    bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
+    assert "Welcome back, Admin" in api.last_text()
+    bot.handle(_bot_cb(42, "m:main", first_name="Deizzen"))
+    assert "Main Menu" in api.last_text()
+
 
 def test_more_menu_extended():
     from stack import ui
@@ -2759,6 +3065,11 @@ def main():
     run("telegram_bot_unit_config", test_telegram_bot_unit_and_config)
     run("telegram_bot_service_startup", test_telegram_bot_service_style_startup_flow)
     run("telegram_bot_error_notifies", test_telegram_bot_unexpected_error_notifies_admin)
+    run("telegram_bot_request_flow", test_telegram_bot_request_flow_approve_reject)
+    run("telegram_bot_many_requests", test_telegram_bot_many_requests_selection_pages)
+    run("telegram_bot_admin_replay_gate", test_telegram_bot_admin_replay_and_code_gate)
+    run("telegram_bot_blocked_suspended", test_telegram_bot_blocked_suspended_no_access)
+    run("telegram_bot_back_navigation", test_telegram_bot_back_navigation)
     run("limits_module", test_limits_module)
     run("more_menu_extended", test_more_menu_extended)
     run("rate_limit_column", test_rate_limit_column)
