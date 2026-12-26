@@ -2940,14 +2940,17 @@ class Bot:
                     prev = dict(acct)
                     try:
                         from . import account_limits as al
+                        # Re-enable only when quota enforcement recorded that the
+                        # account was off because data ran out. A manual or terminal
+                        # turn-off clears this marker and never sets it.
+                        data_off = al.confirmed_data_off(db, prev["id"])
                         al.edit_limits(db, acct["protocol"], acct["username"],
                                        add_quota_gb=float(topup["gb"]))
-                        # Re-enable only when the account was off solely because
-                        # data ran out (not user-off, not admin-off).
                         old_quota = int(prev.get("quota_bytes") or 0)
                         old_used = int(prev.get("used_bytes") or 0)
                         was_out = ((prev.get("status") or "").lower() == "suspended"
-                                   and old_quota > 0 and old_used >= old_quota)
+                                   and old_quota > 0 and old_used >= old_quota
+                                   and data_off)
                         user_off = self._get_marker(db, "user_off", prev["id"]) == str(topup["tg_id"])
                         admin_off = self._get_marker(db, "admin_off", prev["id"]) == "1"
                         if was_out and not user_off and not admin_off:
@@ -2958,6 +2961,7 @@ class Bot:
                                 r_on = al.set_xray_account_enabled(db, prev["protocol"], prev["username"], True)
                                 re_enabled = bool(r_on.get("api_ok", True))
                             if re_enabled:
+                                al.mark_data_off(db, prev["id"], False)
                                 bs.log_activity(db, f"tg:{user['tg_id']}", "bot.topup_reenable",
                                                 str(prev["username"]))
                     except Exception as exc:

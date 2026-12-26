@@ -193,6 +193,8 @@ def check_quotas(db):
         
         db.conn.execute("UPDATE accounts SET status='suspended' WHERE id=?", (aid,))
         db.conn.commit()
+        from . import account_limits
+        account_limits.mark_data_off(db, aid, True)
         db.log_operation("worker", "bandwidth.quota_suspend",
                          f"{protocol}/{username}", "ok",
                          f"used={used} quota={quota}")

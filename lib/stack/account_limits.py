@@ -48,6 +48,29 @@ def _linux_username(db, username):
     return row[0] if row else username
 
 
+def mark_data_off(db, account_id, on=True):
+    """Record that an account is off because data ran out (or clear it).
+
+    Only quota enforcement sets this marker. A manual or terminal turn-off
+    clears it, so a top-up approval cannot re-enable an account that was
+    turned off by hand.
+    """
+    key = f"data_off:{int(account_id)}"
+    if on:
+        db.conn.execute("INSERT OR REPLACE INTO bot_settings(key,value) VALUES(?,'1')", (key,))
+    else:
+        db.conn.execute("DELETE FROM bot_settings WHERE key=?", (key,))
+    db.conn.commit()
+
+
+def confirmed_data_off(db, account_id):
+    """True only when quota enforcement recorded the data-off reason."""
+    row = db.conn.execute(
+        "SELECT value FROM bot_settings WHERE key=?",
+        (f"data_off:{int(account_id)}",)).fetchone()
+    return bool(row and str(row[0]) == "1")
+
+
 def validate_speed_mbps(value):
     """0/empty = unlimited; otherwise minimum 1 Mbps."""
     if value is None or str(value).strip() == "":
@@ -114,8 +137,12 @@ def _kill_user_sessions(linux_username):
     return killed
 
 
-def turn_off_ssh(db, username):
-    """Disconnect + stop internet for one SSH account. Nothing deleted."""
+def turn_off_ssh(db, username, data_quota=False):
+    """Disconnect + stop internet for one SSH account. Nothing deleted.
+
+    data_quota=True is used only by quota enforcement so the data-off reason
+    is confirmed. Manual/terminal turn-off leaves it cleared.
+    """
     row = _account_row(db, "ssh", username)
     if not row:
         raise ValueError(f"SSH account '{username}' not found")
@@ -126,6 +153,7 @@ def turn_off_ssh(db, username):
         "UPDATE accounts SET status='suspended' WHERE username=? AND protocol='ssh'",
         (username,))
     db.conn.commit()
+    mark_data_off(db, row["id"], bool(data_quota))
     db.log_operation("cli", "ssh.off", username, "ok", f"sessions_killed={killed}")
     return {"username": username, "protocol": "ssh", "on": False,
             "sessions_disconnected": killed}
@@ -149,6 +177,7 @@ def turn_on_ssh(db, username):
         "UPDATE accounts SET status='active' WHERE username=? AND protocol='ssh'",
         (username,))
     db.conn.commit()
+    mark_data_off(db, row["id"], False)
     db.log_operation("cli", "ssh.on", username, "ok")
     return {"username": username, "protocol": "ssh", "on": True}
 
@@ -255,8 +284,12 @@ def _xray_api_user(protocol, action, email):
     return rc == 0, (err or out or "").strip()
 
 
-def set_xray_account_enabled(db, protocol, username, enabled):
-    """Turn one Xray account on/off via API + save to config (no restart)."""
+def set_xray_account_enabled(db, protocol, username, enabled, data_quota=False):
+    """Turn one Xray account on/off via API + save to config (no restart).
+
+    data_quota=True is used only by quota enforcement so the data-off reason
+    is confirmed. Manual/terminal turn-off leaves it cleared.
+    """
     from . import xray_accounts as xa
     row = _account_row(db, protocol, username)
     if not row:
@@ -299,6 +332,7 @@ def set_xray_account_enabled(db, protocol, username, enabled):
         new_status = "suspended"
     db.conn.execute("UPDATE accounts SET status=? WHERE id=?", (new_status, row["id"]))
     db.conn.commit()
+    mark_data_off(db, row["id"], bool(data_quota) if not enabled else False)
     db.log_operation("cli", f"{protocol}.{'on' if enabled else 'off'}", username, "ok",
                      f"api={'ok' if api_ok else api_detail}")
     return {"username": username, "protocol": protocol, "on": enabled,
@@ -414,11 +448,12 @@ def enforce_all_limits(db):
     for r in rows:
         try:
             if r["protocol"] == "ssh":
-                results["quotas"].append(turn_off_ssh(db, r["username"]))
+                results["quotas"].append(turn_off_ssh(db, r["username"], data_quota=True))
                 results["quotas"][-1]["reason"] = "data quota reached"
             else:
                 results["quotas"].append(
-                    set_xray_account_enabled(db, r["protocol"], r["username"], False))
+                    set_xray_account_enabled(db, r["protocol"], r["username"], False,
+                                             data_quota=True))
         except Exception as e:
             results["quotas"].append({"username": r["username"], "error": str(e)})
     for r in db.conn.execute(

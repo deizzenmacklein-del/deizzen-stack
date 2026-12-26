@@ -1605,7 +1605,8 @@ def _bot_clean_slate():
         except Exception:
             pass
         db.conn.execute("DELETE FROM bot_settings WHERE key='maintenance' OR key LIKE 'user_off:%' "
-                        "OR key LIKE 'admin_off:%' OR key LIKE 'alerts:%' OR key LIKE 'hc_report:%'")
+                        "OR key LIKE 'admin_off:%' OR key LIKE 'data_off:%' "
+                        "OR key LIKE 'alerts:%' OR key LIKE 'hc_report:%'")
         db.conn.commit()
     finally:
         db.close()
@@ -4655,10 +4656,101 @@ def test_telegram_bot_alert_settings_and_reminders():
         db.close()
 
 
+def test_data_off_marker_quota_vs_terminal():
+    # Only quota enforcement sets the confirmed data-off marker. Manual or
+    # terminal turn-off clears it (never sets it), and turning on clears it.
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import account_limits as al
+    from stack import bandwidth
+    from stack import ssh_accounts as ssh
+    from stack import xray_accounts as xa
+    tmp_db = TEST_DIR / "dataoff-test.db"
+    try:
+        tmp_db.unlink()
+    except FileNotFoundError:
+        pass
+    db = DB(str(tmp_db))
+    gib = 1024 ** 3
+    try:
+        qid = _db_ssh_account(db, "qssh", None, days=20, quota_gb=10, used_bytes=10 * gib)
+        oid = _db_ssh_account(db, "offssh", None, days=20, quota_gb=10, used_bytes=10 * gib)
+        db.conn.execute(
+            "INSERT INTO accounts (username, protocol, status, created_at, expires_at, quota_bytes, used_bytes) "
+            "VALUES ('qx', 'vless', 'active', '2026-01-01T00:00:00Z', '2027-01-01T00:00:00Z', ?, ?)",
+            (10 * gib, 10 * gib))
+        xid = db.conn.execute("SELECT id FROM accounts WHERE username='qx'").fetchone()[0]
+        db.conn.commit()
+
+        def xcfg():
+            return {"inbounds": [{"protocol": "vless",
+                                  "settings": {"clients": [{"id": "11111111-2222-3333-4444-555555555555",
+                                                            "email": "qx@vless"}]}}]}
+
+        # Quota enforcement (usage worker) sets the marker for SSH and Xray.
+        with patch.object(al, "_run", return_value=(0, "", "")), \
+             patch.object(al, "_kill_user_sessions", return_value=0), \
+             patch.object(al, "enforce_ssh_device_limit", return_value={}), \
+             patch.object(al, "reapply_all_ssh_speed_limits", return_value=[]), \
+             patch.object(xa, "xray_config_path", return_value=str(TEST_DIR / "xray-dataoff.json")), \
+             patch.object(xa, "_load_config", return_value=xcfg()), \
+             patch.object(xa, "_save_config"), \
+             patch.object(xa, "_validate_config", return_value=(True, "")), \
+             patch.object(al, "_xray_api_user", return_value=(True, "ok")):
+            res = al.enforce_all_limits(db)
+        assert any(r.get("username") == "qssh" for r in res["quotas"]), res
+        assert al.confirmed_data_off(db, qid)
+        assert db.conn.execute("SELECT status FROM accounts WHERE id=?", (qid,)).fetchone()[0] == "suspended"
+        assert al.confirmed_data_off(db, xid)
+        assert db.conn.execute("SELECT status FROM accounts WHERE id=?", (xid,)).fetchone()[0] == "suspended"
+        # Terminal SSH turn-off clears any marker and never sets one.
+        al.mark_data_off(db, oid, True)
+        with patch.object(al, "_run", return_value=(0, "", "")), \
+             patch.object(al, "_kill_user_sessions", return_value=0):
+            r = al.turn_off_ssh(db, "offssh")
+        assert r["on"] is False and not al.confirmed_data_off(db, oid)
+        # Xray: quota-off sets the marker; manual/terminal off clears it;
+        # turning the account on also clears it.
+        def run_x(enabled, data_quota=False):
+            with patch.object(xa, "xray_config_path", return_value=str(TEST_DIR / "xray-dataoff.json")), \
+                 patch.object(xa, "_load_config", return_value=xcfg()), \
+                 patch.object(xa, "_save_config"), \
+                 patch.object(xa, "_validate_config", return_value=(True, "")), \
+                 patch.object(al, "_xray_api_user", return_value=(True, "ok")):
+                return al.set_xray_account_enabled(db, "vless", "qx", enabled, data_quota=data_quota)
+        db.conn.execute("UPDATE accounts SET status='active' WHERE id=?", (xid,))
+        db.conn.commit()
+        run_x(False, data_quota=True)
+        assert al.confirmed_data_off(db, xid)
+        run_x(False)  # terminal/manual off
+        assert not al.confirmed_data_off(db, xid)
+        al.mark_data_off(db, xid, True)
+        run_x(True)
+        assert not al.confirmed_data_off(db, xid)
+        # bandwidth quota worker also sets the confirmed data-off marker.
+        db.conn.execute("UPDATE accounts SET status='suspended' WHERE id=?", (xid,))
+        db.conn.execute("UPDATE accounts SET status='active' WHERE id=?", (qid,))
+        db.conn.commit()
+        al.mark_data_off(db, qid, False)
+        with patch.object(ssh, "_run", return_value=(0, "", "")), \
+             patch.object(ssh, "_sudo", side_effect=lambda cmd: cmd):
+            out = bandwidth.check_quotas(db)
+        assert any(r["username"] == "qssh" and r["ok"] for r in out), out
+        assert al.confirmed_data_off(db, qid)
+        assert db.conn.execute("SELECT status FROM accounts WHERE id=?", (qid,)).fetchone()[0] == "suspended"
+    finally:
+        db.close()
+        try:
+            tmp_db.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def test_telegram_bot_topup_and_renewal_reenable_rules():
-    # Approved top-up re-enables only an account that was off solely because
-    # data ran out (no user-off or admin-off marker). Renewed Xray accounts
-    # are put back into the live config.
+    # Approved top-up re-enables only an account that quota enforcement
+    # recorded as off because data ran out, and no user-off/admin-off marker
+    # exists. Accounts turned off from the terminal (suspended, over quota,
+    # no data-off marker) are never re-enabled by top-up or renewal approval.
     from unittest.mock import patch
     from stack.db import DB
     from stack import xray_accounts as xa
@@ -4667,44 +4759,66 @@ def test_telegram_bot_topup_and_renewal_reenable_rules():
     _bot_clean_slate()
     _approve_user(8801, "John", "john")
     gib = 1024 ** 3
-    names = ("tpxq", "tpxu", "tpxa", "rnxq")
+    xnames = ("tpxq", "tpxu", "tpxa", "tpxo", "rnxq", "rnxo")
     db = DB()
     try:
-        for name in names:
+        for name in xnames:
             xa.create_xray_account(db, "vless", name, days=20)
-        ids = {n: db.conn.execute("SELECT id FROM accounts WHERE username=?", (n,)).fetchone()[0] for n in names}
-        for n in names:
+        ids = {n: db.conn.execute("SELECT id FROM accounts WHERE username=?", (n,)).fetchone()[0] for n in xnames}
+        for n in xnames:
             bs.set_owner(db, ids[n], 8801)
-        for n in ("tpxq", "tpxu", "tpxa"):
+        for n in ("tpxq", "tpxu", "tpxa", "tpxo"):
             db.conn.execute("UPDATE accounts SET quota_bytes=?, used_bytes=?, status='suspended' WHERE id=?",
                             (10 * gib, 10 * gib, ids[n]))
-        db.conn.execute("UPDATE accounts SET expires_at='2020-01-01T00:00:00Z', status='expired' WHERE id=?",
-                        (ids["rnxq"],))
+        # Confirmed data-off: quota enforcement turned it off.
+        al.mark_data_off(db, ids["tpxq"], True)
+        # User-off and admin-off stay off on top-up.
         bs.set_setting(db, f"user_off:{ids['tpxu']}", "8801")
         bs.set_setting(db, f"admin_off:{ids['tpxa']}", "1")
+        # tpxo: terminal-off look-alike (suspended, over quota, no marker).
+        # rnxq: expired account; renewal puts its client back.
+        db.conn.execute("UPDATE accounts SET expires_at='2020-01-01T00:00:00Z', status='expired' WHERE id=?",
+                        (ids["rnxq"],))
+        # rnxo: turned off from the terminal, even though its date passed.
+        db.conn.execute("UPDATE accounts SET expires_at='2020-01-01T00:00:00Z', status='suspended' WHERE id=?",
+                        (ids["rnxo"],))
         db.conn.commit()
-        sids = {n: _db_ssh_account(db, n, 8801, days=20, quota_gb=10, used_bytes=10 * gib, status="suspended")
-                for n in ("tpsq", "tpsu")}
+        sids = {}
+        for n, quota in (("tpsq", True), ("tpsu", True), ("tpso", True), ("rnso", False)):
+            sids[n] = _db_ssh_account(db, n, 8801, days=20,
+                                      quota_gb=10 if quota else 0,
+                                      used_bytes=10 * gib if quota else 0,
+                                      status="suspended")
+        al.mark_data_off(db, sids["tpsq"], True)
         bs.set_setting(db, f"user_off:{sids['tpsu']}", "8801")
-        topups = {n: bs.create_topup(db, 8801, ids[n], 5) for n in ("tpxq", "tpxu", "tpxa")}
-        topups.update({n: bs.create_topup(db, 8801, sids[n], 5) for n in ("tpsq", "tpsu")})
-        rid = bs.create_renewal(db, 8801, ids["rnxq"], days=30)["id"]
+        # rnso: turned off from the terminal, even though its date passed.
+        db.conn.execute("UPDATE accounts SET expires_at='2020-01-01T00:00:00Z' WHERE id=?", (sids["rnso"],))
+        db.conn.commit()
+        topups = {n: bs.create_topup(db, 8801, ids[n], 5) for n in ("tpxq", "tpxu", "tpxa", "tpxo")}
+        topups.update({n: bs.create_topup(db, 8801, sids[n], 5) for n in ("tpsq", "tpsu", "tpso")})
+        rids = {n: bs.create_renewal(db, 8801, ids[n], days=30)["id"] for n in ("rnxq", "rnxo")}
+        rids["rnso"] = bs.create_renewal(db, 8801, sids["rnso"], days=30)["id"]
     finally:
         db.close()
     api = _FakeTelegram()
     bot = _make_bot(api)
     enable_calls = []
+    run_calls = []
     def fake_enable(db_, protocol, username, enabled):
         enable_calls.append((protocol, username, enabled))
         db_.conn.execute("UPDATE accounts SET status=? WHERE username=? AND protocol=?",
                          ("active" if enabled else "suspended", username, protocol))
         db_.conn.commit()
         return {"username": username, "protocol": protocol, "on": enabled, "api_ok": True}
+    def fake_run(cmd, timeout=15):
+        run_calls.append(list(cmd))
+        return 0, "", ""
     expectations = {
         "tpxq": ("vless", True), "tpxu": ("vless", False), "tpxa": ("vless", False),
-        "tpsq": ("ssh", True), "tpsu": ("ssh", False),
+        "tpxo": ("vless", False), "tpsq": ("ssh", True), "tpsu": ("ssh", False),
+        "tpso": ("ssh", False),
     }
-    with patch.object(al, "_run", return_value=(0, "", "")), \
+    with patch.object(al, "_run", side_effect=fake_run), \
          patch.object(al, "set_xray_account_enabled", side_effect=fake_enable):
         for name, (proto, should_on) in expectations.items():
             bot.handle(_bot_cb(42, f"tp:a:{topups[name]['id']}", first_name="Owner"))
@@ -4717,19 +4831,36 @@ def test_telegram_bot_topup_and_renewal_reenable_rules():
             db = DB()
             try:
                 row = db.conn.execute("SELECT status, quota_bytes FROM accounts WHERE username=?", (name,)).fetchone()
+                marker = al.confirmed_data_off(db, topups[name]["account_id"])
             finally:
                 db.close()
             assert int(row["quota_bytes"]) == 15 * gib, (name, row["quota_bytes"])
             assert row["status"] == ("active" if should_on else "suspended"), (name, row["status"])
+            assert marker is False, (name, marker)
         assert enable_calls == [("vless", "tpxq", True)], enable_calls
+        run_on = [c for c in run_calls if "usermod" in c and "-U" in c]
+        assert run_on == [["usermod", "-U", "tpsq"]], run_on
         # Renewal of an expired Xray account puts the client back in config.
         enable_calls.clear()
-        bot.handle(_bot_cb(42, f"rr:a:{rid}", first_name="Owner"))
+        bot.handle(_bot_cb(42, f"rr:a:{rids['rnxq']}", first_name="Owner"))
         assert enable_calls == [("vless", "rnxq", True)], enable_calls
+        # Renewal of a terminal-off Xray account never re-enables it.
+        enable_calls.clear()
+        bot.handle(_bot_cb(42, f"rr:a:{rids['rnxo']}", first_name="Owner"))
+        assert enable_calls == [], enable_calls
+        # Renewal of a terminal-off SSH account never re-enables it.
+        run_calls.clear()
+        bot.handle(_bot_cb(42, f"rr:a:{rids['rnso']}", first_name="Owner"))
+        assert not any("usermod" in c and "-U" in c for c in run_calls), run_calls
         db = DB()
         try:
             row = db.conn.execute("SELECT status, expires_at FROM accounts WHERE id=?", (ids["rnxq"],)).fetchone()
             assert row["status"] == "active" and row["expires_at"] > "2026", row
+            for key in ("rnxo",):
+                st = db.conn.execute("SELECT status FROM accounts WHERE id=?", (ids[key],)).fetchone()[0]
+                assert st == "suspended", (key, st)
+            st = db.conn.execute("SELECT status FROM accounts WHERE id=?", (sids["rnso"],)).fetchone()[0]
+            assert st == "suspended", st
             ops = db.conn.execute("SELECT action FROM operations WHERE action LIKE 'bot.%reenable%' "
                                   "OR action='bot.renewal_approve'").fetchall()
             assert any(r["action"] == "bot.topup_reenable" for r in ops), ops
@@ -4737,12 +4868,12 @@ def test_telegram_bot_topup_and_renewal_reenable_rules():
         finally:
             db.close()
         last_user = [t for c, t, _m in api.sent if str(c) == "8801"][-1]
-        assert "renewal for 'rnxq' was approved" in last_user, last_user
+        assert "renewal for 'rnso' was approved" in last_user, last_user
     db = DB()
     try:
-        for name in names:
+        for name in xnames:
             xa.delete_xray_account(db, "vless", name)
-        for name in ("tpsq", "tpsu"):
+        for name in ("tpsq", "tpsu", "tpso", "rnso"):
             db.conn.execute("DELETE FROM accounts WHERE protocol='ssh' AND username=?", (name,))
         db.conn.commit()
     finally:
@@ -6098,6 +6229,7 @@ def main():
     run("telegram_bot_usage_history", test_telegram_bot_usage_history_recorded_only)
     run("telegram_bot_alert_settings", test_telegram_bot_alert_settings_and_reminders)
     run("telegram_bot_topup_reenable_rules", test_telegram_bot_topup_and_renewal_reenable_rules)
+    run("data_off_marker_quota_vs_terminal", test_data_off_marker_quota_vs_terminal)
     run("updater_restarts_bot", test_updater_restarts_bot_after_update)
     run("limits_module", test_limits_module)
     run("more_menu_extended", test_more_menu_extended)
