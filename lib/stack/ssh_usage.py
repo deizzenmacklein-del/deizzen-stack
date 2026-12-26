@@ -23,8 +23,12 @@ for live managed sockets, so a ledger row arriving just after close can
 still be attributed. Rows that cannot be attributed are kept for a few
 collector passes, then dropped with the row deleted (never guessed).
 """
+import json
+import os
 import re
 import subprocess
+import sys
+from pathlib import Path
 
 from . import bandwidth
 
@@ -94,12 +98,56 @@ def parse_sockets(output):
     for socket in sockets:
         if not socket["pids"]:
             continue
+        all_pids = []
+        for raw_pid, _raw_fd in socket["pids"]:
+            if raw_pid.isdigit() and int(raw_pid) not in all_pids:
+                all_pids.append(int(raw_pid))
         pid, fd = socket["pids"][0]
         out.append({"key": f"{pid}:{fd}:{socket['local']}:{socket['peer']}",
-                    "pid": int(pid), "local": socket["local"],
+                    "pid": int(pid), "pids": all_pids or [int(pid)],
+                    "local": socket["local"],
                     "peer": socket["peer"], "uplink": socket["uplink"],
                     "downlink": socket["downlink"]})
     return out
+
+
+def speed_map_path():
+    return (os.environ.get("DEIZZEN_SPEED_MAP_PATH")
+            or "/run/deizzen-stack/ssh_speed_map.json")
+
+
+def publish_speed_map(db):
+    """Write the live port->speed map for the unprivileged relay service.
+
+    The collector runs as root, but deizzen-ssh-http cannot read the
+    0700 database directory. A small world-readable runtime file (0644)
+    carries the same data, so the relay can apply limits without DB access.
+    """
+    try:
+        rows = db.conn.execute(
+            "SELECT s.peer_port, a.rate_limit_kbps FROM ssh_tunnel_seen s "
+            "JOIN accounts a ON a.id=s.account_id "
+            "WHERE a.protocol='ssh' AND a.status='active' "
+            "AND a.rate_limit_kbps>0").fetchall()
+        data = {str(int(port)): int(kbps)
+                for port, kbps in rows if port is not None and int(kbps or 0) > 0}
+        path = Path(speed_map_path())
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(path.parent, 0o755)
+        except OSError:
+            pass
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(data))
+        try:
+            os.chmod(tmp, 0o644)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+        return data
+    except Exception as exc:
+        print(f"ssh speed map publish error: {exc}", file=sys.stderr, flush=True)
+        return None
 
 
 def _table_exists(db, name):
@@ -168,9 +216,16 @@ def collect_ssh_usage(db, output=None, uid_lookup=None):
     parsed = parse_sockets(output)
     live_by_peer_port = {}
     for socket in parsed:
+        # A socket can be listed with several PIDs (sshd monitor/session).
+        # Check every PID, not only the first: the first may be root or the
+        # sshd privsep user while a later PID is the account's session.
+        account = None
+        for pid in socket.get("pids") or [socket["pid"]]:
+            account = accounts.get(uid_lookup(pid))
+            if account:
+                break
         # Remember every managed socket (even with 0 bytes yet) so a relay
         # ledger row for a just-closed tunnel can be attributed by port.
-        account = accounts.get(uid_lookup(socket["pid"]))
         if account:
             port = _peer_port(socket["peer"])
             if port is not None:
@@ -192,6 +247,9 @@ def collect_ssh_usage(db, output=None, uid_lookup=None):
         db.conn.execute(
             "DELETE FROM ssh_tunnel_seen WHERE passes>?",
             (LEDGER_TTL_PASSES,))
+        # Publish after updating the mapping so the relay sees new and
+        # removed tunnels even when it runs as an unprivileged service user.
+        publish_speed_map(db)
     previous = {r["socket_key"]: dict(r) for r in db.conn.execute(
         "SELECT socket_key,account_id,uplink_bytes,downlink_bytes FROM ssh_socket_samples")}
     deltas = {}

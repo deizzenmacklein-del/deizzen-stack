@@ -638,8 +638,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User={DEIZZEN_USER}
-Group={DEIZZEN_USER}
+# The relay reads the root-only SQLite database for per-tunnel speed limits.
+User=root
+Group=root
 ExecStart=/usr/bin/python3 {OPT}/lib/stack/ssh_http.py --host 0.0.0.0 --port {args.ssh_ws_port} --target-host 127.0.0.1 --target-port 22
 Restart=on-failure
 RestartSec=2s

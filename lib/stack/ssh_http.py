@@ -60,29 +60,84 @@ def _backend_peer_port(bw):
 # collector maintains in ssh_tunnel_seen, refreshed from the DB. The
 # lookup is cached briefly and re-read when it changes, so edits apply
 # to live tunnels. No mapping / no limit = unlimited, exactly as before.
-_SPEED_CACHE = {"at": 0.0, "map": {}}
+_SPEED_CACHE = {"at": 0.0, "map": {}, "last_error": "", "last_error_at": 0.0}
+_SPEED_MAP_DEFAULT = "/run/deizzen-stack/ssh_speed_map.json"
+
+def _speed_map_path():
+    return os.environ.get("DEIZZEN_SPEED_MAP_PATH") or _SPEED_MAP_DEFAULT
+
+def _read_runtime_speed_map():
+    """Read the root-published port->kbps map; None when the file is absent."""
+    import json as _json
+    path = _speed_map_path()
+    if not path or not os.path.exists(path):
+        return None
+    with open(path, "r", encoding="utf-8") as fh:
+        raw = _json.load(fh)
+    if not isinstance(raw, dict):
+        raise ValueError("speed map is not a JSON object")
+    return {int(port): int(kbps or 0) for port, kbps in raw.items()}
+
+def _read_db_speed_map():
+    import sqlite3
+    fresh = {}
+    conn = sqlite3.connect(f"file:{_ledger_db_path()}?mode=ro", uri=True, timeout=3)
+    try:
+        for port, kbps in conn.execute(
+                "SELECT s.peer_port, a.rate_limit_kbps FROM ssh_tunnel_seen s "
+                "JOIN accounts a ON a.id=s.account_id "
+                "WHERE a.protocol='ssh' AND a.status='active' "
+                "AND a.rate_limit_kbps>0"):
+            fresh[int(port)] = int(kbps or 0)
+    finally:
+        conn.close()
+    return fresh
+
+def _log_speed_lookup_error(source, exc):
+    """Log lookup failures without flooding the journal every 2 seconds."""
+    import time as _t
+    now = _t.monotonic()
+    message = f"{type(exc).__name__}: {exc}"
+    if (message != _SPEED_CACHE.get("last_error")
+            or now - float(_SPEED_CACHE.get("last_error_at") or 0.0) > 60.0):
+        log.warning("speed limit lookup failed (%s): %s; using last known map",
+                    source, message)
+        _SPEED_CACHE["last_error"] = message
+        _SPEED_CACHE["last_error_at"] = now
 
 def _speed_kbps_for_port(peer_port):
-    """rate_limit_kbps for the account owning this backend port (0 = none)."""
+    """rate_limit_kbps for the account owning this backend port (0 = none).
+
+    Reads the root-published runtime map first (the relay service user
+    cannot read the 0700 database directory), then falls back to a
+    read-only DB query. Errors are logged and keep the last known map.
+    """
     if not peer_port:
         return 0
     import time as _t
     now = _t.monotonic()
     if now - _SPEED_CACHE["at"] > 2.0:
-        fresh = {}
+        fresh = None
+        error = None
+        source = ""
         try:
-            import sqlite3
-            conn = sqlite3.connect(f"file:{_ledger_db_path()}?mode=ro", uri=True, timeout=3)
+            fresh = _read_runtime_speed_map()
+            source = "map"
+        except Exception as exc:
+            error = exc
+            source = "map"
+        if fresh is None:
             try:
-                for port, kbps in conn.execute(
-                        "SELECT s.peer_port, a.rate_limit_kbps FROM ssh_tunnel_seen s "
-                        "JOIN accounts a ON a.id=s.account_id "
-                        "WHERE a.protocol='ssh' AND a.rate_limit_kbps>0"):
-                    fresh[int(port)] = int(kbps or 0)
-            finally:
-                conn.close()
-        except Exception:
-            fresh = _SPEED_CACHE["map"]  # keep last known on DB hiccup
+                fresh = _read_db_speed_map()
+                source = "database"
+                error = None
+            except Exception as exc:
+                error = exc
+                source = "database"
+        if error is not None:
+            _log_speed_lookup_error(source, error)
+        if fresh is None:
+            fresh = _SPEED_CACHE["map"]  # keep last known on lookup failure
         _SPEED_CACHE["map"] = fresh
         _SPEED_CACHE["at"] = now
     return _SPEED_CACHE["map"].get(int(peer_port), 0)

@@ -178,6 +178,8 @@ def list_xray_accounts(db, protocol=None, status=None):
     if status:
         base += " AND a.status = ?"
         params.append(status)
+    else:
+        base += " AND a.status != 'deleted'"
     base += " ORDER BY a.created_at DESC"
     return [dict(r) for r in db.conn.execute(base, params).fetchall()]
 
@@ -247,26 +249,58 @@ def delete_xray_account(db, protocol, name):
         (name, protocol)).fetchone()
     if not row:
         raise ValueError(f"account '{name}' not found for {protocol}")
+    if (row["status"] or "").lower() == "deleted":
+        return {"username": name, "protocol": protocol, "deleted": True,
+                "already": True}
 
-    cfg_path = xray_config_path()
-    cfg = _load_config(cfg_path)
-    inbound = _find_inbound(cfg, protocol)
-    if inbound:
-        previous_cfg = copy.deepcopy(cfg)
-        email = _make_email(name, protocol)
-        clients = inbound.get("settings", {}).get("clients", [])
-        before = len(clients)
-        inbound["settings"]["clients"] = [c for c in clients if c.get("email") != email]
-        if len(inbound["settings"]["clients"]) != before:
-            _save_validate_activate(cfg, cfg_path, previous_cfg)
+    email = _make_email(name, protocol)
+    warning = ""
+    # End live Xray sessions first through the API (best effort).
+    try:
+        from . import account_limits as al
+        al._xray_api_user(protocol, "deluser", email)
+    except Exception as exc:
+        warning = str(exc)
+        print(f"xray delete API warning for {protocol}/{name}: {exc}", flush=True)
+    # Remove the client from the stored config. A missing/invalid config or
+    # a failed restart must not leave the account undeletable in the bot.
+    try:
+        cfg_path = xray_config_path()
+        if cfg_path.exists():
+            cfg = _load_config(cfg_path)
+            inbound = _find_inbound(cfg, protocol)
+            if inbound:
+                previous_cfg = copy.deepcopy(cfg)
+                clients = inbound.get("settings", {}).get("clients", [])
+                before = len(clients)
+                inbound["settings"]["clients"] = [c for c in clients
+                                                  if c.get("email") != email]
+                if len(inbound["settings"]["clients"]) != before:
+                    try:
+                        _save_validate_activate(cfg, cfg_path, previous_cfg)
+                    except Exception as exc:
+                        # Keep the client removed in the stored config even if
+                        # validation/activation failed; DB delete still wins.
+                        warning = str(exc)
+                        print(f"xray delete activate warning for {protocol}/{name}: {exc}",
+                              flush=True)
+                        try:
+                            _save_config(cfg, cfg_path)
+                        except Exception:
+                            _save_config(previous_cfg, cfg_path)
+    except Exception as exc:
+        warning = warning or str(exc)
+        print(f"xray delete config warning for {protocol}/{name}: {exc}", flush=True)
 
     db.conn.execute("UPDATE accounts SET status='deleted' WHERE id=?", (row["id"],))
     db.conn.execute(
         "UPDATE protocol_credentials SET active=0 WHERE account_id=?",
         (row["id"],))
     db.conn.commit()
-    db.log_operation("cli", f"{protocol}.delete", name, "ok")
-    return {"username": name, "protocol": protocol, "deleted": True}
+    db.log_operation("cli", f"{protocol}.delete", name, "ok",
+                     f"warning={warning}" if warning else "ok")
+    return {"username": name, "protocol": protocol, "deleted": True,
+            "warning": warning}
 
 def expire_due_accounts_xray(db):
     now = _now()

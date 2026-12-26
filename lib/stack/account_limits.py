@@ -107,7 +107,8 @@ def set_creation_limits(db, protocol, username, quota_gb=0, device_limit=0,
     quota_bytes = validate_quota_gb(quota_gb)
     devices = validate_device_limit(device_limit)
     mbps = validate_speed_mbps(speed_mbps)
-    kbps = int(mbps * 1024) if mbps else 0
+    # Xray protocols have no per-user speed limit; only SSH stores one.
+    kbps = int(mbps * 1024) if (mbps and protocol == "ssh") else 0
     db.conn.execute(
         "UPDATE accounts SET quota_bytes=?, device_limit=?, rate_limit_kbps=? "
         "WHERE username=? AND protocol=?",
@@ -260,6 +261,30 @@ def reapply_all_ssh_speed_limits(db):
     return results
 
 
+def apply_plan_speed(db, plan_id, speed_mbps):
+    """Apply a plan's SSH speed (Mbps per device) to its live SSH accounts."""
+    mbps = validate_speed_mbps(speed_mbps)
+    kbps = int(mbps * 1024) if mbps else 0
+    rows = db.conn.execute(
+        "SELECT a.id, a.username FROM accounts a "
+        "JOIN bot_ownership o ON o.account_id=a.id "
+        "JOIN bot_users u ON u.tg_id=o.tg_id "
+        "WHERE u.plan_id=? AND a.protocol='ssh' AND a.status!='deleted'",
+        (int(plan_id),)).fetchall()
+    results = []
+    for r in rows:
+        db.conn.execute("UPDATE accounts SET rate_limit_kbps=? WHERE id=?",
+                        (kbps, r["id"]))
+        db.conn.commit()
+        try:
+            info = apply_ssh_speed_limit(db, r["username"])
+        except Exception as exc:
+            info = {"username": r["username"], "error": str(exc)}
+        info["rate_limit_kbps"] = kbps
+        results.append(info)
+    return results
+
+
 # ------------------------------------------------------------------ Xray on/off
 
 def _xray_api_address():
@@ -393,7 +418,8 @@ def edit_limits(db, protocol, username, quota_gb=None, device_limit=None,
         updates["device_limit"] = validate_device_limit(device_limit)
     if speed_mbps is not None:
         mbps = validate_speed_mbps(speed_mbps)
-        updates["rate_limit_kbps"] = int(mbps * 1024) if mbps else 0
+        if protocol == "ssh":
+            updates["rate_limit_kbps"] = int(mbps * 1024) if mbps else 0
     if reset_used:
         updates["used_bytes"] = 0
     if updates:

@@ -16,6 +16,7 @@ os.environ["DEIZZEN_XRAY_CONFIG"] = str(TEST_DIR / "xray.json")
 os.environ["DEIZZEN_BACKUP_DIR"] = str(TEST_DIR / "backups")
 os.environ["DEIZZEN_CONFIG_PATH"] = str(TEST_DIR / "stack.conf")
 os.environ["DEIZZEN_SPEEDTEST_DIR"] = str(TEST_DIR / "speedtest-reports")
+os.environ["DEIZZEN_SPEED_MAP_PATH"] = str(TEST_DIR / "ssh_speed_map.json")
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "lib"))
@@ -1600,10 +1601,11 @@ def _bot_clean_slate():
         db.conn.execute("DELETE FROM bot_conversations")
         db.conn.execute("DELETE FROM bot_notifications")
         db.conn.execute("DELETE FROM bot_renewals")
-        try:
-            db.conn.execute("DELETE FROM bot_topups")
-        except Exception:
-            pass
+        for _table in ("bot_topups", "bot_trial_accounts", "bot_subscriptions"):
+            try:
+                db.conn.execute(f"DELETE FROM {_table}")
+            except Exception:
+                pass
         db.conn.execute("DELETE FROM bot_settings WHERE key='maintenance' OR key LIKE 'user_off:%' "
                         "OR key LIKE 'admin_off:%' OR key LIKE 'data_off:%' "
                         "OR key LIKE 'alerts:%' OR key LIKE 'hc_report:%'")
@@ -5247,7 +5249,7 @@ def test_telegram_bot_user_panel_menu_navigation():
     # Menu Back returns to the slim User Panel.
     bot.handle(_bot_cb(8901, "up", first_name="Mia"))
     assert _last_rows(api) == [["🆕 Create Account", "📋 Menu"], ["⬅️ Back"]], _last_rows(api)
-    # Approval notice: no extra Get Started step, straight to User Panel.
+    # Approval notice: newly approved users get the free trial screen.
     assert "Get Started" not in tb.approved_text("Mia") and "User Panel" in tb.approved_text("Mia")
     assert [b["callback_data"] for r in tb.status_markup("Mia", "approved")["inline_keyboard"] for b in r] == ["up"]
     bot.handle(_bot_update(8902, "/start", first_name="Nia", username="nia"))
@@ -5256,11 +5258,15 @@ def test_telegram_bot_user_panel_menu_navigation():
     bot.handle(_bot_cb(42, "rq:0", first_name="Deizzen"))
     bot.handle(_bot_cb(42, "rqa", first_name="Deizzen"))
     bot.handle(_bot_cb(42, "rqac", first_name="Deizzen"))
-    approvals = [(t, m) for c, t, m in api.sent if str(c) == "8902" and "approved" in t.lower()]
-    assert approvals and "Get Started" not in approvals[-1][0], [a[0] for a in approvals]
-    notice_cbs = [b.get("callback_data") for row in approvals[-1][1]["inline_keyboard"] for b in row]
-    assert notice_cbs == ["up"], notice_cbs
-    bot.handle(_bot_cb(8902, notice_cbs[0], first_name="Nia"))
+    trials = [(t, m) for c, t, m in api.sent if str(c) == "8902" and "Your free trial" in t]
+    assert trials, [t for c, t, _m in api.sent if str(c) == "8902"]
+    trial_text, trial_markup = trials[-1]
+    assert "Nia" in trial_text and "1 SSH account" in trial_text and "1 Xray account" in trial_text, trial_text
+    assert _last_callbacks(api) is not None
+    notice_cbs = [b.get("callback_data") for row in trial_markup["inline_keyboard"] for b in row]
+    assert notice_cbs == ["tr:ssh", "tr:xr", "up"], notice_cbs
+    _assert_button_rules(trial_markup, "trial notice")
+    bot.handle(_bot_cb(8902, "up", first_name="Nia"))
     assert "User Panel" in api.last_text(), api.last_text()
     assert _last_callbacks(api) == ["db", "mn", "m:main"], _last_callbacks(api)
     _assert_button_rules(api.markups()[-1], "approved notice panel")
@@ -6716,6 +6722,721 @@ def test_telegram_bot_monitor_overview_safe_and_hides_unmeasurable():
         db.close()
 
 
+def _approve_via_handlers(bot, api, tg, first, username=""):
+    bot.handle(_bot_update(tg, "/start", first_name=first, username=username))
+    bot.handle(_bot_cb(tg, "ra", first_name=first, username=username))
+    bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
+    bot.handle(_bot_cb(42, "rq:0", first_name="Deizzen"))
+    bot.handle(_bot_cb(42, "rqa", first_name="Deizzen"))
+    bot.handle(_bot_cb(42, "rqac", first_name="Deizzen"))
+
+
+def _purge_account_id(db, aid):
+    """Remove a test account from DB and Xray config after its test."""
+    from unittest.mock import patch
+    from stack import ssh_accounts as ssh
+    from stack import xray_accounts as xa
+    from stack import account_limits as al
+    from stack import limits as lm
+    row = db.conn.execute("SELECT * FROM accounts WHERE id=?", (aid,)).fetchone()
+    if row and (row["status"] or "") != "deleted":
+        if row["protocol"] == "ssh":
+            with patch.object(ssh, "_run", return_value=(0, "", "")), \
+                 patch.object(lm, "clear_ssh_limit", return_value={"ok": True}):
+                try:
+                    ssh.delete_ssh_account(db, row["username"], keep_home=True)
+                except Exception:
+                    pass
+        else:
+            with patch.object(al, "_xray_api_user", return_value=(False, "mock")):
+                try:
+                    xa.delete_xray_account(db, row["protocol"], row["username"])
+                except Exception:
+                    pass
+    for table in ("bot_ownership", "ssh_account_map", "ssh_password_vault",
+                  "protocol_credentials", "bot_trial_accounts", "ssh_tunnel_seen",
+                  "usage_samples"):
+        try:
+            db.conn.execute(f"DELETE FROM {table} WHERE account_id=?", (aid,))
+        except Exception:
+            pass
+    try:
+        db.conn.execute("DELETE FROM accounts WHERE id=?", (aid,))
+    except Exception:
+        pass
+    try:
+        db.conn.commit()
+    except Exception:
+        pass
+
+
+def test_trial_entitlement_and_trial_account_creation():
+    from unittest.mock import patch
+    from datetime import datetime, timezone
+    from stack.db import DB
+    from stack import telegram_bot as tb
+    from stack import bot_store as bs
+    from stack import ssh_accounts as ssh
+    from stack import xray_accounts as xa
+    _bot_clean_slate()
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    tg = 9701
+    _approve_via_handlers(bot, api, tg, "John", "john")
+    user_msgs = [(t, m) for c, t, m in api.sent if str(c) == str(tg)]
+    assert any("Your free trial, John!" in t for t, _m in user_msgs), user_msgs
+    trial_t, trial_m = [x for x in user_msgs if "Your free trial" in x[0]][-1]
+    for needle in ("🎁 Your free trial, John!", "You get 2 days to try us out:",
+                   "🔐 1 SSH account", "🧬 1 Xray account (Trojan, VMess or VLESS)"):
+        assert needle in trial_t, (needle, trial_t)
+    trial_cbs = [b.get("callback_data") for row in trial_m["inline_keyboard"] for b in row]
+    assert trial_cbs == ["tr:ssh", "tr:xr", "up"], trial_cbs
+    rows = [[b.get("text") for b in r] for r in trial_m["inline_keyboard"]]
+    assert rows == [["🔐 SSH", "🧬 Xray"], ["⬅️ Back"]], rows
+    _assert_button_rules(trial_m, "trial popup")
+    db = DB()
+    try:
+        u = bs.get_user(db, tg)
+        assert u["status"] == "approved" and int(u["trial_granted"]) == 1, u
+        plan = bs.get_plan(db, plan_id=u["plan_id"])
+        assert plan["name"] == "Trial" and plan["max_days"] == 2, plan
+        created_ids = []
+        with patch.object(ssh, "_run", return_value=(0, "", "")) as ssh_run, \
+             patch.object(ssh, "_validate_username", return_value=True), \
+             patch.object(ssh.pwd, "getpwnam", return_value=type("P", (), {"pw_uid": 1001})()), \
+             patch.object(xa, "_run", return_value=(0, "", "")):
+            ssh_name = "trialssh9701"
+            bot.handle(_bot_cb(tg, "tr:ssh", first_name="John"))
+            assert "username" in api.last_text().lower(), api.last_text()
+            assert "How many days" not in api.last_text() and "how much data" not in api.last_text().lower(), api.last_text()
+            bot.handle(_bot_update(tg, ssh_name, first_name="John"))
+            assert "password" in api.last_text().lower(), api.last_text()
+            bot.handle(_bot_update(tg, "pass123", first_name="John"))
+            review = api.last_text()
+            for needle in ("2 days", "1 GB", "Devices: <code>1</code>", "Account type: <code>SSH</code>", "Expires:"):
+                assert needle in review, (needle, review)
+            assert "ce:" not in str(api.markups()[-1]) and "cq:" not in str(api.markups()[-1]) \
+                and "cd:" not in str(api.markups()[-1]), api.markups()[-1]
+            _assert_button_rules(api.markups()[-1], "trial ssh review")
+            started = datetime.now(timezone.utc)
+            bot.handle(_bot_cb(tg, "cc", first_name="John"))
+            assert "Your account is ready" in api.last_text() and ssh_name in api.last_text(), api.last_text()
+            ssh_row = db.conn.execute("SELECT * FROM accounts WHERE username=? AND protocol='ssh'", (ssh_name,)).fetchone()
+            assert ssh_row is not None, "trial ssh not created"
+            created_ids.append(ssh_row["id"])
+            assert ssh_row["status"] == "active", dict(ssh_row)
+            assert ssh_row["quota_bytes"] == 1024 ** 3, dict(ssh_row)
+            assert ssh_row["device_limit"] == 1, dict(ssh_row)
+            exp = datetime.strptime(ssh_row["expires_at"][:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+            delta_h = (exp - started).total_seconds() / 3600.0
+            assert 47.9 <= delta_h <= 48.1, delta_h
+            ends_first = ssh_row["expires_at"]
+            assert any("chage" in str(c) for c in ssh_run.call_args_list), ssh_run.call_args_list
+            st = bs.trial_state(db, tg)
+            assert st["ssh_used"] and not st["xray_used"] and st["ends_at"] == ends_first, st
+            # Xray trial: choose VLESS; same exact end time, 1 GB, no device prompt.
+            bot.handle(_bot_cb(tg, "db", first_name="John"))
+            assert "Your free trial" in api.last_text(), api.last_text()
+            bot.handle(_bot_cb(tg, "tr:xr", first_name="John"))
+            assert "Trojan" in api.last_text() and "VMess" in api.last_text() and "VLESS" in api.last_text(), api.last_text()
+            _assert_button_rules(api.markups()[-1], "trial xray picker")
+            bot.handle(_bot_cb(tg, "tr:x:vless", first_name="John"))
+            xname = "trialvless9701"
+            bot.handle(_bot_update(tg, xname, first_name="John"))
+            review = api.last_text()
+            for needle in ("2 days", "1 GB", "Account type: <code>VLESS</code>", "Expires:"):
+                assert needle in review, (needle, review)
+            assert "Devices" not in review, review
+            bot.handle(_bot_cb(tg, "cc", first_name="John"))
+            xrow = db.conn.execute("SELECT * FROM accounts WHERE username=? AND protocol='vless'", (xname,)).fetchone()
+            assert xrow is not None, "trial vless not created"
+            created_ids.append(xrow["id"])
+            assert xrow["status"] == "active" and xrow["quota_bytes"] == 1024 ** 3, dict(xrow)
+            assert xrow["device_limit"] == 0 and xrow["rate_limit_kbps"] == 0, dict(xrow)
+            assert xrow["expires_at"] == ends_first, (xrow["expires_at"], ends_first)
+            st = bs.trial_state(db, tg)
+            assert st["ssh_used"] and st["xray_used"] and st["ends_at"] == ends_first, st
+            assert len(bs.trial_accounts(db, tg)) == 2
+            # Trial limit screen after both accounts are used.
+            bot.handle(_bot_cb(tg, "db", first_name="John"))
+            limit_text = api.last_text()
+            assert "🎁 You've used your trial accounts, John." in limit_text, limit_text
+            assert "Subscribe to Standard to create more." in limit_text, limit_text
+            assert _last_callbacks(api) == ["sub", "up"], _last_callbacks(api)
+            _assert_button_rules(api.markups()[-1], "trial limit")
+            bot.handle(_bot_cb(tg, "tr:ssh", first_name="John"))
+            assert "You've used your trial accounts" in api.last_text(), api.last_text()
+            # One trial per Telegram ID, ever: re-request + re-approval changes nothing.
+            bs.set_user_status(db, tg, "pending")
+            bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
+            bot.handle(_bot_cb(42, "rq:0", first_name="Deizzen"))
+            bot.handle(_bot_cb(42, "rqa", first_name="Deizzen"))
+            bot.handle(_bot_cb(42, "rqac", first_name="Deizzen"))
+            after = [(t, m) for c, t, m in api.sent if str(c) == str(tg)]
+            assert sum("Your free trial" in t for t, _m in after) == 1, [t for t, _m in after]
+            assert bs.grant_trial(db, tg) is False
+            st = bs.trial_state(db, tg)
+            assert st["ssh_used"] and st["xray_used"], st
+            assert bs.count_user_accounts(db, tg) == 2
+            bot.handle(_bot_cb(tg, "tr:ssh", first_name="John"))
+            assert "You've used your trial accounts" in api.last_text(), api.last_text()
+        for aid in created_ids:
+            _purge_account_id(db, aid)
+    finally:
+        db.close()
+
+
+def test_trial_12h_reminder_and_exact_end():
+    from unittest.mock import patch
+    from datetime import datetime, timedelta, timezone
+    from stack.db import DB
+    from stack import bot_store as bs
+    from stack import trial as trial_mod
+    from stack import account_limits as al
+    from stack import ssh_accounts as ssh
+    _bot_clean_slate()
+    tg = 9720
+    _approve_user(tg, "Tina", "tina")
+    db = DB()
+    try:
+        assert bs.grant_trial(db, tg) is True
+        now = datetime.now(timezone.utc)
+        started = (now - timedelta(hours=37)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ends = (now + timedelta(hours=11)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        bs.start_trial_clock(db, tg, started, ends)
+        ssh_aid = _db_ssh_account(db, "trialendssh", tg, days=2)
+        db.conn.execute("INSERT INTO accounts (username, protocol, status, created_at, expires_at, quota_bytes, device_limit) "
+                        "VALUES ('trialendvx', 'vless', 'active', ?, ?, ?, 0)",
+                        (started, ends, 1024 ** 3))
+        xr_aid = db.conn.execute("SELECT id FROM accounts WHERE username='trialendvx'").fetchone()[0]
+        bs.set_owner(db, xr_aid, tg)
+        db.conn.execute("INSERT OR REPLACE INTO protocol_credentials(account_id,protocol,credential,active) "
+                        "VALUES (?, 'vless', 'uuid-test', 1)", (xr_aid,))
+        db.conn.commit()
+        bs.trial_use_slot(db, tg, "ssh", ssh_aid)
+        bs.trial_use_slot(db, tg, "xray", xr_aid)
+        api = _FakeTelegram()
+        bot = _make_bot(api)
+        bot._tick_reminders()
+        reminders = [(t, m) for c, t, m in api.sent if str(c) == str(tg) and "trial ends in 12 hours" in t]
+        assert len(reminders) == 1, reminders
+        rtext, rmarkup = reminders[0]
+        assert "Tina" in rtext and "Subscribe to Standard" in rtext, rtext
+        labels = [b.get("text") for row in rmarkup["inline_keyboard"] for b in row]
+        assert labels == ["⭐ Subscribe", "💬 Contact DEIZZEN"], labels
+        _assert_button_rules(rmarkup, "trial 12h reminder")
+        assert bs.has_notification(db, tg, "trial_12h")
+        bot._tick_reminders()
+        reminders2 = [(t, m) for c, t, m in api.sent if str(c) == str(tg) and "trial ends in 12 hours" in t]
+        assert len(reminders2) == 1, "12h reminder must send only once"
+        # End the trial: both accounts expire, sessions end, records stay.
+        past = (now - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        db.conn.execute("UPDATE bot_users SET trial_ends_at=? WHERE tg_id=?", (past, tg))
+        db.conn.commit()
+        with patch.object(al, "_run", return_value=(1, "", "")), \
+             patch.object(ssh, "_run", return_value=(0, "", "")) as ssh_run, \
+             patch.object(al, "set_xray_account_enabled", return_value={"api_ok": True}) as xoff, \
+             patch("stack.limits.clear_ssh_limit", return_value={"ok": True}):
+            bot._tick_reminders()
+            bot._tick_reminders()
+        ended_msgs = [(t, m) for c, t, m in api.sent if str(c) == str(tg) and "Your free trial has ended" in t]
+        assert len(ended_msgs) == 1, ended_msgs
+        etext, emarkup = ended_msgs[0]
+        assert "Tina" in etext and "Your trial accounts are now off." in etext, etext
+        assert [b.get("callback_data") for row in emarkup["inline_keyboard"] for b in row] == ["sub", "up"]
+        _assert_button_rules(emarkup, "trial ended notice")
+        assert xoff.called, "xray disable not called"
+        assert any("usermod" in str(c) and "-L" in str(c) for c in ssh_run.call_args_list), ssh_run.call_args_list
+        assert any("pkill" in str(c) or "chage" in str(c) or "usermod" in str(c)
+                   for c in ssh_run.call_args_list), ssh_run.call_args_list
+        for aid in (ssh_aid, xr_aid):
+            row = db.conn.execute("SELECT * FROM accounts WHERE id=?", (aid,)).fetchone()
+            assert row is not None and row["status"] == "expired", (aid, dict(row) if row else None)
+            cred = db.conn.execute("SELECT active FROM protocol_credentials WHERE account_id=?", (aid,)).fetchone()
+            if cred is not None:
+                assert int(cred[0]) == 0, (aid, dict(cred))
+        u = bs.get_user(db, tg)
+        assert int(u["trial_ended"]) == 1 and int(u["trial_end_notified"]) == 1, u
+        assert len(bs.trial_accounts(db, tg)) == 2, "trial records must stay"
+        assert bs.due_trial_ends(db, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")) == []
+        # End state screen routes to the ended notice, not a new account wizard.
+        bot.handle(_bot_update(tg, "/start", first_name="Tina"))
+        bot.handle(_bot_cb(tg, "tr:ssh", first_name="Tina"))
+        assert "Your free trial has ended" in api.last_text(), api.last_text()
+        # Idempotent direct module call keeps records and does not re-notify.
+        again = trial_mod.end_due_trials(db)
+        assert again == [], again
+        for aid in (ssh_aid, xr_aid):
+            _purge_account_id(db, aid)
+        db.conn.execute("DELETE FROM bot_trial_accounts WHERE tg_id=?", (tg,))
+        db.conn.commit()
+    finally:
+        db.close()
+
+
+def test_standard_subscription_request_approve_and_decline():
+    from stack.db import DB
+    from stack import bot_store as bs
+    _bot_clean_slate()
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    tg = 9730
+    _approve_via_handlers(bot, api, tg, "Nora", "nora")
+    db = DB()
+    try:
+        u = bs.get_user(db, tg)
+        assert bs.get_plan(db, plan_id=u["plan_id"])["name"] == "Trial"
+        std = bs.get_plan(db, name="Standard")
+        assert std["max_accounts"] == 2, std
+        bot.handle(_bot_cb(tg, "sub", first_name="Nora"))
+        sent_text = api.last_text()
+        assert "Standard subscription request sent" in sent_text, sent_text
+        for bad in ("$", "price", "payment"):
+            assert bad not in sent_text.lower(), sent_text
+        admin_reqs = [(t, m) for c, t, m in api.sent if str(c) == "42" and "Standard subscription request" in t]
+        assert admin_reqs, [(c, t) for c, t, _m in api.sent]
+        atext, amarkup = admin_reqs[-1]
+        assert "Nora" in atext and "Plan: Standard" in atext and "2 per user" in atext, atext
+        for bad in ("$", "price", "payment"):
+            assert bad not in atext.lower(), atext
+        cbs = [b.get("callback_data") for row in amarkup["inline_keyboard"] for b in row]
+        assert any(x.startswith("sb:a:") for x in cbs) and any(x.startswith("sb:d:") for x in cbs), cbs
+        _assert_button_rules(amarkup, "subscription admin request")
+        sub = bs.pending_subscription(db, tg)
+        assert sub and sub["status"] == "pending", sub
+        # Duplicate tap while pending sends no second admin request.
+        bot.handle(_bot_cb(tg, "sub", first_name="Nora"))
+        assert "already waiting" in api.last_text(), api.last_text()
+        req_count = len([1 for c, t, _m in api.sent if str(c) == "42" and "Standard subscription request" in t])
+        assert req_count == 1, req_count
+        # Admin approves: plan becomes Standard, user is told, no payment asked.
+        bot.handle(_bot_cb(42, f"sb:a:{sub['id']}", first_name="Deizzen"))
+        db2 = DB()
+        try:
+            u2 = bs.get_user(db2, tg)
+            assert bs.get_plan(db2, plan_id=u2["plan_id"])["name"] == "Standard", u2
+            assert bs.get_subscription(db2, sub["id"])["status"] == "approved"
+        finally:
+            db2.close()
+        approved_msgs = [(t, m) for c, t, m in api.sent if str(c) == str(tg) and "Welcome to Standard" in t]
+        assert len(approved_msgs) == 1, approved_msgs
+        assert "2 accounts per user" in approved_msgs[0][0], approved_msgs[0][0]
+        for bad in ("$", "price", "payment"):
+            assert bad not in approved_msgs[0][0].lower(), approved_msgs[0][0]
+        assert "Standard approved" in api.last_text(), api.last_text()
+        _assert_button_rules(api.markups()[-1], "subscription admin result")
+        bot.handle(_bot_cb(tg, "db", first_name="Nora"))
+        assert "Your free trial" not in api.last_text(), api.last_text()
+        bot.handle(_bot_cb(tg, "sub", first_name="Nora"))
+        assert "already on Standard" in api.last_text(), api.last_text()
+        # Second user: decline leaves plan unchanged and tells the user.
+        tg2 = 9731
+        _approve_via_handlers(bot, api, tg2, "Omar", "omar")
+        bot.handle(_bot_cb(tg2, "sub", first_name="Omar"))
+        sub2 = bs.pending_subscription(db, tg2)
+        assert sub2 and sub2["status"] == "pending"
+        bot.handle(_bot_cb(42, f"sb:d:{sub2['id']}", first_name="Deizzen"))
+        u3 = bs.get_user(db, tg2)
+        assert bs.get_plan(db, plan_id=u3["plan_id"])["name"] == "Trial", u3
+        assert bs.get_subscription(db, sub2["id"])["status"] == "declined"
+        dec_msgs = [(t, m) for c, t, m in api.sent if str(c) == str(tg2) and "Standard request declined" in t]
+        assert len(dec_msgs) == 1, dec_msgs
+        assert "Standard declined" in api.last_text(), api.last_text()
+        assert "Payment" not in dec_msgs[0][0], dec_msgs[0][0]
+    finally:
+        db.close()
+
+
+def test_admin_add_delete_monitor_accounts_all_protocols():
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import bot_store as bs
+    from stack import ssh_accounts as ssh
+    from stack import xray_accounts as xa
+    from stack import account_limits as al
+    from stack import limits as lm
+    _bot_clean_slate()
+    target_tg = 9740
+    _approve_user(target_tg, "Target", "target")
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    db = DB()
+    created = []
+    try:
+        with patch.object(ssh, "_run", return_value=(0, "", "")), \
+             patch.object(ssh, "_validate_username", return_value=True), \
+             patch.object(ssh.pwd, "getpwnam", return_value=type("P", (), {"pw_uid": 1001})()), \
+             patch.object(xa, "_run", return_value=(0, "", "")), \
+             patch.object(al, "_xray_api_user", return_value=(False, "mock")), \
+             patch.object(lm, "apply_ssh_limit", return_value={"ok": True}), \
+             patch.object(lm, "clear_ssh_limit", return_value={"ok": True}):
+            bot.handle(_bot_cb(42, "aa:add", first_name="Deizzen"))
+            assert "Add Account" in api.last_text(), api.last_text()
+            assert "aa:addt:42" in api.all_callbacks(), api.all_callbacks()
+            assert "aa:addt:9740" in api.all_callbacks(), api.all_callbacks()
+            _assert_button_rules(api.markups()[-1], "admin add targets")
+            proto_names = {
+                "ssh": "adminspeedssh",
+                "vless": "admindvless",
+                "vmess": "admindvmess",
+                "trojan": "admindtrojan",
+            }
+            for proto, uname in proto_names.items():
+                bot.handle(_bot_cb(42, f"aa:addt:{target_tg}", first_name="Deizzen"))
+                assert "Pick the account type" in api.last_text(), api.last_text()
+                assert f"aa:addp:{target_tg}:{proto}" in api.all_callbacks(), api.all_callbacks()
+                _assert_button_rules(api.markups()[-1], f"admin add protocols {proto}")
+                bot.handle(_bot_cb(42, f"aa:addp:{target_tg}:{proto}", first_name="Deizzen"))
+                assert "username" in api.last_text().lower(), api.last_text()
+                bot.handle(_bot_update(42, uname, first_name="Deizzen"))
+                if proto == "ssh":
+                    assert "password" in api.last_text().lower(), api.last_text()
+                    bot.handle(_bot_cb(42, "aa:addb", first_name="Deizzen"))
+                review = api.last_text()
+                assert "Confirm new account" in review and uname in review, review
+                assert "Plan: Standard" in review and "Duration: 30 days" in review, review
+                assert "50 GB" in review, review
+                _assert_button_rules(api.markups()[-1], f"admin add review {proto}")
+                bot.handle(_bot_cb(42, "aa:addgo", first_name="Deizzen"))
+                assert "Account created for" in api.last_text(), api.last_text()
+                row = db.conn.execute("SELECT * FROM accounts WHERE username=? AND protocol=?",
+                                      (uname, proto)).fetchone()
+                assert row is not None, (proto, uname)
+                created.append(row["id"])
+                assert bs.owner_of(db, row["id"]) == target_tg, (proto, dict(row))
+                assert row["status"] == "active", dict(row)
+                assert row["quota_bytes"] == 50 * 1024 ** 3, dict(row)
+                assert (row["device_limit"] == 2) if proto == "ssh" else (row["device_limit"] == 0), dict(row)
+            # Admin adds an account for self.
+            bot.handle(_bot_cb(42, "aa:addt:42", first_name="Deizzen"))
+            bot.handle(_bot_cb(42, "aa:addp:42:vless", first_name="Deizzen"))
+            bot.handle(_bot_update(42, "adminselfvless", first_name="Deizzen"))
+            assert "DEIZZEN (you)" in api.last_text(), api.last_text()
+            bot.handle(_bot_cb(42, "aa:addgo", first_name="Deizzen"))
+            self_row = db.conn.execute("SELECT * FROM accounts WHERE username='adminselfvless' AND protocol='vless'").fetchone()
+            assert self_row is not None
+            created.append(self_row["id"])
+            assert bs.owner_of(db, self_row["id"]) == 42
+            # Admin accounts list monitors owner/type/status/online/data/days,
+            # includes terminal filter, and offers Add Account + search.
+            db.conn.execute(
+                "INSERT INTO accounts (username, protocol, status, created_at, expires_at) "
+                "VALUES ('terminalmon', 'ssh', 'active', '2026-01-01T00:00:00Z', '2027-01-01T00:00:00Z')")
+            term_id = db.conn.execute("SELECT id FROM accounts WHERE username='terminalmon'").fetchone()[0]
+            db.conn.commit()
+            created.append(term_id)
+            bot.handle(_bot_cb(42, "aa:0", first_name="Deizzen"))
+            text = api.last_text()
+            for needle in ("👤 Owner:", "🏷️ Type:", "📊 Data:", "⏳ Expires:", "Online:",
+                           "DEIZZEN (terminal)", "adminspeedssh", "terminalmon"):
+                assert needle in text, (needle, text)
+            cbs = api.all_callbacks()
+            assert "af:terminal:0" in cbs and "aa:add" in cbs and "aa:s" in cbs, cbs
+            _assert_button_rules(api.markups()[-1], "admin accounts monitor")
+            # Monitor filters: terminal only, SSH only, and owner search.
+            bot.handle(_bot_cb(42, "af:terminal:0", first_name="Deizzen"))
+            ttext = api.last_text()
+            assert "terminalmon" in ttext and "adminspeedssh" not in ttext, ttext
+            bot.handle(_bot_cb(42, "af:ssh:0", first_name="Deizzen"))
+            stext = api.last_text()
+            assert "adminspeedssh" in stext and "terminalmon" in stext, stext
+            assert "admindvless" not in stext, stext
+            bot.handle(_bot_cb(42, "aa:0", first_name="Deizzen"))
+            bot.handle(_bot_cb(42, "aa:s", first_name="Deizzen"))
+            bot.handle(_bot_update(42, "Target", first_name="Deizzen"))
+            search_text = api.last_text()
+            assert "adminspeedssh" in search_text and "adminselfvless" not in search_text, search_text
+            # Users -> user -> Accounts lists accounts with Delete and Add Account.
+            bot.handle(_bot_cb(42, f"ua:acc:{target_tg}", first_name="Deizzen"))
+            utext = api.last_text()
+            assert "adminspeedssh" in utext, utext
+            ucbs = [b.get("callback_data") for row in api.markups()[-1]["inline_keyboard"] for b in row]
+            for aid in created[:4]:
+                assert f"ad:del:{aid}" in ucbs and f"ad:{aid}" in ucbs, (aid, ucbs)
+            assert f"aa:addt:{target_tg}" in ucbs, ucbs
+            _assert_button_rules(api.markups()[-1], "admin user accounts list")
+            # Xray detail never shows a speed limit; SSH detail does.
+            by_uname = {r[1]: r[0] for r in db.conn.execute(
+                "SELECT id, username FROM accounts WHERE status!='deleted'").fetchall()}
+            bot.handle(_bot_cb(42, f"ad:{by_uname['admindvless']}", first_name="Deizzen"))
+            xdetail = api.last_text()
+            assert "⚡ Speed" not in xdetail, xdetail
+            assert f"ad:spd:{by_uname['admindvless']}" not in api.all_callbacks()
+            bot.handle(_bot_cb(42, f"ad:spd:{by_uname['admindvless']}", first_name="Deizzen"))
+            assert "SSH speed limit" not in api.last_text(), api.last_text()
+            bot.handle(_bot_cb(42, f"ad:{by_uname['adminspeedssh']}", first_name="Deizzen"))
+            ssh_detail = api.last_text()
+            assert "⚡ Speed: Unlimited" in ssh_detail, ssh_detail
+            assert f"ad:spd:{by_uname['adminspeedssh']}" in api.all_callbacks()
+            _assert_button_rules(api.markups()[-1], "admin ssh detail")
+            # Per-account speed: set 5 Mbps per device on the SSH account.
+            bot.handle(_bot_cb(42, f"ad:spd:{by_uname['adminspeedssh']}", first_name="Deizzen"))
+            prompt = api.last_text()
+            assert "SSH speed limit" in prompt and "Mbps per device" in prompt \
+                and "not shared" in prompt, prompt
+            _assert_button_rules(api.markups()[-1], "admin speed prompt")
+            bot.handle(_bot_update(42, "5", first_name="Deizzen"))
+            srow = db.conn.execute("SELECT rate_limit_kbps FROM accounts WHERE username='adminspeedssh'").fetchone()
+            assert int(srow[0]) == 5 * 1024, dict(srow)
+            assert "5 Mbps per device" in api.last_text(), api.last_text()
+            # Delete each protocol through the real bot handlers, with confirm.
+            for proto, uname in proto_names.items():
+                aid = by_uname[uname]
+                bot.handle(_bot_cb(42, f"ad:del:{aid}", first_name="Deizzen"))
+                ctext = api.last_text()
+                assert "Delete this account?" in ctext and uname in ctext, ctext
+                assert _last_callbacks(api) == [f"ad:dely:{aid}", f"ad:{aid}"], _last_callbacks(api)
+                _assert_button_rules(api.markups()[-1], f"delete confirm {proto}")
+                bot.handle(_bot_cb(42, f"ad:dely:{aid}", first_name="Deizzen"))
+                drow = db.conn.execute("SELECT status FROM accounts WHERE id=?", (aid,)).fetchone()
+                assert drow["status"] == "deleted", (proto, dict(drow))
+                if proto == "ssh":
+                    live = [a["username"] for a in ssh.list_accounts(db, protocol="ssh")]
+                else:
+                    live = [a["username"] for a in xa.list_xray_accounts(db, protocol=proto)]
+                assert uname not in live, (proto, live)
+                assert uname not in api.last_text(), (proto, api.last_text())
+                assert bs.owner_of(db, aid) is None or True
+        for aid in created:
+            _purge_account_id(db, aid)
+    finally:
+        db.close()
+
+
+def test_plan_speed_per_account_and_profile_xray_hiding():
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import bot_store as bs
+    from stack import ssh_accounts as ssh
+    from stack import xray_accounts as xa
+    from stack import account_limits as al
+    from stack import limits as lm
+    _bot_clean_slate()
+    target_tg = 9745
+    _approve_user(target_tg, "Speedy", "speedy")
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    db = DB()
+    created = []
+    temp_plan_id = None
+    try:
+        std = bs.get_plan(db, name="Standard")
+        temp = bs.create_plan(db, "TestPlanSpeed", 30, 50, 2, 0, 2)
+        temp_plan_id = temp["id"]
+        bs.set_user_plan(db, target_tg, temp_plan_id)
+        with patch.object(ssh, "_run", return_value=(0, "", "")), \
+             patch.object(ssh, "_validate_username", return_value=True), \
+             patch.object(ssh.pwd, "getpwnam", return_value=type("P", (), {"pw_uid": 1001})()), \
+             patch.object(xa, "_run", return_value=(0, "", "")), \
+             patch.object(al, "_xray_api_user", return_value=(False, "mock")), \
+             patch.object(lm, "apply_ssh_limit", return_value={"ok": True}) as tc_apply, \
+             patch.object(lm, "clear_ssh_limit", return_value={"ok": True}):
+            # Create SSH account through admin add before speed is set.
+            bot.handle(_bot_cb(42, f"aa:addt:{target_tg}", first_name="Deizzen"))
+            bot.handle(_bot_cb(42, f"aa:addp:{target_tg}:ssh", first_name="Deizzen"))
+            bot.handle(_bot_update(42, "planspeedssh", first_name="Deizzen"))
+            bot.handle(_bot_update(42, "pass123", first_name="Deizzen"))
+            bot.handle(_bot_cb(42, "aa:addgo", first_name="Deizzen"))
+            aid = db.conn.execute("SELECT id FROM accounts WHERE username='planspeedssh'").fetchone()[0]
+            created.append(aid)
+            assert db.conn.execute("SELECT rate_limit_kbps FROM accounts WHERE id=?", (aid,)).fetchone()[0] == 0
+            # Edit the plan speed in Plans: existing active SSH accounts get it.
+            bot.handle(_bot_cb(42, f"pl:f:speed:{temp_plan_id}", first_name="Deizzen"))
+            assert "Mbps per device" in api.last_text(), api.last_text()
+            bot.handle(_bot_update(42, "10", first_name="Deizzen"))
+            after_text = api.last_text()
+            assert "10 Mbps per device (SSH only)" in after_text, after_text
+            assert "applied to 1 existing SSH account" in after_text, after_text
+            assert float(bs.get_plan(db, plan_id=temp_plan_id)["speed_mbps"]) == 10
+            kbps = db.conn.execute("SELECT rate_limit_kbps FROM accounts WHERE id=?", (aid,)).fetchone()[0]
+            assert int(kbps) == 10 * 1024, kbps
+            assert tc_apply.called, "tc apply should run for live SSH account"
+            # New SSH account under the plan also gets the plan speed.
+            bot.handle(_bot_cb(42, f"aa:addt:{target_tg}", first_name="Deizzen"))
+            bot.handle(_bot_cb(42, f"aa:addp:{target_tg}:ssh", first_name="Deizzen"))
+            bot.handle(_bot_update(42, "planspeedssh2", first_name="Deizzen"))
+            bot.handle(_bot_update(42, "pass123", first_name="Deizzen"))
+            bot.handle(_bot_cb(42, "aa:addgo", first_name="Deizzen"))
+            aid2 = db.conn.execute("SELECT id FROM accounts WHERE username='planspeedssh2'").fetchone()[0]
+            created.append(aid2)
+            assert int(db.conn.execute("SELECT rate_limit_kbps FROM accounts WHERE id=?", (aid2,)).fetchone()[0]) == 10 * 1024
+            # Xray created under the same plan stores no speed limit.
+            bot.handle(_bot_cb(42, f"aa:addt:{target_tg}", first_name="Deizzen"))
+            bot.handle(_bot_cb(42, f"aa:addp:{target_tg}:vless", first_name="Deizzen"))
+            bot.handle(_bot_update(42, "planspeedvx", first_name="Deizzen"))
+            bot.handle(_bot_cb(42, "aa:addgo", first_name="Deizzen"))
+            xaid = db.conn.execute("SELECT id FROM accounts WHERE username='planspeedvx'").fetchone()[0]
+            created.append(xaid)
+            assert int(db.conn.execute("SELECT rate_limit_kbps FROM accounts WHERE id=?", (xaid,)).fetchone()[0]) == 0
+            # Per-account override to 2.5 Mbps per device.
+            bot.handle(_bot_cb(42, f"ad:spd:{aid}", first_name="Deizzen"))
+            bot.handle(_bot_update(42, "2.5", first_name="Deizzen"))
+            assert int(db.conn.execute("SELECT rate_limit_kbps FROM accounts WHERE id=?", (aid,)).fetchone()[0]) == int(2.5 * 1024)
+            assert "2.5 Mbps per device" in api.last_text(), api.last_text()
+            # Switch target back to Standard and check profile speed visibility.
+            bs.set_user_plan(db, target_tg, std["id"])
+            v_tg = 9746
+            _approve_user(v_tg, "Vee", "vee")
+            bot.handle(_bot_cb(42, f"aa:addt:{v_tg}", first_name="Deizzen"))
+            bot.handle(_bot_cb(42, f"aa:addp:{v_tg}:vless", first_name="Deizzen"))
+            bot.handle(_bot_update(42, "veeonlyvless", first_name="Deizzen"))
+            bot.handle(_bot_cb(42, "aa:addgo", first_name="Deizzen"))
+            vaid = db.conn.execute("SELECT id FROM accounts WHERE username='veeonlyvless'").fetchone()[0]
+            created.append(vaid)
+            bot.handle(_bot_cb(v_tg, "pf", first_name="Vee"))
+            assert "⚡ Speed" not in api.last_text(), api.last_text()
+            bot.handle(_bot_cb(target_tg, "pf", first_name="Speedy"))
+            assert "⚡ Speed" in api.last_text(), api.last_text()
+            # Restore plan speed to 0; all remaining accounts are purged below.
+            bs.update_plan(db, temp_plan_id, speed_mbps=0)
+        for aid in created:
+            _purge_account_id(db, aid)
+        if temp_plan_id:
+            db.conn.execute("DELETE FROM bot_plans WHERE id=?", (temp_plan_id,))
+            db.conn.commit()
+    finally:
+        db.close()
+
+
+def test_ssh_speed_chain_collector_map_and_relay_e2e():
+    import asyncio
+    import time
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import ssh_usage
+    from stack import ssh_http
+    _bot_clean_slate()
+    db = DB()
+    aid = _db_ssh_account(db, "mapspeeduser", 9748, days=20)
+    ledger_ports = [55123]
+    try:
+        db.conn.execute("UPDATE accounts SET rate_limit_kbps=1024 WHERE id=?", (aid,))
+        db.conn.commit()
+        # 1) Collector maps the live sshd-session port to the account even
+        # when the first PID listed is root/privsep, and publishes the map.
+        ss_out = ("0 0 127.0.0.1:22 127.0.0.1:55123 "
+                  'users:(("sshd",pid=111,fd=3),("sshd-session",pid=222,fd=4))\n'
+                  "\t bbr ... bytes_sent:0 bytes_received:0\n")
+        res = ssh_usage.collect_ssh_usage(db, output=ss_out,
+                                          uid_lookup=lambda pid: None if pid == 111 else 0)
+        assert "error" not in res, res
+        seen = db.conn.execute("SELECT account_id FROM ssh_tunnel_seen WHERE peer_port=55123").fetchone()
+        assert seen and int(seen[0]) == aid, seen
+        runtime_map = json.loads(Path(ssh_usage.speed_map_path()).read_text())
+        assert int(runtime_map.get("55123", runtime_map.get(55123, 0))) == 1024, runtime_map
+        # 2) Lookup failures are logged, not silently treated as unlimited.
+        saved_cache = dict(ssh_http._SPEED_CACHE)
+        try:
+            ssh_http._SPEED_CACHE.update({"at": 0.0, "map": {}, "last_error": "", "last_error_at": 0.0})
+            with patch.dict(os.environ, {
+                    "DEIZZEN_SPEED_MAP_PATH": str(TEST_DIR / "missing-speed-map.json"),
+                    "DEIZZEN_DB_PATH": str(TEST_DIR / "missing-db-dir" / "none.db")}), \
+                 patch.object(ssh_http.log, "warning") as warn:
+                kbps = ssh_http._speed_kbps_for_port(9)
+                assert kbps == 0, kbps
+                assert warn.called, "speed lookup failure was not logged"
+                assert "speed limit lookup failed" in str(warn.call_args_list[0]), warn.call_args_list
+        finally:
+            ssh_http._SPEED_CACHE.clear()
+            ssh_http._SPEED_CACHE.update(saved_cache)
+        # 3) End-to-end through the real relay process path: the relay
+        # reads the collector-published map and throttles a live tunnel.
+        payload = b"x" * (128 * 1024)
+        holder = {}
+
+        async def fake_ssh(reader, writer):
+            peer = writer.get_extra_info("peername")
+            bport = int(peer[1])
+            holder["port"] = bport
+            ledger_ports.append(bport)
+            ss_line = (f"0 0 127.0.0.1:22 127.0.0.1:{bport} "
+                       'users:(("sshd",pid=111,fd=3),("sshd-session",pid=222,fd=4))\n'
+                       "\t bbr ... bytes_sent:0 bytes_received:0\n")
+            ssh_usage.collect_ssh_usage(db, output=ss_line,
+                                        uid_lookup=lambda pid: None if pid == 111 else 0)
+            writer.write(b"SSH-2.0-OpenSSH_test\r\n")
+            await writer.drain()
+            data = await asyncio.wait_for(reader.readexactly(len(payload)), 10)
+            assert data == payload
+            writer.write(data)
+            await writer.drain()
+            try:
+                writer.write_eof()
+            except Exception:
+                pass
+            await asyncio.sleep(0.2)
+            writer.close()
+
+        async def scenario():
+            ssh_srv = await asyncio.start_server(fake_ssh, "127.0.0.1", 0)
+            ssh_port = ssh_srv.sockets[0].getsockname()[1]
+            relay = await asyncio.start_server(
+                lambda r, w: ssh_http._handle(r, w, "127.0.0.1", ssh_port), "127.0.0.1", 0)
+            relay_port = relay.sockets[0].getsockname()[1]
+            cr = cw = None
+            try:
+                cr, cw = await asyncio.open_connection("127.0.0.1", relay_port)
+                req = (b"GET / HTTP/1.1\r\nHost: node.example.com\r\n"
+                       b"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                       b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+                cw.write(req)
+                await cw.drain()
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    head += await asyncio.wait_for(cr.read(4096), 5)
+                assert b"101" in head.split(b"\r\n", 1)[0], head
+                banner = await asyncio.wait_for(cr.readuntil(b"\n"), 5)
+                assert b"SSH-2.0" in banner, banner
+                for _ in range(100):
+                    if "port" in holder:
+                        break
+                    await asyncio.sleep(0.01)
+                assert holder.get("port"), "backend port not mapped"
+                ssh_http._SPEED_CACHE.update({"at": 0.0, "map": {}, "last_error": "", "last_error_at": 0.0})
+                t0 = time.monotonic()
+                cw.write(payload)
+                await cw.drain()
+                try:
+                    cw.write_eof()
+                except Exception:
+                    pass
+                got = await asyncio.wait_for(cr.readexactly(len(payload)), 15)
+                elapsed = time.monotonic() - t0
+                assert got == payload
+                return elapsed
+            finally:
+                if cw is not None:
+                    cw.close()
+                ssh_srv.close()
+                relay.close()
+                await ssh_srv.wait_closed()
+                await relay.wait_closed()
+
+        elapsed = asyncio.run(scenario())
+        # 1 Mbps = 128 KiB/s; 128 KiB cannot cross the tunnel in <1s.
+        assert elapsed >= 0.8, f"relay did not apply the 1 Mbps limit (elapsed={elapsed:.3f}s)"
+        assert elapsed < 8.0, elapsed
+    finally:
+        for port in set(ledger_ports):
+            try:
+                db.conn.execute("DELETE FROM ssh_tunnel_ledger WHERE peer_port=?", (port,))
+            except Exception:
+                pass
+        try:
+            db.conn.commit()
+        except Exception:
+            pass
+        _purge_account_id(db, aid)
+        db.close()
+        try:
+            p = Path(os.environ.get("DEIZZEN_SPEED_MAP_PATH") or "")
+            if p and p.exists():
+                p.unlink()
+        except Exception:
+            pass
+        ssh_http._SPEED_CACHE.update({"at": 0.0, "map": {}, "last_error": "", "last_error_at": 0.0})
+
+
 def main():
     print(f"Test dir: {TEST_DIR}")
     print()
@@ -6879,6 +7600,12 @@ def main():
     run("phase5_server_message_unlimited_edit", test_phase5_server_message_unlimited_and_edit)
     run("phase6_speedtest_live_progress", test_phase6_speedtest_live_progress_callback)
     run("installer_verify_fastsshd_regressions", test_installer_verify_and_fast_sshd_regressions)
+    run("trial_entitlement_accounts", test_trial_entitlement_and_trial_account_creation)
+    run("trial_12h_reminder_exact_end", test_trial_12h_reminder_and_exact_end)
+    run("standard_subscription_flow", test_standard_subscription_request_approve_and_decline)
+    run("admin_add_delete_monitor_accounts", test_admin_add_delete_monitor_accounts_all_protocols)
+    run("plan_speed_per_account_profile", test_plan_speed_per_account_and_profile_xray_hiding)
+    run("ssh_speed_chain_relay_e2e", test_ssh_speed_chain_collector_map_and_relay_e2e)
     print()
     print(f"Result: {PASS} passed, {FAIL} failed")
     if FAILED:

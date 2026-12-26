@@ -133,6 +133,8 @@ def list_accounts(db, protocol="ssh", status=None):
     if status:
         sql += " AND a.status = ?"
         params.append(status)
+    else:
+        sql += " AND a.status != 'deleted'"
     sql += " ORDER BY a.created_at DESC"
     return [dict(r) for r in db.conn.execute(sql, params).fetchall()]
 
@@ -150,10 +152,10 @@ def account_info(db, username):
     try:
         pw = pwd.getpwnam(linux_username)
         info["os_exists"] = True
-        info["os_uid"] = pw.pw_uid
-        info["os_shell"] = pw.pw_shell
-        info["os_home"] = pw.pw_dir
-    except KeyError:
+        info["os_uid"] = getattr(pw, "pw_uid", None)
+        info["os_shell"] = getattr(pw, "pw_shell", "")
+        info["os_home"] = getattr(pw, "pw_dir", "")
+    except Exception:
         info["os_exists"] = False
     rc, out, _ = _run(_sudo(["chage", "-l", linux_username]))
     if rc == 0:
@@ -233,10 +235,10 @@ def account_info(db, username):
     try:
         pw = pwd.getpwnam(linux_username)
         info["os_exists"] = True
-        info["os_uid"] = pw.pw_uid
-        info["os_shell"] = pw.pw_shell
-        info["os_home"] = pw.pw_dir
-    except KeyError:
+        info["os_uid"] = getattr(pw, "pw_uid", None)
+        info["os_shell"] = getattr(pw, "pw_shell", "")
+        info["os_home"] = getattr(pw, "pw_dir", "")
+    except Exception:
         info["os_exists"] = False
     rc, out, _ = _run(_sudo(["chage", "-l", linux_username]))
     if rc == 0:
@@ -291,17 +293,45 @@ def delete_ssh_account(db, username, keep_home=False):
     info = account_info(db, username)
     if not info:
         raise ValueError(f"SSH account '{username}' not found in DB")
+    if (info.get("status") or "").lower() == "deleted":
+        return {"username": username, "deleted": True, "already": True}
     linux_username = info.get("linux_username") or username
+    # End live sessions and remove any speed-limit rules before userdel.
+    # userdel fails with "user is currently used by process" while a
+    # tunnel/session is still open, which blocked Delete from the bot.
+    try:
+        from . import limits as lm
+        lm.clear_ssh_limit(linux_username)
+    except Exception:
+        pass
+    _run(_sudo(["pkill", "-TERM", "-u", linux_username]))
     args = ["userdel"] + ([] if keep_home else ["-r"]) + [linux_username]
     rc, out, err = _run(_sudo(args))
     if rc not in (0, 6):
-        raise RuntimeError(f"userdel failed: {err or out}")
+        _run(_sudo(["pkill", "-KILL", "-u", linux_username]))
+        rc, out, err = _run(_sudo(["userdel", "-f"] + ([] if keep_home else ["-r"])
+                                  + [linux_username]))
+    os_removed = rc in (0, 6)
+    warning = "" if os_removed else (err or out or f"userdel rc={rc}")
+    if not os_removed:
+        print(f"ssh delete warning for {username}: Linux user '{linux_username}' "
+              f"could not be removed: {warning}", flush=True)
+    # Remove it from every live list even if the OS cleanup failed.
     db.conn.execute(
         "UPDATE accounts SET status='deleted' WHERE username=? AND protocol='ssh'",
         (username,))
+    db.conn.execute(
+        "UPDATE protocol_credentials SET active=0 WHERE account_id IN "
+        "(SELECT id FROM accounts WHERE username=? AND protocol='ssh')", (username,))
+    db.conn.execute(
+        "DELETE FROM ssh_tunnel_seen WHERE account_id IN "
+        "(SELECT id FROM accounts WHERE username=? AND protocol='ssh')", (username,))
     db.conn.commit()
-    db.log_operation("cli", "ssh.delete", username, "ok", f"keep_home={keep_home}")
-    return {"username": username, "deleted": True}
+    db.log_operation("cli", "ssh.delete", username, "ok" if os_removed else "warn",
+                     f"keep_home={keep_home} os_removed={os_removed}"
+                     + (f" detail={warning}" if warning else ""))
+    return {"username": username, "deleted": True, "os_removed": os_removed,
+            "warning": warning}
 
 def renew_ssh_account(db, username, days=30):
     info = account_info(db, username)

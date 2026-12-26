@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 
 DEFAULT_PLANS = (
     # name, max_days, quota_gb, max_devices, speed_mbps (0=unlimited), max_accounts
-    ("Trial", 1, 1, 1, 0, 2),
+    ("Trial", 2, 1, 1, 0, 2),
     ("Standard", 30, 50, 2, 0, 2),
 )
 
@@ -37,9 +37,31 @@ def ensure_bot_columns(db):
     """Add optional bot-only columns on older databases (no core migration)."""
     changed = False
     ucols = _table_columns(db, "bot_users")
-    if ucols and "timezone" not in ucols:
-        db.conn.execute("ALTER TABLE bot_users ADD COLUMN timezone TEXT NOT NULL DEFAULT ''")
-        changed = True
+    if ucols:
+        for column, ddl in (
+                ("timezone", "TEXT NOT NULL DEFAULT ''"),
+                ("trial_granted", "INTEGER NOT NULL DEFAULT 0"),
+                ("trial_ssh_used", "INTEGER NOT NULL DEFAULT 0"),
+                ("trial_xray_used", "INTEGER NOT NULL DEFAULT 0"),
+                ("trial_started_at", "TEXT"),
+                ("trial_ends_at", "TEXT"),
+                ("trial_ended", "INTEGER NOT NULL DEFAULT 0"),
+                ("trial_end_notified", "INTEGER NOT NULL DEFAULT 0")):
+            if column not in ucols:
+                db.conn.execute(f"ALTER TABLE bot_users ADD COLUMN {column} {ddl}")
+                changed = True
+    if _table_columns(db, "bot_users"):
+        db.conn.execute(
+            "CREATE TABLE IF NOT EXISTS bot_trial_accounts ("
+            "account_id INTEGER PRIMARY KEY, tg_id INTEGER NOT NULL, "
+            "kind TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)")
+        db.conn.execute(
+            "CREATE TABLE IF NOT EXISTS bot_subscriptions ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, tg_id INTEGER NOT NULL, "
+            "status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL, "
+            "decided_at TEXT)")
+        db.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_bot_subs_tg ON bot_subscriptions(tg_id)")
     rcols = _table_columns(db, "bot_renewals")
     if rcols:
         if "message" not in rcols:
@@ -62,8 +84,9 @@ def ensure_bot_columns(db):
         if "decision_reason" not in tcols:
             db.conn.execute("ALTER TABLE bot_topups ADD COLUMN decision_reason TEXT NOT NULL DEFAULT ''")
             changed = True
-    if changed:
-        db.conn.commit()
+    # Always commit: the new trial/subscription tables above may have been
+    # created even when no column was added.
+    db.conn.commit()
 
 
 # ------------------------------------------------------------------ plans
@@ -399,8 +422,168 @@ def user_accounts(db, tg_id):
         "WHERE o.tg_id=? AND a.status!='deleted' ORDER BY a.id DESC", (int(tg_id),))]
 
 
-# ------------------------------------------------------------------ notifications
+# ------------------------------------------------------------------ trials
 
+def grant_trial(db, tg_id):
+    """Give the one-time trial entitlement to a newly approved user.
+
+    Existing approved users are never passed here. A Telegram ID can get
+    the trial only once, even after deleting accounts or re-requesting.
+    Returns True only when the trial was granted by this call.
+    """
+    ensure_bot_columns(db)
+    user = get_user(db, tg_id)
+    if not user or int(user.get("trial_granted") or 0):
+        return False
+    trial_plan = get_plan(db, name="Trial") or default_plan(db)
+    db.conn.execute(
+        "UPDATE bot_users SET trial_granted=1, trial_ssh_used=0, trial_xray_used=0, "
+        "trial_started_at=NULL, trial_ends_at=NULL, trial_ended=0, "
+        "trial_end_notified=0, plan_id=?, updated_at=? WHERE tg_id=?",
+        (trial_plan["id"] if trial_plan else None, _now(), int(tg_id)))
+    db.conn.commit()
+    return True
+
+
+def trial_state(db, tg_id):
+    ensure_bot_columns(db)
+    user = get_user(db, tg_id) or {}
+    return {
+        "granted": bool(user.get("trial_granted")),
+        "ssh_used": bool(user.get("trial_ssh_used")),
+        "xray_used": bool(user.get("trial_xray_used")),
+        "started_at": user.get("trial_started_at") or "",
+        "ends_at": user.get("trial_ends_at") or "",
+        "ended": bool(user.get("trial_ended")),
+        "end_notified": bool(user.get("trial_end_notified")),
+    }
+
+
+def start_trial_clock(db, tg_id, now_iso, ends_at_iso):
+    ensure_bot_columns(db)
+    user = get_user(db, tg_id) or {}
+    if user.get("trial_started_at"):
+        return user.get("trial_ends_at") or ends_at_iso
+    db.conn.execute(
+        "UPDATE bot_users SET trial_started_at=?, trial_ends_at=?, updated_at=? WHERE tg_id=?",
+        (now_iso, ends_at_iso, _now(), int(tg_id)))
+    db.conn.commit()
+    return ends_at_iso
+
+
+def trial_use_slot(db, tg_id, kind, account_id):
+    """Mark one trial slot used and remember the account for trial expiry."""
+    ensure_bot_columns(db)
+    col = "trial_ssh_used" if kind == "ssh" else "trial_xray_used"
+    db.conn.execute(
+        f"UPDATE bot_users SET {col}=1, updated_at=? WHERE tg_id=?",
+        (_now(), int(tg_id)))
+    db.conn.execute(
+        "INSERT OR REPLACE INTO bot_trial_accounts(account_id,tg_id,kind,created_at) "
+        "VALUES(?,?,?,?)", (int(account_id), int(tg_id), kind, _now()))
+    db.conn.commit()
+
+
+def trial_accounts(db, tg_id):
+    ensure_bot_columns(db)
+    return [dict(r) for r in db.conn.execute(
+        "SELECT a.*, t.kind AS trial_kind FROM bot_trial_accounts t "
+        "JOIN accounts a ON a.id=t.account_id WHERE t.tg_id=? ORDER BY a.id",
+        (int(tg_id),))]
+
+
+def due_trial_ends(db, now_iso):
+    ensure_bot_columns(db)
+    return [dict(r) for r in db.conn.execute(
+        "SELECT * FROM bot_users WHERE trial_granted=1 AND trial_ended=0 "
+        "AND trial_ends_at IS NOT NULL AND trial_ends_at != '' "
+        "AND trial_ends_at <= ? ORDER BY tg_id", (now_iso,))]
+
+
+def users_needing_trial_reminder(db, now_iso, until_iso):
+    ensure_bot_columns(db)
+    return [dict(r) for r in db.conn.execute(
+        "SELECT * FROM bot_users WHERE trial_granted=1 AND trial_ended=0 "
+        "AND trial_ends_at IS NOT NULL AND trial_ends_at > ? "
+        "AND trial_ends_at <= ? ORDER BY tg_id", (now_iso, until_iso))]
+
+
+def mark_trial_ended(db, tg_id):
+    ensure_bot_columns(db)
+    db.conn.execute(
+        "UPDATE bot_users SET trial_ended=1, updated_at=? WHERE tg_id=?",
+        (_now(), int(tg_id)))
+    db.conn.commit()
+
+
+def mark_trial_end_notified(db, tg_id):
+    ensure_bot_columns(db)
+    db.conn.execute(
+        "UPDATE bot_users SET trial_end_notified=1, updated_at=? WHERE tg_id=?",
+        (_now(), int(tg_id)))
+    db.conn.commit()
+
+
+def users_pending_trial_end_notice(db):
+    ensure_bot_columns(db)
+    return [dict(r) for r in db.conn.execute(
+        "SELECT * FROM bot_users WHERE trial_granted=1 AND trial_ended=1 "
+        "AND trial_end_notified=0 ORDER BY tg_id")]
+
+
+# ------------------------------------------------------------------ subscriptions
+
+def ensure_subscription_table(db):
+    ensure_bot_columns(db)
+
+
+def pending_subscription(db, tg_id):
+    ensure_subscription_table(db)
+    row = db.conn.execute(
+        "SELECT * FROM bot_subscriptions WHERE tg_id=? AND status='pending' ORDER BY id DESC",
+        (int(tg_id),)).fetchone()
+    return dict(row) if row else None
+
+
+def create_subscription(db, tg_id):
+    ensure_subscription_table(db)
+    existing = pending_subscription(db, tg_id)
+    if existing:
+        return existing
+    db.conn.execute(
+        "INSERT INTO bot_subscriptions(tg_id,status,created_at) VALUES(?, 'pending', ?)",
+        (int(tg_id), _now()))
+    db.conn.commit()
+    row = db.conn.execute("SELECT * FROM bot_subscriptions WHERE id=?",
+                          (db.conn.execute("SELECT last_insert_rowid()").fetchone()[0],)).fetchone()
+    return dict(row) if row else None
+
+
+def get_subscription(db, sub_id):
+    ensure_subscription_table(db)
+    row = db.conn.execute("SELECT * FROM bot_subscriptions WHERE id=?", (int(sub_id),)).fetchone()
+    return dict(row) if row else None
+
+
+def list_pending_subscriptions(db):
+    ensure_subscription_table(db)
+    return [dict(r) for r in db.conn.execute(
+        "SELECT * FROM bot_subscriptions WHERE status='pending' ORDER BY id")]
+
+
+def decide_subscription(db, sub_id, approved):
+    ensure_subscription_table(db)
+    row = get_subscription(db, sub_id)
+    if not row:
+        return None
+    db.conn.execute(
+        "UPDATE bot_subscriptions SET status=?, decided_at=? WHERE id=?",
+        ("approved" if approved else "declined", _now(), int(sub_id)))
+    db.conn.commit()
+    return get_subscription(db, sub_id)
+
+
+# ------------------------------------------------------------------ notifications
 def notify(db, tg_id, kind, text):
     db.conn.execute(
         "INSERT INTO bot_notifications(tg_id,kind,text,created_at,seen) VALUES(?,?,?,?,0)",

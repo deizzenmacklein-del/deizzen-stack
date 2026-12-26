@@ -13,6 +13,7 @@ for p in (
 
 from stack.db import DB
 from stack import ssh_accounts, xray_accounts
+from stack import trial
 from stack.ssh_accounts import _now as _now_ts
 
 def handle_auto_renew(db, default_days=30):
@@ -56,6 +57,14 @@ def main():
             else:
                 failed += 1
                 print(f"FAILED auto-renew {r['protocol']}/{r['username']}: {r.get('detail','')}", file=sys.stderr)
+
+        try:
+            trial_ended = trial.end_due_trials(db)
+            for t in trial_ended:
+                total += 1
+                print(f"ended trial for tg:{t['tg_id']} ({len(t['accounts'])} account(s))")
+        except Exception as e:
+            print(f"trial expiry error: {e}", file=sys.stderr)
 
         try:
             ssh_res = ssh_accounts.expire_due_accounts(db)
