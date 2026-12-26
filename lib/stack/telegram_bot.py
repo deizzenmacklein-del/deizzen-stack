@@ -94,13 +94,14 @@ def load_bot_config(path=None):
     path = path or BOT_ENV
     cfg = {}
     try:
-        with open(path, encoding="utf-8") as fh:
+        with open(path, encoding="utf-8-sig") as fh:
             for line in fh:
-                line = line.strip()
+                line = line.strip().strip("\ufeff")
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 key, value = line.split("=", 1)
-                cfg[key.strip()] = value.strip().strip('"').strip("'")
+                # Tolerate spaces around '=' and stray quotes/CR from pastes.
+                cfg[key.strip().upper()] = value.strip().strip('"').strip("'").strip()
     except OSError:
         return {}
     return cfg
@@ -109,6 +110,42 @@ def load_bot_config(path=None):
 def bot_configured(path=None):
     cfg = load_bot_config(path)
     return bool(cfg.get("BOT_TOKEN")) and bool(cfg.get("ADMIN_ID"))
+
+
+BOT_ENV_KEYS = ("BOT_TOKEN", "ADMIN_ID", "ADMIN_CODE", "BOT_TIMEZONE")
+
+
+def save_bot_config(updates, path=None):
+    """Merge updates into bot.env once; never prompt again on updates.
+
+    Blank values keep the existing saved value. Writes mode 600 via a
+    temp file in the same directory, then atomically replaces. Returns
+    the merged config (callers must never print secrets).
+    """
+    path = path or BOT_ENV
+    merged = load_bot_config(path)
+    for key in BOT_ENV_KEYS:
+        value = (updates or {}).get(key)
+        if value is not None and str(value).strip() != "":
+            merged[key] = str(value).strip()
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(directory, exist_ok=True)
+    tmp = os.path.join(directory, f".bot.env.tmp.{os.getpid()}")
+    lines = [f"{key}={merged[key]}" for key in BOT_ENV_KEYS if merged.get(key)]
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + ("\n" if lines else ""))
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+    return merged
 
 
 def _tz(tz_name):

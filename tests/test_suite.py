@@ -1938,6 +1938,35 @@ def test_telegram_bot_unit_and_config():
     assert "inline_keyboard" in src
 
 
+def test_telegram_bot_setup_saved_once():
+    # Token/ID entered once must survive updates and re-saves:
+    # blank answers keep saved values, file stays mode 600, and
+    # messy pastes (spaces, CRLF, quotes) still parse.
+    import stat
+    from stack.telegram_bot import load_bot_config, save_bot_config, bot_configured
+    env = TEST_DIR / "bot-setup.env"
+    if env.exists():
+        env.unlink()
+    merged = save_bot_config(
+        {"BOT_TOKEN": "111:fake-token", "ADMIN_ID": "42",
+         "ADMIN_CODE": "test-code", "BOT_TIMEZONE": "Africa/Accra"}, path=str(env))
+    assert merged["BOT_TOKEN"] == "111:fake-token" and merged["ADMIN_ID"] == "42"
+    assert stat.S_IMODE(env.stat().st_mode) == 0o600, oct(env.stat().st_mode)
+    # Re-save with blanks (e.g. running setup again): nothing is lost.
+    merged2 = save_bot_config({"BOT_TOKEN": "", "ADMIN_ID": "", "ADMIN_CODE": ""}, path=str(env))
+    assert merged2["BOT_TOKEN"] == "111:fake-token" and merged2["ADMIN_ID"] == "42", merged2
+    assert merged2["ADMIN_CODE"] == "test-code" and merged2["BOT_TIMEZONE"] == "Africa/Accra"
+    assert bot_configured(str(env))
+    # Messy paste formats still load.
+    messy = TEST_DIR / "bot-messy.env"
+    messy.write_bytes(b"\xef\xbb\xbfBOT_TOKEN = '222:messy' \r\nADMIN_ID= 42 \r\n")
+    cfg = load_bot_config(str(messy))
+    assert cfg["BOT_TOKEN"] == "222:messy" and cfg["ADMIN_ID"] == "42", cfg
+    # Menu exposes the one-time setup and points users at it.
+    menu_src = (REPO / "bin" / "menu").read_text()
+    assert "menu bot setup" in menu_src and "save_bot_config" in menu_src
+
+
 def test_telegram_bot_service_style_startup_flow():
     # Regression: service ran telegram_bot.py as a SCRIPT -> relative
     # imports died -> bot went silent. Start exactly like the unit
@@ -3063,6 +3092,7 @@ def main():
     run("telegram_bot_cancel_validation", test_telegram_bot_cancel_and_validation)
     run("telegram_bot_ssh_flow", test_telegram_bot_ssh_flow_uses_menu_creation)
     run("telegram_bot_unit_config", test_telegram_bot_unit_and_config)
+    run("telegram_bot_setup_once", test_telegram_bot_setup_saved_once)
     run("telegram_bot_service_startup", test_telegram_bot_service_style_startup_flow)
     run("telegram_bot_error_notifies", test_telegram_bot_unexpected_error_notifies_admin)
     run("telegram_bot_request_flow", test_telegram_bot_request_flow_approve_reject)

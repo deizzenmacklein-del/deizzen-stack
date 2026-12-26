@@ -72,8 +72,9 @@ Usage:
   menu version          print version
   menu --help           this help
 
-Telegram bot (admin-only account creation):
+Telegram bot:
   menu bot              show bot service status
+  menu bot setup        enter token/ID/code/timezone ONCE (saved, mode 600)
   menu bot start|stop|restart|enable|disable
 
 Interactive keys:
@@ -234,19 +235,51 @@ def main():
         import subprocess as sp
         sub = args[1] if len(args) >= 2 else "status"
         unit = "deizzen-stack-bot.service"
+        if sub == "setup":
+            # One-time entry. Blank answers keep the saved value, so
+            # re-running setup (or menu update) never forces re-entry.
+            # Secrets are never echoed back.
+            import getpass
+            from stack.telegram_bot import load_bot_config, save_bot_config, bot_configured
+            current = load_bot_config()
+            def _ask(label, key, secret=False):
+                saved = " (already saved — Enter keeps it)" if current.get(key) else ""
+                if secret:
+                    value = getpass.getpass(f"{label}{saved}: ")
+                else:
+                    value = input(f"{label}{saved}: ")
+                return value.strip()
+            print("🤖 Telegram bot setup — saved once in /etc/deizzen-stack/bot.env (mode 600).")
+            print("   Press Enter to keep any value that is already saved.")
+            updates = {
+                "BOT_TOKEN": _ask("BOT_TOKEN (paste token)", "BOT_TOKEN", secret=True),
+                "ADMIN_ID": _ask("ADMIN_ID (your Telegram ID)", "ADMIN_ID"),
+                "ADMIN_CODE": _ask("ADMIN_CODE (admin panel code)", "ADMIN_CODE", secret=True),
+                "BOT_TIMEZONE": _ask("BOT_TIMEZONE (e.g. Africa/Accra)", "BOT_TIMEZONE"),
+            }
+            if not updates["BOT_TIMEZONE"] and not current.get("BOT_TIMEZONE"):
+                updates["BOT_TIMEZONE"] = "UTC"
+            save_bot_config(updates)
+            if bot_configured():
+                sp.run(["systemctl", "daemon-reload"], capture_output=True, text=True)
+                r = sp.run(["systemctl", "enable", "--now", unit], capture_output=True, text=True)
+                print(f"✅ Bot saved and service {'started' if r.returncode == 0 else 'enable failed — run: sudo menu bot restart'}")
+            else:
+                print("⚠️ Still missing BOT_TOKEN or ADMIN_ID — nothing started. Run: sudo menu bot setup")
+            return 0
         if sub == "status":
             from stack.telegram_bot import bot_configured
             configured = bot_configured()
             for action in ("is-active", "is-enabled"):
                 r = sp.run(["systemctl", action, unit], capture_output=True, text=True)
                 print(f"  {unit} {action}: {r.stdout.strip() or 'unknown'}")
-            print(f"  bot.env configured: {'yes' if configured else 'no — create /etc/deizzen-stack/bot.env (mode 600)'}")
+            print(f"  bot.env configured: {'yes' if configured else 'no — run once: sudo menu bot setup'}")
             return 0
         if sub in ("start", "stop", "restart", "enable", "disable"):
             r = sp.run(["systemctl", sub, unit], capture_output=True, text=True)
             print((r.stdout or r.stderr or f"{sub} {unit} done").strip())
             return r.returncode
-        print("usage: menu bot [status|start|stop|restart|enable|disable]")
+        print("usage: menu bot [status|setup|start|stop|restart|enable|disable]")
         return 1
     else:
         show_help()
