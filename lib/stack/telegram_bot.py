@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deizzen Stack Telegram bot — multi-user, inline buttons (Phase 1).
+"""Deizzen Stack Telegram bot — multi-user, inline buttons (Phase 2).
 
 Long-polling (no webhook, no public port). All buttons are inline
 buttons attached to the message; there is no reply keyboard. Users
@@ -243,48 +243,108 @@ class TelegramAPI:
             return {}
 
 
-# ------------------------------------------------------------------ account creation (Phase 2 hooks)
+# ------------------------------------------------------------------ account creation (Phase 2)
 
-def create_account(protocol, fields):
-    """Create one account via the terminal-menu functions. Returns receipt text."""
-    from .db import DB
+PROTO_TITLE = {"ssh": "SSH", "trojan": "TROJAN", "vmess": "VMESS", "vless": "VLESS"}
+PROTO_EMOJI = {"ssh": "🔐", "trojan": "🔷", "vmess": "💎", "vless": "🚀"}
+EXPIRY_OPTIONS = (1, 7, 30)
+
+
+def username_taken(db, protocol, username):
+    """True when a live (not deleted) account with this name exists."""
+    row = db.conn.execute(
+        "SELECT 1 FROM accounts WHERE username=? AND protocol=? AND status!='deleted'",
+        (username, protocol)).fetchone()
+    return row is not None
+
+
+def _fmt_gb(quota_gb):
+    try:
+        value = float(quota_gb or 0)
+    except (TypeError, ValueError):
+        return "Unlimited"
+    if not value:
+        return "Unlimited"
+    return f"{value:g} GB"
+
+
+def _plan_for(db, user):
+    from . import bot_store as bs
+    if user and user.get("plan_id"):
+        plan = bs.get_plan(db, plan_id=user["plan_id"])
+        if plan:
+            return plan
+    return bs.default_plan(db)
+
+
+def create_account(protocol, fields, db=None, tg_id=None):
+    """Create one account via the terminal-menu functions.
+
+    Returns (receipt_text, account_id). The receipt starts with the
+    matching protocol title (e.g. ✅ SSH ACCOUNT CREATED) and carries
+    every detail the terminal receipt shows, so copying it keeps the
+    title. When tg_id is given, ownership is persisted in the same DB.
+    SSH bot accounts are tunnel-only (no shell) per the spec.
+    """
     from . import ssh_accounts as ssh
     from . import xray_accounts as xray
     from . import account_limits as al
     from .account_ux import ssh_receipt_text
 
-    db = DB()
+    own_db = db is None
+    if own_db:
+        from .db import DB
+        db = DB()
     try:
+        username = fields["username"]
         if protocol == "ssh":
             info = ssh.create_ssh_account(
-                db, fields["username"], days=fields.get("days") or "30",
-                password=fields.get("password") or None, notes=fields.get("notes", ""))
+                db, username, days=fields.get("days") or "30",
+                password=fields.get("password") or None,
+                notes=fields.get("notes", ""), tunnel_only=True)
             lim = al.set_creation_limits(
-                db, "ssh", fields["username"],
+                db, "ssh", username,
                 quota_gb=float(fields["quota_gb"]) if fields.get("quota_gb") else 0,
                 device_limit=int(fields["device_limit"]) if fields.get("device_limit") else 0,
                 speed_mbps=float(fields["speed_mbps"]) if fields.get("speed_mbps") else 0)
             info["quota_bytes"] = lim["quota_bytes"]
-            return ssh_receipt_text(info, quota_bytes=lim["quota_bytes"])
-        info = xray.create_xray_account(
-            db, protocol, fields["username"], days=fields.get("days") or "30",
-            notes=fields.get("notes", ""))
-        link = xray.share_link(protocol, fields["username"], info["credential"])
-        lines = [
-            f"✅ {protocol.upper()} ACCOUNT CREATED",
-            f"Username : {info['username']}",
-            f"Credential : {info['credential']}",
-            f"Xray ID : {info['email']}",
-            f"Expires : {info['expires_at']}",
-            "",
-            "📋 Share link :",
-            link,
-            "",
-            "✅ [SUCCESS] Operation completed.",
-        ]
-        return "\n".join(lines)
+            receipt = ssh_receipt_text(info, quota_bytes=lim["quota_bytes"])
+        else:
+            info = xray.create_xray_account(
+                db, protocol, username, days=fields.get("days") or "30",
+                notes=fields.get("notes", ""))
+            lim = al.set_creation_limits(
+                db, protocol, username,
+                quota_gb=float(fields["quota_gb"]) if fields.get("quota_gb") else 0,
+                device_limit=int(fields["device_limit"]) if fields.get("device_limit") else 0,
+                speed_mbps=float(fields["speed_mbps"]) if fields.get("speed_mbps") else 0)
+            link = xray.share_link(protocol, username, info["credential"])
+            exp_date = str(info.get("expires_at") or "")[:10]
+            lines = [
+                f"✅ {PROTO_TITLE[protocol]} ACCOUNT CREATED",
+                f"Username : {info['username']}",
+                f"Credential : {info['credential']}",
+                f"Xray ID : {info['email']}",
+                f"Expires : {exp_date}",
+                f"Bandwidth quota : {_fmt_gb(fields.get('quota_gb'))}",
+                "",
+                "📋 Share link :",
+                link,
+                "",
+                "✅ [SUCCESS] Operation completed.",
+            ]
+            receipt = "\n".join(lines)
+        row = db.conn.execute(
+            "SELECT id FROM accounts WHERE username=? AND protocol=? AND status!='deleted'",
+            (username, protocol)).fetchone()
+        account_id = row[0] if row else None
+        if tg_id is not None and account_id is not None:
+            from . import bot_store as bs
+            bs.set_owner(db, account_id, tg_id)
+        return receipt, account_id
     finally:
-        db.close()
+        if own_db:
+            db.close()
 
 
 def validate_field(protocol, step, value):
@@ -458,17 +518,168 @@ def main_text(user, is_owner):
     return (
         f"🏠 Main Menu\n\n"
         f"Hello, {name} 👋\n"
-        f"Welcome to your panel. Account creation is coming "
-        f"right up in the next update — you're all set on this one."
+        f"Welcome to your panel — tap 🚀 Get Started to open your "
+        f"dashboard and create your first account."
     )
 
 
 def main_markup(is_owner):
-    rows = [[_btn("👤 User Panel", "up")]]
+    rows = [[_btn("🚀 Get Started", "db"), _btn("👤 User Panel", "up")]]
     if is_owner:
         rows.append([_btn("🛡️ Admin Panel", "ap")])
     rows.append([_contact_btn()])
     return inline(rows)
+
+
+def dashboard_text(user):
+    name = esc(user.get("first_name") or "there") if user else "there"
+    return (
+        f"✨ Hello {name}, what would you like to create?\n"
+        f"Choose an account type below."
+    )
+
+
+def dashboard_markup():
+    return inline([
+        [_btn("🔐 SSH", "c:ssh"), _btn("🛡️ Trojan", "c:trojan")],
+        [_btn("💎 VMess", "c:vmess"), _btn("🚀 VLESS", "c:vless")],
+        [_btn("☰ Menu", "mn")],
+    ])
+
+
+def menu_text():
+    return "☰ Your menu"
+
+
+def menu_markup():
+    return inline([
+        [_btn("📂 My Accounts", "soon"), _btn("🔔 Notifications", "soon")],
+        [_btn("👤 My Profile", "soon"), _btn("❓ Help", "h")],
+        [_btn("⬅️ Back to Dashboard", "db")],
+    ])
+
+
+def expiry_options(plan):
+    max_days = int((plan or {}).get("max_days") or 30)
+    opts = [d for d in EXPIRY_OPTIONS if d <= max_days]
+    return opts or [max_days]
+
+
+def device_options(plan):
+    max_dev = int((plan or {}).get("max_devices") or 0)
+    if max_dev <= 0:
+        return [1, 2]
+    return list(range(1, min(max_dev, 4) + 1))
+
+
+def wiz_intro_text(protocol):
+    emoji = PROTO_EMOJI.get(protocol, "🔐")
+    title = PROTO_TITLE.get(protocol, protocol.upper())
+    return (
+        f"{emoji} Let's set up your {title} account.\n"
+        f"It takes less than a minute.\n"
+        f"👤 Type the username you'd like:"
+    )
+
+
+def wiz_password_text(username):
+    return (
+        f"🔑 Great choice, {esc(username)}! Now pick a password,\n"
+        f"or tap 🎲 Auto.\n"
+        f"3 to 12 characters — simple ones like 123 are fine."
+    )
+
+
+def wiz_expiry_text(protocol):
+    return "📅 How long should your account last?"
+
+
+def wiz_devices_text():
+    return "📱 How many devices will you connect?"
+
+
+def wiz_review_text(protocol, answers, plan):
+    emoji = PROTO_EMOJI.get(protocol, "🔐")
+    title = PROTO_TITLE.get(protocol, protocol.upper())
+    lines = [
+        "🔎 Almost there! Check your details.",
+        f"{emoji} {title} account",
+        f"👤 Username: {esc(answers.get('username') or '—')}",
+    ]
+    if protocol == "ssh":
+        lines.append(f"🔑 Password: {esc(answers.get('password') or '—')}")
+    days = answers.get("days") or "—"
+    lines.append(f"📅 Expiry: {esc(str(days))} day(s)")
+    if protocol == "ssh":
+        lines.append(f"📱 Devices: {esc(str(answers.get('device_limit') or '—'))}")
+    lines.append(f"📊 Data: {_fmt_gb((plan or {}).get('quota_gb'))}")
+    if (plan or {}).get("speed_mbps"):
+        lines.append(f"⚡ Speed: {esc(str(plan.get('speed_mbps')))} Mbps")
+    lines.append("")
+    lines.append("Happy with everything? Tap ✅ Create.")
+    return "\n".join(lines)
+
+
+def wiz_markup(protocol, step, plan):
+    rows = []
+    if step == "password":
+        rows.append([_btn("🎲 Auto", "ca")])
+    elif step == "expiry":
+        row = [_btn(f"{d} day" + ("s" if d != 1 else ""), f"ce:{d}") for d in expiry_options(plan)]
+        rows.append(row[:2])
+        if len(row) > 2:
+            rows.append(row[2:])
+    elif step == "devices":
+        row = [_btn(str(d), f"cd:{d}") for d in device_options(plan)]
+        rows.append(row[:2])
+        if len(row) > 2:
+            rows.append(row[2:])
+    elif step == "review":
+        rows.append([_btn("✅ Create", "cc"), _btn("❌ Cancel", "cx")])
+    nav = [_btn("⬅️ Back", "cb")]
+    if step != "review":
+        nav.append(_btn("❌ Cancel", "cx"))
+    nav.append(_btn("🏠 Main Menu", "m:main"))
+    rows.append(nav)
+    return inline(rows)
+
+
+def done_text(protocol):
+    emoji = PROTO_EMOJI.get(protocol, "🔐")
+    title = PROTO_TITLE.get(protocol, protocol.upper())
+    return f"🎉 All done! Your {title} account is ready {emoji}\n\nTap 📋 Copy All to copy the full details, title included."
+
+
+def done_markup(protocol):
+    return inline([
+        [_btn("📋 Copy All", f"cp:{protocol}"), _btn("🔗 Links", f"lk:{protocol}")],
+        [_btn("➕ Create Another", "db"), _btn("🏠 Main Menu", "m:main")],
+    ])
+
+
+def receipt_blocks(receipt):
+    """Split a receipt into Telegram-safe blocks, title first."""
+    text = str(receipt or "")
+    if len(text) <= 3500:
+        return [text]
+    blocks, current = [], []
+    for line in text.splitlines():
+        if current and len("\n".join(current)) + len(line) + 1 > 3500:
+            blocks.append("\n".join(current))
+            current = []
+        current.append(line)
+    if current:
+        blocks.append("\n".join(current))
+    return blocks
+
+
+def receipt_message(receipt):
+    """HTML message with the whole receipt in monospace blocks.
+
+    Telegram copy only works on code text, so the title lives inside
+    the block, never above it. Long receipts split, never truncate.
+    """
+    return "\n\n".join(f"<code>{esc(block)}</code>" for block in receipt_blocks(receipt))
 
 
 def user_panel_text(user):
@@ -476,14 +687,15 @@ def user_panel_text(user):
     return (
         f"👤 Your User Panel\n\n"
         f"Hello, {name} 👋\n\n"
-        f"📂 My Accounts, 🔔 Notifications, 👤 My Profile and ❓ Help "
-        f"arrive in the next phases. For now, your approved access "
-        f"is active and safe."
+        f"Tap 🚀 Get Started to open your dashboard, or use the "
+        f"menu below. 📂 My Accounts, 🔔 Notifications and "
+        f"👤 My Profile arrive in the next phase."
     )
 
 
 def user_panel_markup():
     return inline([
+        [_btn("🚀 Get Started", "db"), _btn("☰ Menu", "mn")],
         [_btn("📂 My Accounts", "soon"), _btn("🔔 Notifications", "soon")],
         [_btn("👤 My Profile", "soon"), _btn("❓ Help", "h")],
         [_btn("⬅️ Back", "m:main"), _btn("🏠 Main Menu", "m:main")],
@@ -784,22 +996,14 @@ class Bot:
             if flow == "admin_code" and is_owner:
                 self._handle_admin_code(db, chat_id, message_id, user_id, text)
                 return
-            if text.lower() in ("create account", "➕ create account") and (
-                    is_owner or (user.get("status") == "approved")):
-                # Phase 1: creation arrives in Phase 2. Refuse politely
-                # and remember the flow so follow-up text stays handled.
-                self._save_state(db, chat_id, {"flow": "create"})
-                self._show(chat_id, message_id,
-                           "🚧 Account creation is coming in the next update.\n\n"
-                           "Your access is approved — thank you for your patience.",
-                           markup=soon_markup())
+            if text.lower() in ("create account", "➕ create account"):
+                if is_owner or (user.get("status") == "approved"):
+                    self._show_dashboard(db, chat_id, message_id, user)
+                else:
+                    self._route_home(db, chat_id, message_id, user, is_owner)
                 return
             if flow == "create":
-                # Phase 2 arrives later; Phase 1 refuses politely.
-                self._show(chat_id, message_id,
-                           "🚧 Account creation is coming in the next update.\n\n"
-                           "Your access is approved — thank you for your patience.",
-                           markup=soon_markup())
+                self._handle_create_text(db, chat_id, message_id, user, is_owner, text)
                 return
             # No flow: go home according to status.
             self._route_home(db, chat_id, message_id, user, is_owner)
@@ -894,12 +1098,26 @@ class Bot:
                 self._save_state(db, chat_id, None)
                 self._show(chat_id, message_id, "🔒 Admin session ended. See you soon!",
                            markup=main_markup(is_owner))
+            elif data == "db":
+                if is_owner or status == "approved":
+                    self._show_dashboard(db, chat_id, message_id, user)
+                else:
+                    self._route_home(db, chat_id, message_id, user, is_owner)
+            elif data == "mn":
+                if is_owner or status == "approved":
+                    self._show(chat_id, message_id, menu_text(), markup=menu_markup())
+                else:
+                    self._route_home(db, chat_id, message_id, user, is_owner)
+            elif data.startswith("c:"):
+                self._start_create(db, chat_id, message_id, user, is_owner, data.split(":", 1)[1])
+            elif data in ("ca", "cb", "cc", "cx") or data.startswith(("ce:", "cd:", "cp:", "lk:")):
+                self._handle_create_callback(db, chat_id, message_id, user, is_owner, data)
             elif data.startswith("soon"):
                 back = "ap" if data == "soon:admin" else "m:main"
                 self._show(chat_id, message_id,
                            "🚧 This arrives in a later phase.\n\n"
-                           "Phase 1 covers welcome, requests and panels — "
-                           "the rest is on its way.",
+                           "Your accounts and panel are safe — this part "
+                           "is on its way in the next update.",
                            markup=soon_markup(back))
             elif data == "rqa" or data == "rqr":
                 action = "approve" if data == "rqa" else "reject"
@@ -1086,6 +1304,259 @@ class Bot:
                         _btn("🛡️ Admin Panel", "ap")],
                        [_btn("🏠 Main Menu", "m:main")],
                    ]))
+
+    # -- dashboard + account creation wizard (Phase 2) ---------------------
+    def _can_create(self, user, is_owner):
+        return bool(is_owner or (user and user.get("status") == "approved"))
+
+    def _show_dashboard(self, db, chat_id, message_id, user):
+        self._save_state(db, chat_id, None)
+        self._show(chat_id, message_id, dashboard_text(user), markup=dashboard_markup())
+
+    def _wiz_step(self, protocol, answers):
+        if not answers.get("username"):
+            return "username"
+        if protocol == "ssh" and not answers.get("password"):
+            return "password"
+        if not answers.get("days"):
+            return "expiry"
+        if protocol == "ssh" and not answers.get("device_limit"):
+            return "devices"
+        return "review"
+
+    def _show_wiz(self, db, chat_id, message_id, user, st):
+        protocol = st.get("protocol") or "ssh"
+        answers = st.get("answers") or {}
+        plan = _plan_for(db, user)
+        step = self._wiz_step(protocol, answers)
+        st["step"] = step
+        self._save_state(db, chat_id, st)
+        if step == "username":
+            text = wiz_intro_text(protocol)
+        elif step == "password":
+            text = wiz_password_text(answers.get("username") or "")
+        elif step == "expiry":
+            text = wiz_expiry_text(protocol)
+        elif step == "devices":
+            text = wiz_devices_text()
+        else:
+            text = wiz_review_text(protocol, answers, plan)
+        self._show(chat_id, message_id, text, markup=wiz_markup(protocol, step, plan))
+
+    def _start_create(self, db, chat_id, message_id, user, is_owner, protocol):
+        from . import bot_store as bs
+        if protocol not in PROTOCOLS:
+            self._show_dashboard(db, chat_id, message_id, user)
+            return
+        if not self._can_create(user, is_owner):
+            self._route_home(db, chat_id, message_id, user, is_owner)
+            return
+        plan = _plan_for(db, user)
+        count = bs.count_user_accounts(db, user["tg_id"]) if user else 0
+        max_accounts = int((plan or {}).get("max_accounts") or 0)
+        if max_accounts and count >= max_accounts:
+            self._show(chat_id, message_id,
+                       f"📂 You've reached your plan limit of {max_accounts} account(s).\n\n"
+                       f"Message DEIZZEN at {OWNER_USERNAME} if you'd like more.",
+                       markup=inline([[_btn("⬅️ Back", "db"), _btn("🏠 Main Menu", "m:main")]]))
+            return
+        st = {"flow": "create", "protocol": protocol, "answers": {}, "step": "username"}
+        self._show_wiz(db, chat_id, message_id, user, st)
+
+    def _wiz_error(self, db, chat_id, message_id, user, st, message):
+        protocol = st.get("protocol") or "ssh"
+        plan = _plan_for(db, user)
+        step = self._wiz_step(protocol, st.get("answers") or {})
+        self._show(chat_id, message_id, f"💙 {esc(message)}\n\nPlease try again.",
+                   markup=wiz_markup(protocol, step, plan))
+
+    def _handle_create_text(self, db, chat_id, message_id, user, is_owner, text):
+        st = self._load_state(db, chat_id) or {}
+        if st.get("flow") != "create":
+            self._route_home(db, chat_id, message_id, user, is_owner)
+            return
+        if not self._can_create(user, is_owner):
+            self._save_state(db, chat_id, None)
+            self._route_home(db, chat_id, message_id, user, is_owner)
+            return
+        protocol = st.get("protocol") or "ssh"
+        answers = st.get("answers") or {}
+        step = self._wiz_step(protocol, answers)
+        if step == "username":
+            clean, err = validate_field(protocol, "username", text)
+            if err:
+                self._wiz_error(db, chat_id, message_id, user, st, err)
+                return
+            if username_taken(db, protocol, clean):
+                self._wiz_error(db, chat_id, message_id, user, st,
+                                f"That username is already taken for {PROTO_TITLE[protocol]}. Please pick another one.")
+                return
+            answers["username"] = clean
+        elif step == "password":
+            clean, err = validate_field(protocol, "password", text)
+            if err:
+                self._wiz_error(db, chat_id, message_id, user, st, err)
+                return
+            answers["password"] = clean
+        else:
+            self._show_wiz(db, chat_id, message_id, user, st)
+            return
+        st["answers"] = answers
+        self._show_wiz(db, chat_id, message_id, user, st)
+
+    def _handle_create_callback(self, db, chat_id, message_id, user, is_owner, data):
+        st = self._load_state(db, chat_id) or {}
+        if data.startswith(("cp:", "lk:")):
+            protocol = data.split(":", 1)[1]
+            receipt = (st.get("receipt") or "") if st.get("flow") == "done" else ""
+            if st.get("flow") == "done" and protocol == st.get("protocol") and receipt:
+                if data.startswith("cp:"):
+                    self._show(chat_id, message_id, receipt_message(receipt), markup=done_markup(protocol))
+                else:
+                    links = [ln for ln in receipt.splitlines() if "://" in ln]
+                    body = "\n\n".join(f"<code>{esc(ln)}</code>" for ln in links) or "🔗 Your link is in the Copy All details."
+                    self._show(chat_id, message_id, f"🔗 Your {PROTO_TITLE[protocol]} link\n\n{body}", markup=done_markup(protocol))
+                return
+            self._show_dashboard(db, chat_id, message_id, user)
+            return
+        if st.get("flow") != "create":
+            if self._can_create(user, is_owner):
+                self._show_dashboard(db, chat_id, message_id, user)
+            else:
+                self._route_home(db, chat_id, message_id, user, is_owner)
+            return
+        if not self._can_create(user, is_owner):
+            self._save_state(db, chat_id, None)
+            self._route_home(db, chat_id, message_id, user, is_owner)
+            return
+        protocol = st.get("protocol") or "ssh"
+        answers = st.get("answers") or {}
+        plan = _plan_for(db, user)
+        if data == "cx":
+            self._save_state(db, chat_id, None)
+            self._show(chat_id, message_id,
+                       "❌ No problem — nothing was created.\n\nYour dashboard is ready whenever you are.",
+                       markup=inline([[_btn("✨ Dashboard", "db"), _btn("🏠 Main Menu", "m:main")]]))
+            return
+        if data == "cb":
+            step = self._wiz_step(protocol, answers)
+            if step == "username":
+                self._show_dashboard(db, chat_id, message_id, user)
+                return
+            if step == "password":
+                answers.pop("password", None)
+            elif step == "expiry":
+                answers.pop("days", None)
+                if protocol == "ssh":
+                    answers.pop("password", None)
+            elif step == "devices":
+                answers.pop("device_limit", None)
+                answers.pop("days", None)
+            elif step == "review":
+                answers.pop("device_limit", None)
+                if protocol != "ssh":
+                    answers.pop("days", None)
+            st["answers"] = answers
+            self._show_wiz(db, chat_id, message_id, user, st)
+            return
+        if data == "ca":
+            if self._wiz_step(protocol, answers) != "password":
+                self._show_wiz(db, chat_id, message_id, user, st)
+                return
+            from . import ssh_accounts as sshmod
+            answers["password"] = sshmod._generate_password(8)
+            st["answers"] = answers
+            self._show_wiz(db, chat_id, message_id, user, st)
+            return
+        if data.startswith("ce:"):
+            if self._wiz_step(protocol, answers) != "expiry":
+                self._show_wiz(db, chat_id, message_id, user, st)
+                return
+            try:
+                days = int(data.split(":", 1)[1])
+            except ValueError:
+                days = 0
+            if days not in expiry_options(plan):
+                self._wiz_error(db, chat_id, message_id, user, st,
+                                f"Your plan allows up to {plan.get('max_days') if plan else 30} day(s).")
+                return
+            answers["days"] = days
+            st["answers"] = answers
+            self._show_wiz(db, chat_id, message_id, user, st)
+            return
+        if data.startswith("cd:"):
+            if self._wiz_step(protocol, answers) != "devices":
+                self._show_wiz(db, chat_id, message_id, user, st)
+                return
+            try:
+                devices = int(data.split(":", 1)[1])
+            except ValueError:
+                devices = 0
+            if devices not in device_options(plan):
+                self._wiz_error(db, chat_id, message_id, user, st,
+                                f"Your plan allows up to {plan.get('max_devices') if plan else 2} device(s).")
+                return
+            answers["device_limit"] = devices
+            st["answers"] = answers
+            self._show_wiz(db, chat_id, message_id, user, st)
+            return
+        if data == "cc":
+            self._create_now(db, chat_id, message_id, user, st)
+            return
+        self._show_wiz(db, chat_id, message_id, user, st)
+
+    def _create_now(self, db, chat_id, message_id, user, st):
+        from . import bot_store as bs
+        protocol = st.get("protocol") or "ssh"
+        answers = dict(st.get("answers") or {})
+        if self._wiz_step(protocol, answers) != "review":
+            self._show_wiz(db, chat_id, message_id, user, st)
+            return
+        # Consume the wizard FIRST: a double tap on Create finds no
+        # live wizard and can never create a second account.
+        self._save_state(db, chat_id, {"flow": "creating", "protocol": protocol})
+        plan = _plan_for(db, user)
+        try:
+            max_accounts = int((plan or {}).get("max_accounts") or 0)
+            if max_accounts and bs.count_user_accounts(db, user["tg_id"]) >= max_accounts:
+                self._save_state(db, chat_id, None)
+                self._show(chat_id, message_id,
+                           f"📂 You've reached your plan limit of {max_accounts} account(s).",
+                           markup=inline([[_btn("✨ Dashboard", "db"), _btn("🏠 Main Menu", "m:main")]]))
+                return
+            if username_taken(db, protocol, answers.get("username") or ""):
+                self._save_state(db, chat_id, None)
+                self._show(chat_id, message_id,
+                           "💙 That username was just taken by someone else. Please pick another one.",
+                           markup=inline([[_btn("✨ Dashboard", "db"), _btn("🏠 Main Menu", "m:main")]]))
+                return
+            fields = {
+                "username": answers.get("username"),
+                "days": answers.get("days") or 30,
+                "password": answers.get("password"),
+                "device_limit": answers.get("device_limit") or 0,
+                "quota_gb": (plan or {}).get("quota_gb") or 0,
+                "speed_mbps": (plan or {}).get("speed_mbps") or 0,
+                "notes": "created via Telegram bot",
+            }
+            receipt, account_id = create_account(protocol, fields, db=db, tg_id=user["tg_id"])
+        except (ValueError, RuntimeError) as exc:
+            self._save_state(db, chat_id, None)
+            self._show(chat_id, message_id, f"💙 {esc(str(exc))}\n\nNothing was created — please try again.",
+                       markup=inline([[_btn("✨ Dashboard", "db"), _btn("🏠 Main Menu", "m:main")]]))
+            return
+        self._save_state(db, chat_id, {"flow": "done", "protocol": protocol,
+                                       "receipt": receipt, "account_id": account_id})
+        bs.log_activity(db, f"tg:{user['tg_id']}", f"bot.create_{protocol}",
+                        answers.get("username") or "")
+        try:
+            bs.notify(db, user["tg_id"], "account_ready",
+                      f"🎉 Your {PROTO_TITLE[protocol]} account '{answers.get('username')}' is ready!")
+        except Exception:
+            pass
+        self._show(chat_id, message_id,
+                   f"{done_text(protocol)}\n\n{receipt_message(receipt)}",
+                   markup=done_markup(protocol))
 
     # -- polling loop ---------------------------------------------------------
     def run(self, poll_timeout=30):

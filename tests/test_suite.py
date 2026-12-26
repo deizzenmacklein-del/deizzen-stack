@@ -1834,22 +1834,109 @@ def test_telegram_bot_blocked_suspended_no_access():
 
 
 def test_telegram_bot_vless_flow_creates_and_cleans_up():
-    # Phase 1: account creation is refused before Phase 2 — even for
-    # the owner and approved users — with a friendly message, and
-    # nothing is created. (Creation itself is tested in Phase 2.)
+    # Phase 2: dashboard -> VLESS wizard -> receipt with title; the
+    # account is shared storage (visible via the terminal list APIs),
+    # owned by the creator, then cleaned up.
     from stack.db import DB
     from stack import xray_accounts as xa
+    from stack import bot_store as bs
+    _bot_clean_slate()
+    _approve_user(3101, "Vera", "vera")
     api = _FakeTelegram()
     bot = _make_bot(api)
-    bot.handle(_bot_update(42, "/start"))
-    bot.handle(_bot_cb(42, "up", first_name="Deizzen"))
-    bot.handle(_bot_update(42, "Create account"))
-    bot.handle(_bot_update(42, "botvless1"))
-    assert "coming in the next update" in api.last_text(), api.texts()
+    bot.handle(_bot_update(3101, "/start", first_name="Vera", username="vera"))
+    bot.handle(_bot_cb(3101, "db", first_name="Vera"))
+    assert "what would you like to create" in api.last_text(), api.texts()
+    assert "c:vless" in api.all_callbacks()
+    bot.handle(_bot_cb(3101, "c:vless", first_name="Vera"))
+    assert "username" in api.last_text().lower(), api.last_text()
+    bot.handle(_bot_update(3101, "botvless1", first_name="Vera"))
+    assert "How long" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(3101, "ce:7", first_name="Vera"))
+    assert "Almost there" in api.last_text() and "botvless1" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(3101, "cc", first_name="Vera"))
+    assert "✅ VLESS ACCOUNT CREATED" in api.last_text(), api.last_text()
+    assert "Share link" in api.last_text() and "vless://" in api.last_text()
+    assert "<code>" in api.last_text() and "✅ VLESS ACCOUNT CREATED" in api.last_text()
     db = DB()
     try:
         accts = xa.list_xray_accounts(db, protocol="vless")
-        assert not any(a["username"] == "botvless1" for a in accts)
+        mine = [a for a in accts if a["username"] == "botvless1"]
+        assert mine, accts
+        row = db.conn.execute("SELECT quota_bytes, device_limit FROM accounts WHERE username='botvless1' AND protocol='vless'").fetchone()
+        assert row["quota_bytes"] == 50 * 1024 ** 3, dict(row)
+        assert bs.owner_of(db, mine[0]["id"]) == 3101
+        assert bs.count_user_accounts(db, 3101) == 1
+        xa.delete_xray_account(db, "vless", "botvless1")
+    finally:
+        db.close()
+
+
+def test_telegram_bot_all_protocols_create():
+    # Every protocol: created through real handlers, visible in the
+    # terminal lists, within plan limits, titled receipt, owned.
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import xray_accounts as xa
+    from stack import ssh_accounts as ssh
+    from stack import bot_store as bs
+    _bot_clean_slate()
+    _approve_user(3201, "Paul", "paul")
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    titles = {"trojan": "✅ TROJAN ACCOUNT CREATED", "vmess": "✅ VMESS ACCOUNT CREATED",
+              "vless": "✅ VLESS ACCOUNT CREATED", "ssh": "✅ SSH ACCOUNT CREATED"}
+    useradd_cmds = []
+    def fake_run(cmd, input_text=None, timeout=15):
+        useradd_cmds.append(list(cmd))
+        return (0, "", "")
+    runs = []
+    with patch.object(ssh, "_run", side_effect=fake_run), \
+         patch.object(ssh, "_validate_username", return_value=True), \
+         patch.object(ssh.pwd, "getpwnam", return_value=type("P", (), {"pw_uid": 1001})()):
+        for proto in ("trojan", "vmess", "vless", "ssh"):
+            uname = f"p2{proto}1"
+            # owner tg id is unique per run but plan allows 2 accounts;
+            # use a fresh approved user per protocol to stay in plan.
+            tg = 3201 + ("trojan", "vmess", "vless", "ssh").index(proto)
+            _approve_user(tg, "Paul", "paul")
+            bot.handle(_bot_cb(tg, f"c:{proto}", first_name="Paul"))
+            bot.handle(_bot_update(tg, uname, first_name="Paul"))
+            if proto == "ssh":
+                bot.handle(_bot_update(tg, "123", first_name="Paul"))
+                bot.handle(_bot_cb(tg, "ce:30", first_name="Paul"))
+                bot.handle(_bot_cb(tg, "cd:2", first_name="Paul"))
+            else:
+                bot.handle(_bot_cb(tg, "ce:7", first_name="Paul"))
+            bot.handle(_bot_cb(tg, "cc", first_name="Paul"))
+            runs.append((proto, uname, api.last_text()))
+            assert titles[proto] in api.last_text(), (proto, api.last_text())
+            assert "[SUCCESS] Operation completed." in api.last_text(), api.last_text()
+        # SSH bot account must be tunnel-only: useradd used nologin.
+        flat = [" ".join(c) for c in useradd_cmds]
+        assert any("useradd" in c and "/usr/sbin/nologin" in c for c in flat), flat
+        assert not any("useradd" in c and "/bin/bash" in c for c in flat), flat
+    db = DB()
+    try:
+        for proto, uname, _t in runs:
+            if proto == "ssh":
+                accts = ssh.list_accounts(db, protocol="ssh")
+                assert any(a["username"] == uname for a in accts), accts
+                row = db.conn.execute("SELECT quota_bytes, device_limit FROM accounts WHERE username=? AND protocol='ssh'", (uname,)).fetchone()
+                assert row["quota_bytes"] == 50 * 1024 ** 3 and row["device_limit"] == 2, dict(row)
+            else:
+                accts = xa.list_xray_accounts(db, protocol=proto)
+                assert any(a["username"] == uname for a in accts), (proto, accts)
+            row = db.conn.execute("SELECT id FROM accounts WHERE username=? AND protocol=?", (uname, proto)).fetchone()
+            tg = 3201 + ("trojan", "vmess", "vless", "ssh").index(proto)
+            assert bs.owner_of(db, row[0]) == tg, (proto, uname)
+        # cleanup (terminal-side deletes, like the operator would)
+        for proto, uname, _t in runs:
+            if proto == "ssh":
+                db.conn.execute("DELETE FROM accounts WHERE username=? AND protocol='ssh'", (uname,))
+                db.conn.commit()
+            else:
+                xa.delete_xray_account(db, proto, uname)
     finally:
         db.close()
 
@@ -1880,33 +1967,152 @@ def test_telegram_bot_cancel_and_validation():
 
 
 def test_telegram_bot_ssh_flow_uses_menu_creation():
-    # Phase 1: SSH creation refused politely; shared creator still
-    # accepts 3-char passwords (terminal path unchanged in spirit).
+    # Phase 2: SSH wizard through handlers with password 123, auto
+    # password, duplicate rejection and double-tap protection.
     from unittest.mock import patch
     from stack import ssh_accounts as ssh
+    from stack.db import DB
+    _bot_clean_slate()
+    _approve_user(3301, "Sue", "sue")
     api = _FakeTelegram()
     bot = _make_bot(api)
-    created = {}
-    def fake_create(db, username, days=30, password=None, notes=""):
-        created.update(username=username, password=password)
-        return {"username": username, "password": password, "uid": 1001}
-    bot.handle(_bot_update(42, "/start"))
-    bot.handle(_bot_update(42, "Create account"))
-    assert "coming in the next update" in api.last_text()
-    assert not created
-    # Shared validation: short password now passes the live creator's
-    # rule (patched _run so no real Linux user is touched).
-    with patch.object(ssh, "_run", return_value=(0, "", "")),          patch.object(ssh, "_validate_username", return_value=True),          patch.object(ssh.pwd, "getpwnam", return_value=type("P", (), {"pw_uid": 1001})()):
-        from stack.db import DB
+    cmds = []
+    def fake_run(cmd, input_text=None, timeout=15):
+        cmds.append(list(cmd))
+        return (0, "", "")
+    with patch.object(ssh, "_run", side_effect=fake_run), \
+         patch.object(ssh, "_validate_username", return_value=True), \
+         patch.object(ssh.pwd, "getpwnam", return_value=type("P", (), {"pw_uid": 1001})()):
+        bot.handle(_bot_cb(3301, "c:ssh", first_name="Sue"))
+        bot.handle(_bot_update(3301, "shortpw1", first_name="Sue"))
+        # 2-char and 13-char passwords rejected politely, stay on step.
+        bot.handle(_bot_update(3301, "12", first_name="Sue"))
+        assert "3 to 12" in api.last_text(), api.last_text()
+        bot.handle(_bot_update(3301, "1234567890123", first_name="Sue"))
+        assert "3 to 12" in api.last_text(), api.last_text()
+        bot.handle(_bot_update(3301, "123", first_name="Sue"))
+        assert "How long" in api.last_text(), api.last_text()
+        bot.handle(_bot_cb(3301, "ce:30", first_name="Sue"))
+        bot.handle(_bot_cb(3301, "cd:1", first_name="Sue"))
+        assert "shortpw1" in api.last_text() and "123" in api.last_text(), api.last_text()
+        bot.handle(_bot_cb(3301, "cc", first_name="Sue"))
+        assert "✅ SSH ACCOUNT CREATED" in api.last_text(), api.last_text()
+        assert "Payload 1" in api.last_text() and "Payload 2" in api.last_text(), api.last_text()
+        # Double tap on Create: still exactly one account.
+        bot.handle(_bot_cb(3301, "cc", first_name="Sue"))
         db = DB()
         try:
-            ssh.create_ssh_account(db, "shortpw1", days=30, password="123")
-            row = db.conn.execute("SELECT id FROM accounts WHERE username='shortpw1' AND protocol='ssh'").fetchone()
-            assert row
+            rows = db.conn.execute("SELECT id FROM accounts WHERE username='shortpw1' AND protocol='ssh' AND status!='deleted'").fetchall()
+            assert len(rows) == 1, rows
             db.conn.execute("DELETE FROM accounts WHERE username='shortpw1'")
             db.conn.commit()
         finally:
             db.close()
+        # Duplicate username rejected at the username step.
+        _approve_user(3302, "Dan", "dan")
+        bot.handle(_bot_cb(3302, "c:vless", first_name="Dan"))
+        # create a vless account named dupuser for 3302 first
+        bot.handle(_bot_update(3302, "dupuser1", first_name="Dan"))
+        bot.handle(_bot_cb(3302, "ce:7", first_name="Dan"))
+        bot.handle(_bot_cb(3302, "cc", first_name="Dan"))
+        assert "✅ VLESS ACCOUNT CREATED" in api.last_text(), api.last_text()
+        _approve_user(3303, "Eve", "eve")
+        bot.handle(_bot_cb(3303, "c:vless", first_name="Eve"))
+        bot.handle(_bot_update(3303, "dupuser1", first_name="Eve"))
+        assert "already taken" in api.last_text(), api.last_text()
+        # Auto password path (SSH): tap Auto instead of typing.
+        bot.handle(_bot_cb(3303, "c:ssh", first_name="Eve"))
+        bot.handle(_bot_update(3303, "autopw1", first_name="Eve"))
+        bot.handle(_bot_cb(3303, "ca", first_name="Eve"))
+        assert "How long" in api.last_text(), api.last_text()
+        bot.handle(_bot_cb(3303, "ce:1", first_name="Eve"))
+        bot.handle(_bot_cb(3303, "cd:2", first_name="Eve"))
+        bot.handle(_bot_cb(3303, "cc", first_name="Eve"))
+        assert "✅ SSH ACCOUNT CREATED" in api.last_text(), api.last_text()
+        db = DB()
+        try:
+            from stack import xray_accounts as xa
+            xa.delete_xray_account(db, "vless", "dupuser1")
+            db.conn.execute("DELETE FROM accounts WHERE username='autopw1'")
+            db.conn.commit()
+        finally:
+            db.close()
+
+
+def test_telegram_bot_phase2_limits_and_access():
+    # Plan limits hide out-of-plan buttons and replayed callbacks are
+    # refused; unapproved users never reach creation; Back in the
+    # wizard keeps earlier answers; plan account cap enforced.
+    from stack.db import DB
+    from stack import bot_store as bs
+    _bot_clean_slate()
+    _approve_user(3401, "Tim", "tim")
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    # Unapproved user: dashboard + create callbacks refused.
+    bot.handle(_bot_update(3409, "/start", first_name="Ned"))
+    bot.handle(_bot_cb(3409, "db", first_name="Ned"))
+    assert "what would you like to create" not in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(3409, "c:ssh", first_name="Ned"))
+    assert "SSH account" not in api.last_text() or "Request Access" in api.last_text(), api.last_text()
+    db = DB()
+    try:
+        assert bs.count_user_accounts(db, 3409) == 0
+    finally:
+        db.close()
+    # Trial plan: only 1-day expiry button, only 1 device button.
+    db = DB()
+    try:
+        trial = bs.get_plan(db, name="Trial")
+        bs.set_user_plan(db, 3401, trial["id"])
+    finally:
+        db.close()
+    bot.handle(_bot_cb(3401, "c:ssh", first_name="Tim"))
+    bot.handle(_bot_update(3401, "trialuser1", first_name="Tim"))
+    bot.handle(_bot_update(3401, "123", first_name="Tim"))
+    cbs = api.all_callbacks()
+    assert "ce:1" in cbs and "ce:7" not in cbs and "ce:30" not in cbs, cbs
+    # Replayed out-of-plan expiry refused politely.
+    bot.handle(_bot_cb(3401, "ce:30", first_name="Tim"))
+    assert "plan allows" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(3401, "ce:1", first_name="Tim"))
+    cbs = api.all_callbacks()
+    assert "cd:1" in cbs and "cd:2" not in cbs, cbs
+    # Back from devices returns to expiry keeping the username.
+    bot.handle(_bot_cb(3401, "cb", first_name="Tim"))
+    assert "How long" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(3401, "ce:1", first_name="Tim"))
+    bot.handle(_bot_cb(3401, "cd:1", first_name="Tim"))
+    assert "trialuser1" in api.last_text(), api.last_text()
+    # Cancel clears the wizard; nothing created.
+    bot.handle(_bot_cb(3401, "cx", first_name="Tim"))
+    assert "nothing was created" in api.last_text(), api.last_text()
+    db = DB()
+    try:
+        assert db.conn.execute("SELECT 1 FROM accounts WHERE username='trialuser1'").fetchone() is None
+    finally:
+        db.close()
+    # Account cap: Standard allows 2; a user at cap cannot start again.
+    db = DB()
+    try:
+        from stack import xray_accounts as xa
+        _approve_user(3402, "Cap", "cap")
+        for name in ("capuser1", "capuser2"):
+            info = xa.create_xray_account(db, "vless", name, days=7)
+            row = db.conn.execute("SELECT id FROM accounts WHERE username=? AND protocol='vless'", (name,)).fetchone()
+            bs.set_owner(db, row[0], 3402)
+        assert bs.count_user_accounts(db, 3402) == 2
+    finally:
+        db.close()
+    bot.handle(_bot_cb(3402, "c:vless", first_name="Cap"))
+    assert "plan limit" in api.last_text(), api.last_text()
+    db = DB()
+    try:
+        from stack import xray_accounts as xa
+        xa.delete_xray_account(db, "vless", "capuser1")
+        xa.delete_xray_account(db, "vless", "capuser2")
+    finally:
+        db.close()
 
 
 def test_telegram_bot_unit_and_config():
@@ -3091,6 +3297,8 @@ def main():
     run("telegram_bot_vless_flow", test_telegram_bot_vless_flow_creates_and_cleans_up)
     run("telegram_bot_cancel_validation", test_telegram_bot_cancel_and_validation)
     run("telegram_bot_ssh_flow", test_telegram_bot_ssh_flow_uses_menu_creation)
+    run("telegram_bot_all_protocols", test_telegram_bot_all_protocols_create)
+    run("telegram_bot_phase2_limits", test_telegram_bot_phase2_limits_and_access)
     run("telegram_bot_unit_config", test_telegram_bot_unit_and_config)
     run("telegram_bot_setup_once", test_telegram_bot_setup_saved_once)
     run("telegram_bot_service_startup", test_telegram_bot_service_style_startup_flow)

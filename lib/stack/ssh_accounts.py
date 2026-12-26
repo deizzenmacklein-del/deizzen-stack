@@ -246,7 +246,7 @@ def account_info(db, username):
                 break
     return info
 
-def create_ssh_account(db, username, days=30, password=None, notes=""):
+def create_ssh_account(db, username, days=30, password=None, notes="", tunnel_only=False):
     from .account_ux import parse_expiry
     _validate_username(username)
     days, expdate = parse_expiry(days)
@@ -258,12 +258,13 @@ def create_ssh_account(db, username, days=30, password=None, notes=""):
         raise ValueError("password must be 3 to 12 characters, with no colon or newline")
     expires_at = datetime.combine(expdate, datetime.min.time(), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     linux_username = username
-    rc, out, err = _run(_sudo(["useradd", "-m", "-s", "/bin/bash", linux_username]))
+    shell = "/usr/sbin/nologin" if tunnel_only else "/bin/bash"
+    rc, out, err = _run(_sudo(["useradd", "-m", "-s", shell, linux_username]))
     if rc != 0 and username != username.lower():
         linux_username = username.lower()
         if linux_username in (".", "..") or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,31}", linux_username):
             raise RuntimeError(f"useradd failed: {err or out}")
-        rc, out, err = _run(_sudo(["useradd", "-m", "-s", "/bin/bash", linux_username]))
+        rc, out, err = _run(_sudo(["useradd", "-m", "-s", shell, linux_username]))
         if rc == 0: print(f"Linux account created as {linux_username}; SSH login must use {linux_username}")
     if rc != 0: raise RuntimeError(f"useradd failed: {err or out}")
     def rollback(): _run(_sudo(["userdel", "-r", linux_username]))
@@ -278,13 +279,13 @@ def create_ssh_account(db, username, days=30, password=None, notes=""):
     if existing:
         aid = existing["id"]
         db.conn.execute("UPDATE accounts SET status='active', created_at=?, expires_at=?, notes=? WHERE id=?", (_now(), expires_at, notes or None, aid))
-        db.conn.execute("UPDATE ssh_account_map SET linux_username=?, uid=? WHERE account_id=?", (linux_username, uid, aid))
+        db.conn.execute("UPDATE ssh_account_map SET linux_username=?, uid=?, shell=? WHERE account_id=?", (linux_username, uid, shell, aid))
     else:
         db.conn.execute("INSERT INTO accounts (username, protocol, status, created_at, expires_at, notes) VALUES (?, 'ssh', 'active', ?, ?, ?)", (username, _now(), expires_at, notes or None))
         aid = db.conn.execute("SELECT id FROM accounts WHERE username=? AND protocol='ssh'", (username,)).fetchone()[0]
-        db.conn.execute("INSERT INTO ssh_account_map (account_id, linux_username, uid) VALUES (?,?,?)", (aid, linux_username, uid))
+        db.conn.execute("INSERT INTO ssh_account_map (account_id, linux_username, uid, shell) VALUES (?,?,?,?)", (aid, linux_username, uid, shell))
     db.conn.commit(); db.log_operation("cli", "ssh.create", username, "ok", f"days={days} expires_at={expires_at}")
-    return {"username":username,"linux_username":linux_username,"password":password,"expires_at":expires_at,"expires_date":expdate.isoformat(),"uid":uid}
+    return {"username":username,"linux_username":linux_username,"password":password,"expires_at":expires_at,"expires_date":expdate.isoformat(),"uid":uid,"shell":shell}
 
 def delete_ssh_account(db, username, keep_home=False):
     info = account_info(db, username)
@@ -386,8 +387,8 @@ def get_ssh_password(db, username):
 
 _orig_create_ssh_account = create_ssh_account
 
-def create_ssh_account(db, username, days=30, password=None, notes=""):
-    result = _orig_create_ssh_account(db, username, days=days, password=password, notes=notes)
+def create_ssh_account(db, username, days=30, password=None, notes="", tunnel_only=False):
+    result = _orig_create_ssh_account(db, username, days=days, password=password, notes=notes, tunnel_only=tunnel_only)
     try:
         _store_ssh_password(db, username, result["password"])
     except Exception:
