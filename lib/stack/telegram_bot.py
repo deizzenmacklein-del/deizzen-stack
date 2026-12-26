@@ -790,7 +790,7 @@ def pending_text(first_name):
 def approved_text(first_name):
     return (
         f"<b>🎉 Good news, {esc(first_name or 'there')}! Your access is approved ✅</b>\n\n"
-        "Welcome aboard! Tap 🚀 Get Started to open your panel and create your first account 😊"
+        "Welcome aboard! Tap 👤 User Panel to open your panel and create your first account 😊"
     )
 
 
@@ -815,7 +815,7 @@ def blocked_text(first_name, status):
 
 def status_markup(first_name, status):
     if status == "approved":
-        return inline([[_btn("🚀 Get Started", "m:main")]])
+        return inline([[_btn("👤 User Panel", "up")]])
     # Pending, rejected, blocked and suspended: contact the owner only.
     return inline([[_contact_btn("💬 Contact Owner")]])
 
@@ -862,19 +862,18 @@ def dashboard_markup():
 
 
 def menu_text(first_name=""):
-    name = esc(first_name or "there")
-    return (
-        "<b>📋 Your menu</b>\n\n"
-        f"👋 Hey {name}! Everything you need is right here 😊 "
-        "What would you like to open?"
-    )
+    return "<b>📋 Your Menu ✨</b>"
 
 
 def menu_markup(unread=0):
     return inline([
-        [_btn("📂 My Accounts", "ma"), _btn("🔔 Notifications", "nt")],
-        [_btn("👤 My Profile", "pf"), _btn("❓ Help", "hl")],
-        [_btn("⬅️ Back to Dashboard", "db")],
+        [_btn("📂 My Accounts", "ma"), _btn("📡 Monitor", "mon")],
+        [_btn("📊 My Data & Days", "md"), _btn("🔄 Renew / Top Up", "rt")],
+        [_btn("🩺 Can't Connect?", "hc"), _btn("📈 Usage History", "uh")],
+        [_btn("📲 Setup Guide", "sg"), _btn("🌐 Server Status", "ss")],
+        [_btn("💬 Support", "sp"), _btn("💡 Tips & FAQ", "tf")],
+        [_btn("🔔 Notifications", "nt"), _btn("⚙️ Alert Settings", "as")],
+        [_btn("👤 My Profile", "pf"), _btn("⬅️ Back", "up")],
     ])
 
 
@@ -1099,20 +1098,14 @@ def user_panel_text(user):
     return (
         f"<b>👤 Your User Panel</b>\n\n"
         f"👋 Welcome back, {name}! This is your friendly hub 😊\n\n"
-        "Manage your accounts, check your data and days, or reach DEIZZEN — all in one place ✨ Pick anything below 👇"
+        "Tap ➕ Create Account to start a new account, or open 📋 Menu for all your features ✨"
     )
 
 
 def user_panel_markup(unread=0):
     return inline([
-        [_btn("📂 My Accounts", "ma"), _btn("➕ Create Account", "db")],
-        [_btn("📡 Monitor", "mon"), _btn("📊 My Data & Days", "md")],
-        [_btn("🔄 Renew / Top Up", "rt"), _btn("📲 Setup Guide", "sg")],
-        [_btn("🌐 Server Status", "ss"), _btn("💬 Support", "sp")],
-        [_btn("🩺 Can't Connect?", "hc"), _btn("📈 Usage History", "uh")],
-        [_btn("🔔 Alert Settings", "as"), _btn("💡 Tips & FAQ", "tf")],
-        [_btn("🔔 Notifications", "nt"), _btn("👤 My Profile", "pf")],
-        [_btn("⬅️ Back", "m:main"), _btn("🏠 Start", "w")],
+        [_btn("➕ Create Account", "db"), _btn("📋 Menu", "mn")],
+        [_btn("⬅️ Back", "m:main")],
     ])
 
 
@@ -1143,7 +1136,7 @@ def setup_guide_text():
 
 
 def setup_guide_markup():
-    return inline([[_btn("⬅️ Back", "up"), _btn("🏠 Main Menu", "m:main")]])
+    return inline([[_btn("⬅️ Back", "mn"), _btn("🏠 Main Menu", "m:main")]])
 
 
 def tips_faq_text():
@@ -1164,7 +1157,7 @@ def tips_faq_text():
 
 def tips_faq_markup():
     return inline([
-        [_btn("💬 Support", "sp"), _btn("⬅️ Back", "up")],
+        [_btn("💬 Support", "sp"), _btn("⬅️ Back", "mn")],
         [_btn("🏠 Main Menu", "m:main")],
     ])
 
@@ -1178,7 +1171,7 @@ def support_intro_text(first_name="there"):
 
 
 def support_markup():
-    return inline([[_btn("⬅️ Back", "up"), _btn("❌ Cancel", "spx")]])
+    return inline([[_btn("⬅️ Back", "mn"), _btn("❌ Cancel", "spx")]])
 
 
 def topup_prompt_text(first_name="there", username=""):
@@ -1244,7 +1237,7 @@ def monitor_home_text(first_name="there"):
 def monitor_home_markup():
     return inline([
         [_btn("🔐 SSH", "mon:ssh"), _btn("⚡ Xray", "mon:xr")],
-        [_btn("⬅️ Back", "up")],
+        [_btn("⬅️ Back", "mn")],
     ])
 
 
@@ -1491,7 +1484,7 @@ def alert_settings_markup(prefs):
     return inline([
         [_btn(f"⏰ Expiry reminders: {state('expiry')}", "as:exp"),
          _btn(f"📊 Data warnings: {state('data')}", "as:dat")],
-        [_btn(f"📢 Announcements: {state('ann')}", "as:ann"), _btn("⬅️ Back", "up")],
+        [_btn(f"📢 Announcements: {state('ann')}", "as:ann"), _btn("⬅️ Back", "mn")],
         [_btn("🏠 Main Menu", "m:main")],
     ])
 
@@ -2022,7 +2015,7 @@ class Bot:
             elif data == "spx":
                 self._save_state(db, chat_id, None)
                 if is_owner or status == "approved":
-                    self._show(chat_id, message_id, user_panel_text(user), markup=user_panel_markup())
+                    self._show(chat_id, message_id, menu_text(user.get("first_name")), markup=menu_markup())
                 else:
                     self._route_home(db, chat_id, message_id, user, is_owner)
             elif data == "rt":
@@ -2731,7 +2724,7 @@ class Bot:
         if not accts:
             self._show(chat_id, message_id,
                        "<b>📂 Your accounts</b>\n\nYou don't have any accounts yet 🌱 Tap ➕ Create Account and let's make your first one 😊",
-                       markup=inline([[_btn("➕ Create Account", "db"), _btn("⬅️ Back", "up")],
+                       markup=inline([[_btn("➕ Create Account", "db"), _btn("⬅️ Back", "mn")],
                                       [_btn("🏠 Main Menu", "m:main")]]))
             return
         lines = ["<b>📂 Your accounts</b>", "", "Tap an account to see its details and links 😊", ""]
@@ -2747,7 +2740,7 @@ class Bot:
                 tail = f"{left} days left" if left != 1 else "1 day left"
             lines.append(f"{dot} <code>{esc(a['username'])}</code> · {esc(a['protocol'].upper())} · {tail}")
             rows.append([_btn(f"{dot} {a['username']}", f"ac:{a['id']}")])
-        rows.append([_btn("➕ Create Account", "db"), _btn("⬅️ Back", "up")])
+        rows.append([_btn("➕ Create Account", "db"), _btn("⬅️ Back", "mn")])
         rows.append([_btn("🏠 Main Menu", "m:main")])
         self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
 
@@ -3095,7 +3088,7 @@ class Bot:
             self._show(chat_id, message_id,
                        "<b>📊 My Data & Days</b>\n\n"
                        f"Nothing to show yet, {name}! 🌱 Create an account first and your data and days will live here 😊",
-                       markup=inline([[_btn("➕ Create Account", "db"), _btn("⬅️ Back", "up")],
+                       markup=inline([[_btn("➕ Create Account", "db"), _btn("⬅️ Back", "mn")],
                                       [_btn("🏠 Main Menu", "m:main")]]))
             return
         lines = ["<b>📊 My Data & Days</b>", "",
@@ -3118,7 +3111,7 @@ class Bot:
             lines.append(f"📅 {esc(_fmt_days(left))} left · expires {esc(_fmt_date(a.get('expires_at')))}")
             lines.append("")
             rows.append([_btn(f"📋 {a['username']}", f"ac:{a['id']}")])
-        rows.append([_btn("🔄 Renew / Top Up", "rt"), _btn("⬅️ Back", "up")])
+        rows.append([_btn("🔄 Renew / Top Up", "rt"), _btn("⬅️ Back", "mn")])
         rows.append([_btn("🏠 Main Menu", "m:main")])
         self._show(chat_id, message_id, "\n".join(lines).rstrip(), markup=inline(rows))
 
@@ -3131,7 +3124,7 @@ class Bot:
             self._show(chat_id, message_id,
                        "<b>🔄 Renew / Top Up</b>\n\n"
                        f"You don't have any accounts yet, {name} 🌱 Tap ➕ Create Account and I'll help you get started 😊",
-                       markup=inline([[_btn("➕ Create Account", "db"), _btn("⬅️ Back", "up")],
+                       markup=inline([[_btn("➕ Create Account", "db"), _btn("⬅️ Back", "mn")],
                                       [_btn("🏠 Main Menu", "m:main")]]))
             return
         lines = [
@@ -3154,7 +3147,7 @@ class Bot:
             top_btn = (_btn("⏳ Top-up pending", f"ac:{a['id']}") if top_pending
                        else _btn(f"➕ Top Up {a['username']}", f"rt:t:{a['id']}"))
             rows.append([ren_btn, top_btn])
-        rows.append([_btn("⬅️ Back", "up"), _btn("🏠 Main Menu", "m:main")])
+        rows.append([_btn("⬅️ Back", "mn"), _btn("🏠 Main Menu", "m:main")])
         self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
 
     def _handle_topup_text(self, db, chat_id, message_id, user, st, text):
@@ -3228,7 +3221,7 @@ class Bot:
                    "<b>✅ Message sent</b>\n\n"
                    f"Thank you, {esc(first)}! 🤝 Your message is on its way to DEIZZEN ✨ "
                    "You'll get the reply right here in this chat 💬",
-                   markup=inline([[_btn("⬅️ Back", "up"), _btn("🏠 Main Menu", "m:main")]]))
+                   markup=inline([[_btn("⬅️ Back", "mn"), _btn("🏠 Main Menu", "m:main")]]))
 
     def _start_support_reply(self, db, chat_id, message_id, data):
         from . import bot_store as bs
@@ -3260,7 +3253,7 @@ class Bot:
         reply = (
             "<b>💬 Reply from DEIZZEN</b>\n\n"
             f"{esc(text)}\n\n"
-            "💬 Need anything else? Tap 💬 Support in your User Panel any time 🤝"
+                                  "💬 Need anything else? Tap 📋 Menu → 💬 Support any time 🤝"
         )
         delivered = True
         try:
@@ -3293,7 +3286,7 @@ class Bot:
             text = "\n".join(lines)
         bs.mark_notifications_seen(db, user["tg_id"])
         self._show(chat_id, message_id, text,
-                   markup=inline([[_btn("⬅️ Back", "up"), _btn("🏠 Main Menu", "m:main")]]))
+                   markup=inline([[_btn("⬅️ Back", "mn"), _btn("🏠 Main Menu", "m:main")]]))
 
     def _show_profile(self, db, chat_id, message_id, user):
         from . import bot_store as bs
@@ -3321,7 +3314,7 @@ class Bot:
             "📅 Duration, 📊 data and 📱 SSH devices are chosen when you create an account ✨",
         ]
         self._show(chat_id, message_id, "\n".join(lines),
-                   markup=inline([[_btn("⬅️ Back", "up"), _btn("🏠 Main Menu", "m:main")]]))
+                   markup=inline([[_btn("⬅️ Back", "mn"), _btn("🏠 Main Menu", "m:main")]]))
 
     # -- Monitor: own accounts, status screens, safe account actions -------
     def _get_marker(self, db, kind, account_id):
@@ -3423,7 +3416,7 @@ class Bot:
         self._show(chat_id, message_id,
                    f"<b>🔒 That account isn't yours, {name}</b>\n\n"
                    "You can only see and manage your own accounts 😊",
-                   markup=inline([[_btn("📡 Monitor", "mon"), _btn("⬅️ Back", "up")]]))
+                   markup=inline([[_btn("📡 Monitor", "mon"), _btn("⬅️ Back", "mn")]]))
 
     def _show_monitor_home(self, chat_id, message_id, user):
         first = (user.get("first_name") if user else "") or "there"
@@ -4169,7 +4162,7 @@ class Bot:
                        "<b>🩺 Can't Connect?</b>\n\n"
                        f"You don't have any accounts to check yet, {name} 🌱 "
                        "Tap ➕ Create Account and let's make one 😊",
-                       markup=inline([[_btn("➕ Create Account", "db"), _btn("⬅️ Back", "up")],
+                       markup=inline([[_btn("➕ Create Account", "db"), _btn("⬅️ Back", "mn")],
                                       [_btn("🏠 Main Menu", "m:main")]]))
             return
         lines = [cant_connect_intro_text(first), ""]
@@ -4179,7 +4172,7 @@ class Bot:
             proto = PROTO_TITLE.get(a["protocol"], str(a["protocol"]).upper())
             lines.append(f"{dot} <code>{esc(a['username'])}</code> · {esc(proto)}")
             btns.append(_btn(f"{dot} {a['username']} · {proto}", f"hc:{a['id']}"))
-        btns += [_btn("⬅️ Back", "up"), _btn("🏠 Main Menu", "m:main")]
+        btns += [_btn("⬅️ Back", "mn"), _btn("🏠 Main Menu", "m:main")]
         rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
         self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
 
@@ -4404,7 +4397,7 @@ class Bot:
                        "<b>📈 Usage History</b>\n\n"
                        f"You don't have any accounts yet, {name} 🌱 "
                        "Tap ➕ Create Account and let's make one 😊",
-                       markup=inline([[_btn("➕ Create Account", "db"), _btn("⬅️ Back", "up")],
+                       markup=inline([[_btn("➕ Create Account", "db"), _btn("⬅️ Back", "mn")],
                                       [_btn("🏠 Main Menu", "m:main")]]))
             return
         lines = [usage_history_intro_text(first), ""]
@@ -4413,7 +4406,7 @@ class Bot:
             proto = PROTO_TITLE.get(a["protocol"], str(a["protocol"]).upper())
             lines.append(f"📈 <code>{esc(a['username'])}</code> · {esc(proto)}")
             btns.append(_btn(f"📈 {a['username']} · {proto}", f"uh:{a['id']}"))
-        btns += [_btn("⬅️ Back", "up"), _btn("🏠 Main Menu", "m:main")]
+        btns += [_btn("⬅️ Back", "mn"), _btn("🏠 Main Menu", "m:main")]
         rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
         self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
 
@@ -5236,7 +5229,7 @@ class Bot:
                     f"🔴 Offline, {name}. The server is not fully available right now 😴 "
                     "DEIZZEN is checking it — please try again in a little while 🙏")
         self._show(chat_id, message_id, text,
-                   markup=inline([[_btn("🔄 Refresh", "ss"), _btn("⬅️ Back", "up")],
+                   markup=inline([[_btn("🔄 Refresh", "ss"), _btn("⬅️ Back", "mn")],
                                   [_btn("🏠 Main Menu", "m:main")]]))
 
     def _show_server(self, db, chat_id, message_id):

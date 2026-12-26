@@ -2503,7 +2503,9 @@ def test_telegram_bot_phase3_help_and_menu():
     bot = _make_bot(api)
     bot.handle(_bot_cb(4301, "mn", first_name="Hal"))
     cbs = api.all_callbacks()
-    assert "ma" in cbs and "nt" in cbs and "pf" in cbs and "hl" in cbs, cbs
+    assert all(c in cbs for c in ("ma", "mon", "md", "rt", "hc", "uh", "sg", "ss",
+                                  "sp", "tf", "nt", "as", "pf", "up")), cbs
+    assert "hl" not in _last_callbacks(api), _last_callbacks(api)
     bot.handle(_bot_cb(4301, "hl", first_name="Hal"))
     assert "HTTP Custom" in api.last_text() and "@deizzen" in api.last_text(), api.last_text()
     # Unapproved user cannot reach Phase 3 screens.
@@ -3322,24 +3324,33 @@ def test_telegram_bot_bigger_user_panel_and_new_screens():
     assert "User Panel" in api.last_text() and "Pia" in api.last_text(), api.last_text()
     rows = _last_rows(api)
     assert rows == [
-        ["📂 My Accounts", "➕ Create Account"],
-        ["📡 Monitor", "📊 My Data & Days"],
-        ["🔄 Renew / Top Up", "📲 Setup Guide"],
-        ["🌐 Server Status", "💬 Support"],
-        ["🩺 Can't Connect?", "📈 Usage History"],
-        ["🔔 Alert Settings", "💡 Tips & FAQ"],
-        ["🔔 Notifications", "👤 My Profile"],
-        ["⬅️ Back", "🏠 Start"],
+        ["➕ Create Account", "📋 Menu"],
+        ["⬅️ Back"],
     ], rows
-    assert _last_callbacks(api) == ["ma", "db", "mon", "md", "rt", "sg", "ss", "sp",
-                                   "hc", "uh", "as", "tf", "nt", "pf", "m:main", "w"], _last_callbacks(api)
-    _assert_button_rules(api.markups()[-1], "bigger user panel")
-    # My Data & Days: own account only, data and days shown.
+    assert _last_callbacks(api) == ["db", "mn", "m:main"], _last_callbacks(api)
+    _assert_button_rules(api.markups()[-1], "slim user panel")
+    # Menu holds every user feature, two per row; Back from items returns here.
+    bot.handle(_bot_cb(7801, "mn", first_name="Pia"))
+    assert api.last_text() == "<b>📋 Your Menu ✨</b>", api.last_text()
+    assert _last_rows(api) == [
+        ["📂 My Accounts", "📡 Monitor"],
+        ["📊 My Data & Days", "🔄 Renew / Top Up"],
+        ["🩺 Can't Connect?", "📈 Usage History"],
+        ["📲 Setup Guide", "🌐 Server Status"],
+        ["💬 Support", "💡 Tips & FAQ"],
+        ["🔔 Notifications", "⚙️ Alert Settings"],
+        ["👤 My Profile", "⬅️ Back"],
+    ], _last_rows(api)
+    assert _last_callbacks(api) == ["ma", "mon", "md", "rt", "hc", "uh", "sg", "ss", "sp",
+                                   "tf", "nt", "as", "pf", "up"], _last_callbacks(api)
+    _assert_button_rules(api.markups()[-1], "user menu")
+    # My Data & Days: own account only, data and days shown; Back -> Menu.
     bot.handle(_bot_cb(7801, "md", first_name="Pia"))
     text = api.last_text()
     assert "My Data & Days" in text and "piaacct1" in text and "otheracct1" not in text, text
     assert "2.0 GiB of 10.0 GiB used" in text and "8.0 GiB left" in text, text
     assert "20 days left" in text, text
+    assert "mn" in _last_callbacks(api), _last_callbacks(api)
     _assert_button_rules(api.markups()[-1], "my data and days")
     # Setup Guide: steps per app.
     bot.handle(_bot_cb(7801, "sg", first_name="Pia"))
@@ -3347,6 +3358,7 @@ def test_telegram_bot_bigger_user_panel_and_new_screens():
     for app in ("HTTP Custom", "HTTP Injector", "NetMod", "v2rayNG"):
         assert app in text, (app, text)
     assert "Import from clipboard" in text and "payload" in text.lower(), text
+    assert "mn" in _last_callbacks(api), _last_callbacks(api)
     _assert_button_rules(api.markups()[-1], "setup guide")
     # Server Status: online/offline only, no private server details.
     bot.handle(_bot_cb(7801, "ss", first_name="Pia"))
@@ -3365,11 +3377,13 @@ def test_telegram_bot_bigger_user_panel_and_new_screens():
         bot.handle(_bot_cb(7801, "ss", first_name="Pia"))
         text = api.last_text()
         assert "🔴 Offline" in text and "Xray" not in text and "down" not in text, text
+    assert "mn" in _last_callbacks(api), _last_callbacks(api)
     _assert_button_rules(api.markups()[-1], "server status")
     # Tips & FAQ.
     bot.handle(_bot_cb(7801, "tf", first_name="Pia"))
     text = api.last_text()
     assert "Tips & FAQ" in text and "Support" in text and "expired" in text.lower(), text
+    assert "mn" in _last_callbacks(api), _last_callbacks(api)
     _assert_button_rules(api.markups()[-1], "tips faq")
     db = DB()
     try:
@@ -3422,10 +3436,12 @@ def test_telegram_bot_support_flow():
         assert any("DEIZZEN replied" in n for n in notes), notes
     finally:
         db.close()
-    # Cancel clears the support prompt and returns to the User Panel.
+    # Cancel clears the support prompt and returns to Menu (Support lives there).
     bot.handle(_bot_cb(7901, "sp", first_name="Sara"))
+    assert "mn" in _last_callbacks(api), _last_callbacks(api)
     bot.handle(_bot_cb(7901, "spx", first_name="Sara"))
-    assert "User Panel" in api.last_text(), api.last_text()
+    assert api.last_text() == "<b>📋 Your Menu ✨</b>", api.last_text()
+    assert "up" in _last_callbacks(api), _last_callbacks(api)
 
 
 def test_telegram_bot_renew_topup_flow():
@@ -3657,7 +3673,7 @@ def test_telegram_bot_monitor_lists_screens_and_ownership():
     assert api.last_text() == tb.monitor_home_text("John"), api.last_text()
     assert "Hi John" in api.last_text() and "Which would you like to see?" in api.last_text()
     assert _last_rows(api) == [["🔐 SSH", "⚡ Xray"], ["⬅️ Back"]], _last_rows(api)
-    assert _last_callbacks(api) == ["mon:ssh", "mon:xr", "up"]
+    assert _last_callbacks(api) == ["mon:ssh", "mon:xr", "mn"]
     _assert_button_rules(api.markups()[-1], "monitor home")
     # SSH list: only own SSH accounts, with a status dot.
     bot.handle(_bot_cb(8101, "mon:ssh", first_name="John"))
@@ -4567,7 +4583,7 @@ def test_telegram_bot_alert_settings_and_reminders():
     for label in ("⏰ Expiry reminders: ✅ On", "📊 Data warnings: ✅ On", "📢 Announcements: ✅ On"):
         assert label in text, (label, text)
     assert "Alert Settings" in text and "new connection" not in text.lower(), text
-    assert _last_callbacks(api) == ["as:exp", "as:dat", "as:ann", "up", "m:main"], _last_callbacks(api)
+    assert _last_callbacks(api) == ["as:exp", "as:dat", "as:ann", "mn", "m:main"], _last_callbacks(api)
     assert _last_rows(api) == [["⏰ Expiry reminders: ✅ On", "📊 Data warnings: ✅ On"],
                                ["📢 Announcements: ✅ On", "⬅️ Back"], ["🏠 Main Menu"]], _last_rows(api)
     _assert_button_rules(api.markups()[-1], "alert settings")
@@ -4731,6 +4747,72 @@ def test_telegram_bot_topup_and_renewal_reenable_rules():
         db.conn.commit()
     finally:
         db.close()
+
+
+def test_telegram_bot_user_panel_menu_navigation():
+    # User Panel now shows only Create Account, Menu and Back. Every user
+    # feature lives under Menu, two per row. Back from any menu item returns
+    # to Menu. Approval notices open the User Panel directly (no Get Started).
+    from stack import telegram_bot as tb
+    _bot_clean_slate()
+    _approve_user(8901, "Mia", "mia")
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    bot.handle(_bot_cb(8901, "up", first_name="Mia"))
+    assert "User Panel" in api.last_text() and "Mia" in api.last_text(), api.last_text()
+    assert _last_rows(api) == [["➕ Create Account", "📋 Menu"], ["⬅️ Back"]], _last_rows(api)
+    assert _last_callbacks(api) == ["db", "mn", "m:main"], _last_callbacks(api)
+    _assert_button_rules(api.markups()[-1], "slim user panel")
+    # Create Account opens the type picker straight from the panel.
+    bot.handle(_bot_cb(8901, "db", first_name="Mia"))
+    assert "Create an account" in api.last_text(), api.last_text()
+    # Menu: title, all 13 features and Back, two per row.
+    bot.handle(_bot_cb(8901, "mn", first_name="Mia"))
+    assert api.last_text() == tb.menu_text("Mia") == "<b>📋 Your Menu ✨</b>", api.last_text()
+    expected_rows = [
+        ["📂 My Accounts", "📡 Monitor"],
+        ["📊 My Data & Days", "🔄 Renew / Top Up"],
+        ["🩺 Can't Connect?", "📈 Usage History"],
+        ["📲 Setup Guide", "🌐 Server Status"],
+        ["💬 Support", "💡 Tips & FAQ"],
+        ["🔔 Notifications", "⚙️ Alert Settings"],
+        ["👤 My Profile", "⬅️ Back"],
+    ]
+    expected_cbs = ["ma", "mon", "md", "rt", "hc", "uh", "sg", "ss", "sp", "tf",
+                    "nt", "as", "pf", "up"]
+    assert _last_rows(api) == expected_rows, _last_rows(api)
+    assert _last_callbacks(api) == expected_cbs, _last_callbacks(api)
+    _assert_button_rules(api.markups()[-1], "user menu")
+    # Each menu item opens; its Back button (callback mn) returns to Menu.
+    for item in expected_cbs[:-1]:
+        bot.handle(_bot_cb(8901, item, first_name="Mia"))
+        assert api.last_text() != tb.menu_text("Mia"), item
+        cbs = _last_callbacks(api)
+        assert "mn" in cbs, (item, cbs)
+        _assert_button_rules(api.markups()[-1], f"menu item {item}")
+        bot.handle(_bot_cb(8901, "mn", first_name="Mia"))
+        assert api.last_text() == "<b>📋 Your Menu ✨</b>", (item, api.last_text())
+        assert _last_callbacks(api) == expected_cbs, (item, _last_callbacks(api))
+    # Menu Back returns to the slim User Panel.
+    bot.handle(_bot_cb(8901, "up", first_name="Mia"))
+    assert _last_rows(api) == [["➕ Create Account", "📋 Menu"], ["⬅️ Back"]], _last_rows(api)
+    # Approval notice: no extra Get Started step, straight to User Panel.
+    assert "Get Started" not in tb.approved_text("Mia") and "User Panel" in tb.approved_text("Mia")
+    assert [b["callback_data"] for r in tb.status_markup("Mia", "approved")["inline_keyboard"] for b in r] == ["up"]
+    bot.handle(_bot_update(8902, "/start", first_name="Nia", username="nia"))
+    bot.handle(_bot_cb(8902, "ra", first_name="Nia", username="nia"))
+    bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
+    bot.handle(_bot_cb(42, "rq:0", first_name="Deizzen"))
+    bot.handle(_bot_cb(42, "rqa", first_name="Deizzen"))
+    bot.handle(_bot_cb(42, "rqac", first_name="Deizzen"))
+    approvals = [(t, m) for c, t, m in api.sent if str(c) == "8902" and "approved" in t.lower()]
+    assert approvals and "Get Started" not in approvals[-1][0], [a[0] for a in approvals]
+    notice_cbs = [b.get("callback_data") for row in approvals[-1][1]["inline_keyboard"] for b in row]
+    assert notice_cbs == ["up"], notice_cbs
+    bot.handle(_bot_cb(8902, notice_cbs[0], first_name="Nia"))
+    assert "User Panel" in api.last_text(), api.last_text()
+    assert _last_callbacks(api) == ["db", "mn", "m:main"], _last_callbacks(api)
+    _assert_button_rules(api.markups()[-1], "approved notice panel")
 
 
 def test_telegram_bot_every_markup_two_per_row_emoji():
@@ -6000,6 +6082,7 @@ def main():
     run("telegram_bot_description_api", test_telegram_bot_description_api_calls)
     run("telegram_bot_receipts_format", test_telegram_bot_account_receipts_formatted_and_copy)
     run("telegram_bot_bigger_user_panel", test_telegram_bot_bigger_user_panel_and_new_screens)
+    run("telegram_bot_user_panel_menu", test_telegram_bot_user_panel_menu_navigation)
     run("telegram_bot_support_flow", test_telegram_bot_support_flow)
     run("telegram_bot_renew_topup", test_telegram_bot_renew_topup_flow)
     run("telegram_bot_ask_question", test_telegram_bot_ask_question_flow)
