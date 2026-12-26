@@ -6,12 +6,11 @@ Tables (migration 11 in db.py):
   bot_ownership    account_id -> owning Telegram user (NULL owner = terminal)
   bot_notifications alerts shown on the Notifications screen
   bot_conversations per-chat wizard state (survives restarts)
-  bot_admin_sessions admin-code sessions (30 min idle expiry)
   bot_settings     key/value (maintenance mode, etc.)
   bot_selections   admin request multi-select (persists across pages)
 
-All functions take an open DB. Passwords/tokens/admin codes are never
-stored here; activity goes to the existing `operations` log.
+All functions take an open DB. Passwords and tokens are never stored
+here; activity goes to the existing `operations` log.
 """
 import json
 from datetime import datetime, timezone
@@ -293,61 +292,6 @@ def load_conversation(db, chat_id):
 def clear_conversation(db, chat_id):
     db.conn.execute("DELETE FROM bot_conversations WHERE chat_id=?", (int(chat_id),))
     db.conn.commit()
-
-
-# ------------------------------------------------------------------ admin sessions
-
-def start_admin_session(db, tg_id):
-    db.conn.execute(
-        "INSERT OR REPLACE INTO bot_admin_sessions(tg_id,created_at,last_seen_at,attempts,authenticated) "
-        "VALUES(?,?,?,0,1)", (int(tg_id), _now(), _now()))
-    db.conn.commit()
-
-
-def begin_admin_attempts(db, tg_id):
-    """Fresh code prompt: attempts reset, NOT authenticated."""
-    db.conn.execute(
-        "INSERT OR REPLACE INTO bot_admin_sessions(tg_id,created_at,last_seen_at,attempts,authenticated) "
-        "VALUES(?,?,?,0,0)", (int(tg_id), _now(), _now()))
-    db.conn.commit()
-
-
-def touch_admin_session(db, tg_id):
-    db.conn.execute("UPDATE bot_admin_sessions SET last_seen_at=? WHERE tg_id=?",
-                    (_now(), int(tg_id)))
-    db.conn.commit()
-
-
-def admin_session(db, tg_id, idle_seconds=1800):
-    row = db.conn.execute("SELECT * FROM bot_admin_sessions WHERE tg_id=?",
-                          (int(tg_id),)).fetchone()
-    if not row or not row["authenticated"]:
-        return None
-    try:
-        last = datetime.strptime(row["last_seen_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-    except (ValueError, TypeError):
-        return None
-    if (datetime.now(timezone.utc) - last).total_seconds() > idle_seconds:
-        db.conn.execute("DELETE FROM bot_admin_sessions WHERE tg_id=?", (int(tg_id),))
-        db.conn.commit()
-        return None
-    return dict(row)
-
-
-def end_admin_session(db, tg_id):
-    db.conn.execute("DELETE FROM bot_admin_sessions WHERE tg_id=?", (int(tg_id),))
-    db.conn.commit()
-
-
-def record_failed_attempt(db, tg_id):
-    row = db.conn.execute("SELECT attempts FROM bot_admin_sessions WHERE tg_id=?",
-                          (int(tg_id),)).fetchone()
-    attempts = (row[0] if row else 0) + 1
-    db.conn.execute(
-        "INSERT OR REPLACE INTO bot_admin_sessions(tg_id,created_at,last_seen_at,attempts,authenticated) "
-        "VALUES(?,?,?, ?,0)", (int(tg_id), _now(), _now(), attempts))
-    db.conn.commit()
-    return attempts
 
 
 # ------------------------------------------------------------------ settings / selections

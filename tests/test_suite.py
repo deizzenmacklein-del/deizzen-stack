@@ -1571,9 +1571,9 @@ def _bot_cb(user_id, data, chat_id=None, first_name="Tester", username="", messa
             "message": {"chat": {"id": chat_id if chat_id is not None else user_id}, "message_id": message_id}}}
 
 
-def _make_bot(api, admin_id="42", code="s3cret-code"):
+def _make_bot(api, admin_id="42"):
     from stack.telegram_bot import Bot
-    return Bot(api, admin_id, config={"ADMIN_CODE": code, "BOT_TIMEZONE": "UTC"})
+    return Bot(api, admin_id, config={"BOT_TIMEZONE": "UTC"})
 
 
 def _approve_user(tg_id, first="User", username=""):
@@ -1662,12 +1662,10 @@ def test_telegram_bot_request_flow_approve_reject():
     _last_m = api.markups()[-1] if api.markups() else {}
     _last_cbs = [b.get("callback_data") for row in _last_m.get("inline_keyboard", []) for b in row]
     assert "ap" not in _last_cbs and "up" not in _last_cbs, _last_cbs
-    # Owner logs in with code and approves the single request.
+    # Owner opens the Admin Panel directly and approves the single request.
     bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
-    assert "admin code" in api.last_text().lower(), api.last_text()
-    bot.handle(_bot_update(42, "s3cret-code", message_id=4242))
-    assert (42, 4242) in api.deleted, api.deleted  # code message deleted
     assert "Welcome back, Admin" in api.last_text(), api.last_text()
+    assert "admin code" not in api.last_text().lower(), api.last_text()
     bot.handle(_bot_cb(42, "rq:0", first_name="Deizzen"))
     assert "Pending requests: 1" in api.last_text(), api.last_text()
     bot.handle(_bot_cb(42, "rqa", first_name="Deizzen"))
@@ -1714,7 +1712,6 @@ def test_telegram_bot_many_requests_selection_pages():
     finally:
         db.close()
     bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
-    bot.handle(_bot_update(42, "s3cret-code"))
     bot.handle(_bot_cb(42, "rq:0", first_name="Deizzen"))
     assert "Pending requests: 10" in api.last_text(), api.last_text()
     assert "Select All" in api.last_text() or any("Select All" in str(m) for m in api.markups())
@@ -1761,7 +1758,32 @@ def test_telegram_bot_many_requests_selection_pages():
     assert "Welcome back, Admin" in api.last_text(), api.last_text()
 
 
-def test_telegram_bot_admin_replay_and_code_gate():
+def test_telegram_bot_owner_opens_admin_panel_directly():
+    _bot_clean_slate()
+    from stack.db import DB
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    # No prompt, code, session or timeout: one tap opens the Admin Panel.
+    bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
+    assert "Welcome back, Admin" in api.last_text(), api.last_text()
+    assert "admin code" not in api.last_text().lower(), api.last_text()
+    cbs = api.all_callbacks()
+    for expected in ("rq:0", "us:0", "aa:0", "pl", "sv", "bc", "alrt", "lg:0", "bk", "mt"):
+        assert expected in cbs, (expected, cbs)
+    # The next admin button works immediately, with no login step.
+    bot.handle(_bot_cb(42, "us:0", first_name="Deizzen"))
+    assert "Users:" in api.last_text(), api.last_text()
+    # The bot does not create an admin session row.
+    db = DB()
+    try:
+        count = db.conn.execute(
+            "SELECT COUNT(*) FROM bot_admin_sessions WHERE tg_id=42").fetchone()[0]
+        assert count == 0, count
+    finally:
+        db.close()
+
+
+def test_telegram_bot_normal_user_replaying_admin_button_is_refused():
     _bot_clean_slate()
     from stack.db import DB
     from stack import bot_store as bs
@@ -1774,47 +1796,28 @@ def test_telegram_bot_admin_replay_and_code_gate():
         bs.request_access(db, 4002)
     finally:
         db.close()
-    # Normal user replaying admin callbacks gets nothing.
-    for data in ("ap", "rq:0", "rqa", "rqac", "rs"):
+    # A normal approved user never sees the Admin Panel button.
+    bot.handle(_bot_update(4001, "/start", first_name="Eve"))
+    assert "ap" not in api.all_callbacks(), api.all_callbacks()
+    # Replaying admin buttons is refused every time and changes nothing.
+    admin_buttons = (
+        "ap", "rq:0", "rq:4002", "rqa", "rqac", "rs", "rc", "rn:0",
+        "us:0", "ud:4002", "ua:sus:4002", "pl", "aa:0", "ad:del:1",
+        "af:all:0", "sv", "so", "sw", "aj:4002:1", "bc", "ba:all",
+        "bd:go", "alrt", "lg:0", "bk", "bu:now", "mt", "aq:4002",
+        "soon:admin",
+    )
+    for data in admin_buttons:
         bot.handle(_bot_cb(4001, data, first_name="Eve"))
-        assert "Admin Panel" not in api.last_text() or "DEIZZEN only" in api.last_text(), (data, api.last_text())
+        assert "DEIZZEN only" in api.last_text(), (data, api.last_text())
+        assert "Welcome back, Admin" not in api.last_text(), (data, api.last_text())
+        assert "Admin Panel" not in api.last_text(), (data, api.last_text())
     db = DB()
     try:
         assert bs.get_user(db, 4002)["status"] == "pending", "replay must not approve"
-        assert bs.admin_session(db, 4001) is None
-    finally:
-        db.close()
-    # Owner with wrong codes: attempts limited, code messages deleted.
-    bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
-    for _i in range(5):
-        bot.handle(_bot_update(42, "wrong-code", message_id=5000 + _i))
-    assert len(api.deleted) >= 5, api.deleted
-    assert any("Too many wrong codes" in t for t in api.texts()), api.texts()
-    db = DB()
-    try:
-        assert bs.admin_session(db, 42) is None
-    finally:
-        db.close()
-    # Correct code after lockout prompt works again.
-    bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
-    bot.handle(_bot_update(42, "s3cret-code"))
-    assert any("Welcome back, Admin" in t for t in api.texts()), api.texts()
-    # Expired session (idle > 30 min) blocks admin callbacks again.
-    db = DB()
-    try:
-        db.conn.execute("UPDATE bot_admin_sessions SET last_seen_at='2000-01-01T00:00:00Z' WHERE tg_id=42")
-        db.conn.commit()
-        assert bs.admin_session(db, 42) is None
-    finally:
-        db.close()
-    bot.handle(_bot_cb(42, "rq:0", first_name="Deizzen"))
-    assert "admin code" in api.last_text().lower(), api.last_text()
-    # Logout ends the session.
-    bot.handle(_bot_update(42, "s3cret-code"))
-    bot.handle(_bot_cb(42, "al", first_name="Deizzen"))
-    db = DB()
-    try:
-        assert bs.admin_session(db, 42) is None
+        assert not bs.maintenance_on(db), "replay must not toggle maintenance"
+        assert bs.list_pending_renewals(db) == []
+        assert db.conn.execute("SELECT COUNT(*) FROM bot_admin_sessions").fetchone()[0] == 0
     finally:
         db.close()
 
@@ -2138,16 +2141,21 @@ def test_telegram_bot_unit_and_config():
         '"systemd"' in updater_src.split("COPY_DIRS")[1].split("\n")[0]
     assert "deizzen-stack-bot.service" in updater_src
     env = TEST_DIR / "bot.env"
-    env.write_text("BOT_TOKEN=123456:fake-token-for-test\nADMIN_ID=42\nADMIN_CODE=test-code\nBOT_TIMEZONE=Africa/Accra\n")
+    env.write_text("BOT_TOKEN=123456:fake-token-for-test\nADMIN_ID=42\nBOT_TIMEZONE=Africa/Accra\nADMIN_CODE=legacy-code\n")
     cfg = load_bot_config(str(env))
     assert cfg["ADMIN_ID"] == "42" and cfg["BOT_TOKEN"].startswith("123456:")
-    assert cfg["ADMIN_CODE"] == "test-code" and cfg["BOT_TIMEZONE"] == "Africa/Accra"
+    assert cfg["BOT_TIMEZONE"] == "Africa/Accra"
+    assert "ADMIN_CODE" not in cfg, cfg
     assert bot_configured(str(env))
     assert not bot_configured(str(TEST_DIR / "missing-bot.env"))
-    # No reply-keyboard code may remain in the bot.
+    # No reply-keyboard code and no admin-code prompt may remain in the bot.
     src = (REPO / "lib" / "stack" / "telegram_bot.py").read_text()
     assert '"keyboard"' not in src and "reply_markup=_keyboard" not in src
     assert "inline_keyboard" in src
+    assert "ADMIN_CODE" not in src
+    assert "admin code" not in src.lower()
+    store_src = (REPO / "lib" / "stack" / "bot_store.py").read_text()
+    assert "admin_session" not in store_src and "admin code" not in store_src.lower()
 
 
 def test_telegram_bot_setup_saved_once():
@@ -2161,13 +2169,18 @@ def test_telegram_bot_setup_saved_once():
         env.unlink()
     merged = save_bot_config(
         {"BOT_TOKEN": "111:fake-token", "ADMIN_ID": "42",
-         "ADMIN_CODE": "test-code", "BOT_TIMEZONE": "Africa/Accra"}, path=str(env))
+         "ADMIN_CODE": "should-not-save", "BOT_TIMEZONE": "Africa/Accra"}, path=str(env))
     assert merged["BOT_TOKEN"] == "111:fake-token" and merged["ADMIN_ID"] == "42"
+    assert merged["BOT_TIMEZONE"] == "Africa/Accra"
+    assert "ADMIN_CODE" not in merged
+    saved_text = env.read_text()
+    assert "ADMIN_CODE" not in saved_text and "should-not-save" not in saved_text
     assert stat.S_IMODE(env.stat().st_mode) == 0o600, oct(env.stat().st_mode)
     # Re-save with blanks (e.g. running setup again): nothing is lost.
-    merged2 = save_bot_config({"BOT_TOKEN": "", "ADMIN_ID": "", "ADMIN_CODE": ""}, path=str(env))
+    merged2 = save_bot_config({"BOT_TOKEN": "", "ADMIN_ID": ""}, path=str(env))
     assert merged2["BOT_TOKEN"] == "111:fake-token" and merged2["ADMIN_ID"] == "42", merged2
-    assert merged2["ADMIN_CODE"] == "test-code" and merged2["BOT_TIMEZONE"] == "Africa/Accra"
+    assert merged2["BOT_TIMEZONE"] == "Africa/Accra"
+    assert "ADMIN_CODE" not in merged2
     assert bot_configured(str(env))
     # Messy paste formats still load.
     messy = TEST_DIR / "bot-messy.env"
@@ -2196,13 +2209,12 @@ def test_telegram_bot_service_style_startup_flow():
         "        self.edited.append(text); return {'ok': True}\n"
         "    def delete_message(self, chat_id, message_id): self.deleted.append(message_id); return {'ok': True}\n"
         "    def answer_callback(self, cid, text=None, show_alert=False): return {'ok': True}\n"
-        "api = FakeAPI(); bot = Bot(api, '42', config={'ADMIN_CODE':'svc-code','BOT_TIMEZONE':'UTC'})\n"
+        "api = FakeAPI(); bot = Bot(api, '42', config={'BOT_TIMEZONE':'UTC'})\n"
         "def upd(t, uid=42): return {'update_id':1,'message':{'from':{'id':uid,'first_name':'Svc'},'chat':{'id':uid},'text':t,'message_id':9}}\n"
         "def cb(d, uid=42): return {'update_id':2,'callback_query':{'id':'c','data':d,'from':{'id':uid,'first_name':'Svc'},'message':{'chat':{'id':uid},'message_id':9}}}\n"
         "bot.handle(upd('/start', 6001))\n"
         "bot.handle(cb('ra', 6001))\n"
         "bot.handle(cb('ap'))\n"
-        "bot.handle(upd('svc-code'))\n"
         "bot.handle(cb('rq:0'))\n"
         "print(json.dumps(api.sent + api.edited))\n")
     env = dict(os.environ)
@@ -2257,7 +2269,6 @@ def test_telegram_bot_back_navigation():
     bot.handle(_bot_cb(7002, "m:main", first_name="Bee"))
     assert "Main Menu" in api.last_text()
     bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
-    bot.handle(_bot_update(42, "s3cret-code"))
     bot.handle(_bot_cb(42, "rq:0", first_name="Deizzen"))
     bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
     assert "Welcome back, Admin" in api.last_text()
@@ -2364,7 +2375,6 @@ def test_telegram_bot_phase3_renewal_flow():
         db.close()
     # Owner approves through the real admin gate.
     bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
-    bot.handle(_bot_update(42, "s3cret-code"))
     bot.handle(_bot_cb(42, "rn:0", first_name="Deizzen"))
     assert "renacct1" in api.last_text(), api.last_text()
     bot.handle(_bot_cb(42, f"rr:a:{renewal_id}", first_name="Deizzen"))
@@ -2419,7 +2429,6 @@ def test_telegram_bot_phase4_users():
     api = _FakeTelegram()
     bot = _make_bot(api)
     bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
-    bot.handle(_bot_update(42, "s3cret-code"))
     bot.handle(_bot_cb(42, "us:0", first_name="Deizzen"))
     assert "Users:" in api.last_text() and "Uma" in api.last_text(), api.last_text()
     # Search flow.
@@ -2511,7 +2520,6 @@ def test_telegram_bot_phase4_accounts():
     api = _FakeTelegram()
     bot = _make_bot(api)
     bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
-    bot.handle(_bot_update(42, "s3cret-code"))
     bot.handle(_bot_cb(42, "aa:0", first_name="Deizzen"))
     assert "admacct1" in api.last_text() and "termacct1" in api.last_text(), api.last_text()
     # Detail.
@@ -2585,7 +2593,6 @@ def test_telegram_bot_phase4_server_screen():
     api = _FakeTelegram()
     bot = _make_bot(api)
     bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
-    bot.handle(_bot_update(42, "s3cret-code"))
     bot.handle(_bot_cb(42, "sv", first_name="Deizzen"))
     text = api.last_text()
     assert "<code>" in text and "DEIZZEN STACK" in text, text
@@ -2645,7 +2652,6 @@ def test_telegram_bot_phase5_broadcast_alerts_log():
     api = _FakeTelegram()
     bot = _make_bot(api)
     bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
-    bot.handle(_bot_update(42, "s3cret-code"))
     # Cancel path first.
     bot.handle(_bot_cb(42, "bc", first_name="Deizzen"))
     bot.handle(_bot_update(42, "Hello everyone!"))
@@ -2698,7 +2704,6 @@ def test_telegram_bot_phase5_backup():
     api = _FakeTelegram()
     bot = _make_bot(api)
     bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
-    bot.handle(_bot_update(42, "s3cret-code"))
     bot.handle(_bot_cb(42, "bk", first_name="Deizzen"))
     assert "sensitive" in api.last_text(), api.last_text()
     bot.handle(_bot_cb(42, "bu:now", first_name="Deizzen"))
@@ -2739,7 +2744,6 @@ def test_telegram_bot_phase5_maintenance():
     api = _FakeTelegram()
     bot = _make_bot(api)
     bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
-    bot.handle(_bot_update(42, "s3cret-code"))
     bot.handle(_bot_cb(42, "mt", first_name="Deizzen"))
     assert "Maintenance is ON" in api.last_text(), api.last_text()
     db = DB()
@@ -2911,7 +2915,6 @@ def test_telegram_bot_ask_question_flow():
     bot.handle(_bot_update(7201, "/start", first_name="Quinn", username="quinn"))
     bot.handle(_bot_cb(7201, "ra", first_name="Quinn", username="quinn"))
     bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
-    bot.handle(_bot_update(42, "s3cret-code", message_id=7200))
     bot.handle(_bot_cb(42, "rq:0", first_name="Deizzen"))
     bot.handle(_bot_cb(42, "aq:7201", first_name="Deizzen"))
     assert "Ask a Question" in api.last_text()
@@ -2930,7 +2933,6 @@ def test_telegram_bot_admin_plan_edit_and_account_filters():
     api = _FakeTelegram()
     bot = _make_bot(api)
     bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
-    bot.handle(_bot_update(42, "s3cret-code", message_id=7300))
     db = DB()
     try:
         trial = bs.get_plan(db, name="Trial")
@@ -4116,7 +4118,8 @@ def main():
     run("telegram_bot_error_notifies", test_telegram_bot_unexpected_error_notifies_admin)
     run("telegram_bot_request_flow", test_telegram_bot_request_flow_approve_reject)
     run("telegram_bot_many_requests", test_telegram_bot_many_requests_selection_pages)
-    run("telegram_bot_admin_replay_gate", test_telegram_bot_admin_replay_and_code_gate)
+    run("telegram_bot_admin_owner_direct", test_telegram_bot_owner_opens_admin_panel_directly)
+    run("telegram_bot_admin_replay_refused", test_telegram_bot_normal_user_replaying_admin_button_is_refused)
     run("telegram_bot_blocked_suspended", test_telegram_bot_blocked_suspended_no_access)
     run("telegram_bot_back_navigation", test_telegram_bot_back_navigation)
     run("telegram_bot_design_start_buttons", test_telegram_bot_design_start_buttons_and_menu_setup)

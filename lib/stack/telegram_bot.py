@@ -7,30 +7,23 @@ type only usernames, passwords, custom values, questions and
 broadcast text — everything else is a tap, and the same message is
 edited where possible.
 
-Phase 1 scope: welcome / How It Works / access-request flow, owner
-approval (one or many pending requests, 8 per page, persistent
-selections, confirm before applying), approved-user and owner
-panels, and the ADMIN_CODE gate (ADMIN_ID checked on every admin
-callback, code message deleted, wrong attempts limited, session
-expires after 30 minutes idle). New users cannot create accounts
-before approval — account creation arrives in Phase 2 and is
-refused here with a friendly message.
+The owner is the Telegram user whose ID matches ADMIN_ID. The Admin
+Panel opens directly for that user, with no code, session or timeout.
+ADMIN_ID is checked on every admin callback and owner-only text flow;
+other users never see the Admin Panel and cannot use its buttons.
 
 Credentials from /etc/deizzen-stack/bot.env (mode 600):
     BOT_TOKEN=...
     ADMIN_ID=123456789
-    ADMIN_CODE=...
     BOT_TIMEZONE=Africa/Accra
-The token and admin code are never logged or committed.
+The token is never logged or committed.
 
 Launched as a module so relative imports work:
     PYTHONPATH=/opt/deizzen-stack/lib python3 -m stack.telegram_bot
 """
-import hashlib
 import html
 import json
 import os
-import secrets
 import sys
 import time
 import urllib.error
@@ -51,7 +44,7 @@ API_BASE = "https://api.telegram.org"
 OWNER_NAME = "DEIZZEN"
 OWNER_USERNAME = "@deizzen"
 OWNER_LINK = "https://t.me/deizzen"
-BOT_BUILD = "2026-12-26-phase6"
+BOT_BUILD = "2026-12-26-admin-direct"
 BOT_DESCRIPTION = (
     "✨ Welcome to DEIZZEN STACK ✨ Create and manage your VPN accounts: "
     "SSH, Trojan, VMess and VLESS. Tap START to begin. Created by DEIZZEN (@deizzen)."
@@ -62,17 +55,33 @@ PROTOCOLS = ("ssh", "vless", "vmess", "trojan")
 PROTO_LABEL = {"ssh": "🔐 SSH", "vless": "🚀 VLESS", "vmess": "💎 VMESS", "trojan": "🔷 TROJAN"}
 
 PAGE_SIZE = 8
-MAX_CODE_ATTEMPTS = 5
-ADMIN_IDLE_SECONDS = 1800  # 30 minutes
 
 # Callback data is capped at 64 bytes by Telegram. Keep payloads tiny:
 # short verbs + numeric ids only. Never put user text in callback data.
 #   m:main  w:welcome  h:how  ra:request  cu:contact  up:userpanel
-#   ap:adminpanel  ac:admincode  al:logout
+#   ap:adminpanel
 #   rq:<page> req toggle  rs:all  rc:clear  rqa:approve  rqr:reject
 #   rqac:confirm approve  rqrc:confirm reject  rqp:<page>
 #   bk:<target> back navigation
 CB_LIMIT = 64
+
+# Admin-only callbacks. ADMIN_ID is checked before any of these run.
+ADMIN_CALLBACK_PREFIXES = (
+    "rq", "rs", "rc", "rn", "us:", "ud:", "ua:", "pl", "aa:", "ad:",
+    "af:", "sv", "so", "sw", "aj:", "bc", "ba:", "bd:", "alrt", "lg:",
+    "bk", "bu:", "br:", "mt", "aq:", "rr:a:", "rr:d:",
+)
+ADMIN_CALLBACKS = ("ap", "soon:admin")
+OWNER_FLOWS = (
+    "ask_user", "ask_wait", "admin_account_password", "plan_edit",
+    "admin_search", "broadcast", "backup_restore", "server_live",
+)
+
+
+def is_admin_callback(data):
+    """True for every button callback that belongs to the Admin Panel."""
+    data = str(data or "")
+    return data in ADMIN_CALLBACKS or data.startswith(ADMIN_CALLBACK_PREFIXES)
 
 
 def esc(text):
@@ -95,8 +104,14 @@ def inline(rows):
 
 # ------------------------------------------------------------------ config
 
+BOT_ENV_KEYS = ("BOT_TOKEN", "ADMIN_ID", "BOT_TIMEZONE")
+
+
 def load_bot_config(path=None):
-    """Read BOT_TOKEN / ADMIN_ID / ADMIN_CODE / BOT_TIMEZONE from bot.env."""
+    """Read BOT_TOKEN / ADMIN_ID / BOT_TIMEZONE from bot.env.
+
+    Unknown keys are ignored.
+    """
     path = path or BOT_ENV
     cfg = {}
     try:
@@ -106,8 +121,11 @@ def load_bot_config(path=None):
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 key, value = line.split("=", 1)
+                key = key.strip().upper()
+                if key not in BOT_ENV_KEYS:
+                    continue
                 # Tolerate spaces around '=' and stray quotes/CR from pastes.
-                cfg[key.strip().upper()] = value.strip().strip('"').strip("'").strip()
+                cfg[key] = value.strip().strip('"').strip("'").strip()
     except OSError:
         return {}
     return cfg
@@ -116,9 +134,6 @@ def load_bot_config(path=None):
 def bot_configured(path=None):
     cfg = load_bot_config(path)
     return bool(cfg.get("BOT_TOKEN")) and bool(cfg.get("ADMIN_ID"))
-
-
-BOT_ENV_KEYS = ("BOT_TOKEN", "ADMIN_ID", "ADMIN_CODE", "BOT_TIMEZONE")
 
 
 def save_bot_config(updates, path=None):
@@ -169,14 +184,6 @@ def greeting_for_hour(hour):
     if hour < 18:
         return "Good afternoon"
     return "Good evening"
-
-
-def _code_matches(typed, expected):
-    """Constant-time-ish compare; never log either value."""
-    if not expected:
-        return False
-    digest = lambda v: hashlib.sha256(str(v).encode("utf-8")).hexdigest()
-    return secrets.compare_digest(digest(typed), digest(expected))
 
 
 # ------------------------------------------------------------------ Telegram API
@@ -931,21 +938,6 @@ def admin_panel_markup(pending_count, renewal_count=0):
     ])
 
 
-def admin_code_text():
-    return (
-        "🛡️ Admin Panel\n\n"
-        "Please type your admin code to continue.\n"
-        "Your code message will be deleted straight away, and "
-        "this session expires after 30 minutes without a tap."
-    )
-
-
-def admin_code_markup():
-    return inline([
-        [_btn("⬅️ Back", "m:main"), _btn("🏠 Main Menu", "m:main")],
-    ])
-
-
 def request_received_text(first_name):
     return (
         f"<b>✅ Thank you, {esc(first_name or 'there')}. Your request is in!</b>\n\n"
@@ -1064,7 +1056,7 @@ class Bot:
     """Phase 1 multi-user bot.
 
     Backwards-compatible constructor: Bot(api, admin_id) as before,
-    plus optional config (ADMIN_CODE / BOT_TIMEZONE) and an injected
+    plus optional config (BOT_TIMEZONE) and an injected
     DB factory for tests. Conversation state lives in the DB
     (bot_conversations) so restarts lose nothing; `self.state` is a
     small in-memory cache kept for compatibility with older tests.
@@ -1083,9 +1075,6 @@ class Bot:
 
     def _tz_name(self):
         return self._cfg("BOT_TIMEZONE", "UTC") or "UTC"
-
-    def _admin_code(self):
-        return self._cfg("ADMIN_CODE", "")
 
     def _is_owner(self, user_id):
         return str(user_id) == self.admin_id
@@ -1209,8 +1198,9 @@ class Bot:
             # Typed input only matters inside an active flow.
             st = self._load_state(db, chat_id) or {}
             flow = st.get("flow")
-            if flow == "admin_code" and is_owner:
-                self._handle_admin_code(db, chat_id, message_id, user_id, text)
+            if flow in OWNER_FLOWS and not is_owner:
+                self._save_state(db, chat_id, None)
+                self._route_home(db, chat_id, message_id, user, is_owner)
                 return
             if flow == "ask_user" and is_owner:
                 self._handle_ask_user_text(db, chat_id, message_id, user, st, text)
@@ -1322,18 +1312,12 @@ class Bot:
             is_owner = self._is_owner(user_id)
             status = user.get("status") or "new"
 
-            # Admin surfaces: ADMIN_ID + live session, checked EVERY time.
-            _is_admin_decision = data.startswith(("rq", "rs", "rc", "rn", "us:", "ud:", "ua:", "pl", "aa:", "ad:", "af:", "sv", "so", "sw", "aj:", "bc", "ba:", "bd:", "alrt", "lg:", "bk", "bu:", "br:", "mt", "aq:")) or data.startswith(("rr:a:", "rr:d:")) or data in ("ap", "al")
-            if _is_admin_decision:
-                if not is_owner or not bs.admin_session(db, user_id, ADMIN_IDLE_SECONDS):
-                    self.api.answer_callback(cb.get("id", ""), "Please enter your admin code first.", show_alert=True)
-                    if is_owner:
-                        self._prompt_admin_code(db, chat_id, message_id)
-                    else:
-                        self._show(chat_id, message_id, "🔒 This area is for DEIZZEN only.",
-                                   markup=error_markup())
-                    return
-                bs.touch_admin_session(db, user_id)
+            # Admin surfaces: ADMIN_ID is checked EVERY time, with no code
+            # and no session. Other users never reach an admin handler.
+            if is_admin_callback(data) and not is_owner:
+                self._show(chat_id, message_id, "🔒 This area is for DEIZZEN only.",
+                           markup=error_markup())
+                return
 
             if data == "w":
                 self._save_state(db, chat_id, None)
@@ -1360,11 +1344,6 @@ class Bot:
                     self._route_home(db, chat_id, message_id, user, is_owner)
             elif data == "ap":
                 self._show_admin_panel(db, chat_id, message_id)
-            elif data == "al":
-                bs.end_admin_session(db, user_id)
-                self._save_state(db, chat_id, None)
-                self._show(chat_id, message_id, "🔒 Admin session ended. See you soon!",
-                           markup=main_markup(is_owner))
             elif data == "db":
                 if is_owner or status == "approved":
                     self._show_dashboard(db, chat_id, message_id, user)
@@ -1501,50 +1480,6 @@ class Bot:
                    markup=inline([[_contact_btn("💬 Contact Owner")]]))
         self._notify_admin(
             f"📨 New access request\n👤 {esc(_user_label(updated))}\n🆔 {updated['tg_id']}")
-
-    # -- admin code ---------------------------------------------------------
-    def _prompt_admin_code(self, db, chat_id, message_id):
-        from . import bot_store as bs
-        bs.begin_admin_attempts(db, self.admin_id)
-        self._save_state(db, chat_id, {"flow": "admin_code"})
-        self._show(chat_id, message_id, admin_code_text(), markup=admin_code_markup())
-
-    def _handle_admin_code(self, db, chat_id, message_id, user_id, text):
-        from . import bot_store as bs
-        # Delete the typed code message first, whatever happens next.
-        if message_id:
-            self.api.delete_message(chat_id, message_id)
-        expected = self._admin_code()
-        if not expected:
-            self._save_state(db, chat_id, None)
-            self._show(chat_id, None,
-                       "🛡️ Admin code is not set yet.\n\n"
-                       "Set ADMIN_CODE in /etc/deizzen-stack/bot.env (mode 600), "
-                       "then restart the bot service.",
-                       markup=error_markup())
-            self._notify_admin("⚠️ Admin Panel opened but ADMIN_CODE is not set in bot.env.")
-            return
-        if _code_matches(text, expected):
-            bs.start_admin_session(db, user_id)
-            self._save_state(db, chat_id, None)
-            bs.log_activity(db, f"tg:{user_id}", "bot.admin_login")
-            # The typed code message was just deleted, so send the panel as a
-            # fresh message instead of editing a message that no longer exists.
-            self._show_admin_panel(db, chat_id, None)
-            return
-        attempts = bs.record_failed_attempt(db, user_id)
-        if attempts >= MAX_CODE_ATTEMPTS:
-            bs.end_admin_session(db, user_id)
-            self._save_state(db, chat_id, None)
-            self._show(chat_id, None,
-                       "🔒 Too many wrong codes — please wait a moment and try again from Main Menu.",
-                       markup=main_markup(True))
-            self._notify_admin(f"⚠️ Admin code attempts exceeded ({attempts} wrong tries).")
-            return
-        remaining = MAX_CODE_ATTEMPTS - attempts
-        self._show(chat_id, None,
-                   f"🔑 That code wasn't right. {remaining} attempt(s) left — please type it again.",
-                   markup=admin_code_markup())
 
     # -- admin requests screens --------------------------------------------
     def _show_admin_panel(self, db, chat_id, message_id):
