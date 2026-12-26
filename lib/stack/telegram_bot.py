@@ -767,8 +767,8 @@ def admin_panel_text(pending_count):
 def admin_panel_markup(pending_count, renewal_count=0):
     return inline([
         [_btn(f"📨 Requests ({pending_count})", "rq:0"), _btn(f"🔄 Renewals ({renewal_count})", "rn:0")],
-        [_btn("👥 Users", "soon:admin"), _btn("🗂️ Accounts", "soon:admin")],
-        [_btn("📦 Plans", "soon:admin"), _btn("📊 Server", "soon:admin")],
+        [_btn("👥 Users", "us:0"), _btn("🗂️ Accounts", "aa:0")],
+        [_btn("📦 Plans", "pl"), _btn("📊 Server", "sv")],
         [_btn("📢 Broadcast", "soon:admin"), _btn("🔔 Alerts", "soon:admin")],
         [_btn("🧾 Activity Log", "soon:admin"), _btn("💾 Backup", "soon:admin")],
         [_btn("⏸️ Maintenance", "soon:admin"), _btn("🚪 Log out", "al")],
@@ -1052,6 +1052,13 @@ class Bot:
                 else:
                     self._route_home(db, chat_id, message_id, user, is_owner)
                 return
+            if flow == "admin_search":
+                kind = st.get("kind") or "users"
+                if kind == "users":
+                    self._show_admin_users(db, chat_id, message_id, 0, search=text)
+                else:
+                    self._show_admin_accounts(db, chat_id, message_id, 0, search=text)
+                return
             if flow == "create":
                 self._handle_create_text(db, chat_id, message_id, user, is_owner, text)
                 return
@@ -1113,7 +1120,7 @@ class Bot:
             status = user.get("status") or "new"
 
             # Admin surfaces: ADMIN_ID + live session, checked EVERY time.
-            _is_admin_decision = data.startswith(("rq", "rs", "rc", "rn")) or data.startswith(("rr:a:", "rr:d:")) or data in ("ap", "al")
+            _is_admin_decision = data.startswith(("rq", "rs", "rc", "rn", "us:", "ud:", "ua:", "pl", "aa:", "ad:", "sv", "so", "sw", "aj:")) or data.startswith(("rr:a:", "rr:d:")) or data in ("ap", "al")
             if _is_admin_decision:
                 if not is_owner or not bs.admin_session(db, user_id, ADMIN_IDLE_SECONDS):
                     self.api.answer_callback(cb.get("id", ""), "Please enter your admin code first.", show_alert=True)
@@ -1177,6 +1184,25 @@ class Bot:
                 self._start_create(db, chat_id, message_id, user, is_owner, data.split(":", 1)[1])
             elif data in ("ca", "cb", "cc", "cx") or data.startswith(("ce:", "cd:", "cp:", "lk:")):
                 self._handle_create_callback(db, chat_id, message_id, user, is_owner, data)
+            elif data.startswith("aj:"):
+                _parts = data.split(":")
+                if len(_parts) == 3:
+                    try:
+                        bs.set_user_plan(db, int(_parts[1]), int(_parts[2]))
+                        bs.log_activity(db, f"tg:{user_id}", "bot.plan_assign", _parts[1])
+                        self._show_admin_user(db, chat_id, message_id, int(_parts[1]))
+                    except (ValueError, TypeError):
+                        self._show_plans(db, chat_id, message_id, user)
+                else:
+                    self._show_plans(db, chat_id, message_id, user)
+            elif data == "pl":
+                self._show_plans(db, chat_id, message_id, user)
+            elif data.startswith("sv") or data.startswith("so") or data.startswith("sw"):
+                self._handle_server_callback(db, chat_id, message_id, user, data)
+            elif data.startswith("us:") or data.startswith("ud:") or data.startswith("ua:"):
+                self._handle_admin_users(db, chat_id, message_id, user, data)
+            elif data.startswith("aa:") or data.startswith("ad:"):
+                self._handle_admin_accounts(db, chat_id, message_id, user, data)
             elif data.startswith("soon"):
                 back = "ap" if data == "soon:admin" else "m:main"
                 self._show(chat_id, message_id,
@@ -1288,6 +1314,7 @@ class Bot:
 
     # -- admin requests screens --------------------------------------------
     def _show_admin_panel(self, db, chat_id, message_id):
+        self._save_state(db, chat_id, None)
         from . import bot_store as bs
         pending = bs.pending_users(db)
         renewals = bs.list_pending_renewals(db)
@@ -1875,6 +1902,516 @@ class Bot:
         self._show(chat_id, message_id, "\n".join(lines),
                    markup=inline([[_btn("⬅️ Back", "mn"), _btn("🏠 Main Menu", "m:main")]]))
 
+    # -- Admin: users / accounts / plans / server (Phase 4) ----------------
+    def _admin_back_rows(self):
+        return [[_btn("⬅️ Back", "ap"), _btn("🏠 Main Menu", "m:main")]]
+
+    # users ---------------------------------------------------------------
+    def _show_admin_users(self, db, chat_id, message_id, page, search=""):
+        from . import bot_store as bs
+        users = bs.list_users(db, search=search)
+        counts = bs.user_counts(db)
+        lines = [
+            f"👥 Users: {counts['total']}",
+            f"🟢 Active {counts['active']}   ⏸️ Suspended {counts['suspended']}",
+            f"⛔ Blocked {counts['blocked']}   💤 Inactive {counts['inactive']}",
+        ]
+        if search:
+            lines.append(f"🔎 Search: {esc(search)} ({len(users)} found)")
+        lines.append("")
+        pages = max(1, (len(users) + PAGE_SIZE - 1) // PAGE_SIZE)
+        page = min(max(0, page), pages - 1)
+        chunk = users[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
+        rows = []
+        dot = {"approved": "🟢", "suspended": "⏸️", "blocked": "⛔", "pending": "⏳"}
+        for u in chunk:
+            label = _user_label(u)
+            lines.append(f"{dot.get(u['status'], '💤')} {esc(label)}")
+            rows.append([_btn(f"{dot.get(u['status'], '💤')} {label[:40]}", f"ud:{u['tg_id']}")])
+        if not chunk:
+            lines.append("No users found.")
+        nav = []
+        if page > 0:
+            nav.append(_btn("◀️ Prev", f"us:{page - 1}"))
+        if page < pages - 1:
+            nav.append(_btn("Next ▶️", f"us:{page + 1}"))
+        if nav:
+            rows.append(nav)
+        rows.append([_btn("🔎 Search", "us:s"), _btn("🛡️ Admin Panel", "ap")])
+        rows.append([_btn("🏠 Main Menu", "m:main")])
+        self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
+
+    def _show_admin_user(self, db, chat_id, message_id, tg_id):
+        from . import bot_store as bs
+        u = bs.get_user(db, tg_id)
+        if not u:
+            self._show_admin_users(db, chat_id, message_id, 0)
+            return
+        plan = bs.get_plan(db, plan_id=u.get("plan_id")) if u.get("plan_id") else bs.default_plan(db)
+        accts = bs.user_accounts(db, tg_id)
+        lines = [
+            f"👤 {esc(_user_label(u))}",
+            f"🆔 {u['tg_id']}   📅 Joined {esc(str(u.get('joined_at') or '—')[:10])}",
+            f"Status: {esc(u.get('status') or 'new')}",
+            f"📦 Plan: {esc((plan or {}).get('name') or '—')}",
+            f"📂 Accounts: {len(accts)}",
+        ]
+        if accts:
+            lines.append("")
+            for a in accts:
+                lines.append(f"{self._acct_status_dot(a)} {esc(a['username'])} ({esc(a['protocol'].upper())})")
+        rows = [
+            [_btn("🧾 Activity", f"ua:act:{tg_id}"), _btn("🗂️ Accounts", f"ua:acc:{tg_id}")],
+            [_btn("⚙️ Change Limits", f"ua:lim:{tg_id}")],
+        ]
+        if u.get("status") == "suspended":
+            rows.append([_btn("▶️ Unsuspend", f"ua:uns:{tg_id}"), _btn("⛔ Block", f"ua:blk:{tg_id}")])
+        elif u.get("status") == "blocked":
+            rows.append([_btn("✅ Unblock", f"ua:unb:{tg_id}")])
+        else:
+            rows.append([_btn("⏸️ Suspend", f"ua:sus:{tg_id}"), _btn("⛔ Block", f"ua:blk:{tg_id}")])
+        rows.append([_btn("⬅️ Back", "us:0"), _btn("🏠 Main Menu", "m:main")])
+        self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
+
+    def _handle_admin_users(self, db, chat_id, message_id, admin, data):
+        from . import bot_store as bs
+        if data == "us:s":
+            self._save_state(db, chat_id, {"flow": "admin_search", "kind": "users"})
+            self._show(chat_id, message_id,
+                       "🔎 Type a name, username or Telegram ID to search users:",
+                       markup=inline([[_btn("⬅️ Back", "us:0"), _btn("🏠 Main Menu", "m:main")]]))
+            return
+        if data.startswith("us:"):
+            try:
+                page = int(data.split(":", 1)[1])
+            except ValueError:
+                page = 0
+            self._show_admin_users(db, chat_id, message_id, page)
+            return
+        if data.startswith("ud:"):
+            try:
+                tg = int(data.split(":", 1)[1])
+            except ValueError:
+                return
+            self._show_admin_user(db, chat_id, message_id, tg)
+            return
+        if data.startswith("ua:"):
+            parts = data.split(":")
+            if len(parts) != 3:
+                return
+            action, raw_tg = parts[1], parts[2]
+            try:
+                tg = int(raw_tg)
+            except ValueError:
+                return
+            if tg == int(self.admin_id):
+                self._show(chat_id, message_id, "🔒 That's you, DEIZZEN — no changes needed here.",
+                           markup=inline([[_btn("⬅️ Back", f"ud:{tg}")]]))
+                return
+            target = bs.get_user(db, tg)
+            if not target:
+                self._show_admin_users(db, chat_id, message_id, 0)
+                return
+            if action == "act":
+                rows = db.conn.execute(
+                    "SELECT ts, action, target, detail FROM operations WHERE actor=? ORDER BY id DESC LIMIT 15",
+                    (f"tg:{tg}",)).fetchall()
+                if not rows:
+                    text = "🧾 Activity\n\nNothing recorded yet."
+                else:
+                    lines = ["🧾 Recent activity", ""]
+                    for r in rows:
+                        lines.append(f"• {esc(str(r['ts'])[:16])} — {esc(r['action'])} {esc(r['target'] or '')}")
+                    text = "\n".join(lines)
+                self._show(chat_id, message_id, text,
+                           markup=inline([[_btn("⬅️ Back", f"ud:{tg}")]]))
+                return
+            if action == "acc":
+                accts = bs.user_accounts(db, tg)
+                if not accts:
+                    text = "🗂️ Accounts\n\nThis user has no accounts yet."
+                    rows = []
+                else:
+                    lines = ["🗂️ Accounts", ""]
+                    rows = []
+                    for a in accts:
+                        lines.append(f"{self._acct_status_dot(a)} {esc(a['username'])} ({esc(a['protocol'].upper())})")
+                        rows.append([_btn(f"{a['username']}", f"ad:{a['id']}")])
+                    text = "\n".join(lines)
+                rows.append([_btn("⬅️ Back", f"ud:{tg}")])
+                self._show(chat_id, message_id, text, markup=inline(rows))
+                return
+            if action == "lim":
+                plans = bs.list_plans(db)
+                rows = [[_btn(f"📦 {p['name']}", f"aj:{tg}:{p['id']}")] for p in plans]
+                rows.append([_btn("⬅️ Back", f"ud:{tg}")])
+                self._show(chat_id, message_id,
+                           "⚙️ Change plan for this user:\n\nPick the new plan — it applies to new accounts right away.",
+                           markup=inline(rows))
+                return
+            new_status = {"sus": "suspended", "uns": "approved", "blk": "blocked", "unb": "approved"}.get(action)
+            if new_status:
+                bs.set_user_status(db, tg, new_status)
+                bs.notify(db, tg, f"access_{new_status}",
+                          "⏸️ Your access was suspended by DEIZZEN." if new_status == "suspended" else
+                          "⛔ Your access was blocked by DEIZZEN." if new_status == "blocked" else
+                          "✅ Your access is active again!")
+                bs.log_activity(db, f"tg:{admin['tg_id']}", f"bot.user_{action}", str(tg))
+                try:
+                    self._send(tg, "⏸️ Your access was suspended." if new_status == "suspended" else
+                               "⛔ Your access was blocked." if new_status == "blocked" else
+                               "✅ Your access is active again!",
+                               markup=inline([[_btn("💬 Contact Owner", url=OWNER_LINK)]]))
+                except Exception:
+                    pass
+                self._show_admin_user(db, chat_id, message_id, tg)
+                return
+
+    # accounts --------------------------------------------------------------
+    def _show_admin_accounts(self, db, chat_id, message_id, page, search=""):
+        accts = [dict(r) for r in db.conn.execute(
+            "SELECT * FROM accounts WHERE status!='deleted' ORDER BY id DESC")]
+        if search:
+            needle = search.lower()
+            accts = [a for a in accts if needle in (a["username"] or "").lower() or needle in (a["protocol"] or "").lower()]
+        counts = {}
+        for a in accts:
+            counts[a["protocol"]] = counts.get(a["protocol"], 0) + 1
+        lines = [
+            "🗂️ Accounts",
+            f"🔐 SSH {counts.get('ssh', 0)}   🔷 Trojan {counts.get('trojan', 0)}   🚀 VLESS {counts.get('vless', 0)}   💎 VMess {counts.get('vmess', 0)}",
+        ]
+        if search:
+            lines.append(f"🔎 Search: {esc(search)} ({len(accts)} found)")
+        lines.append("")
+        pages = max(1, (len(accts) + PAGE_SIZE - 1) // PAGE_SIZE)
+        page = min(max(0, page), pages - 1)
+        chunk = accts[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
+        rows = []
+        for a in chunk:
+            lines.append(f"{self._acct_status_dot(a)} {esc(a['username'])} ({esc(a['protocol'].upper())})")
+            rows.append([_btn(f"{a['username']}", f"ad:{a['id']}")])
+        if not chunk:
+            lines.append("No accounts found.")
+        nav = []
+        if page > 0:
+            nav.append(_btn("◀️ Prev", f"aa:{page - 1}"))
+        if page < pages - 1:
+            nav.append(_btn("Next ▶️", f"aa:{page + 1}"))
+        if nav:
+            rows.append(nav)
+        rows.append([_btn("🔎 Search", "aa:s"), _btn("🛡️ Admin Panel", "ap")])
+        rows.append([_btn("🏠 Main Menu", "m:main")])
+        self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
+
+    def _admin_account_row(self, db, account_id):
+        try:
+            account_id = int(account_id)
+        except (TypeError, ValueError):
+            return None
+        row = db.conn.execute(
+            "SELECT * FROM accounts WHERE id=? AND status!='deleted'", (account_id,)).fetchone()
+        return dict(row) if row else None
+
+    def _show_admin_account(self, db, chat_id, message_id, account_id):
+        from . import bot_store as bs
+        row = self._admin_account_row(db, account_id)
+        if not row:
+            self._show_admin_accounts(db, chat_id, message_id, 0)
+            return
+        owner = bs.owner_of(db, row["id"])
+        exp_date = str(row.get("expires_at") or "—")[:10]
+        _e, left = _days_left(row.get("expires_at"))
+        lines = [
+            f"{PROTO_EMOJI.get(row['protocol'], '🔐')} {esc(row['username'])} — {esc(row['protocol'].upper())}",
+            "",
+            f"Status: {esc(row.get('status') or '—')}",
+            f"Owner: {owner if owner else 'DEIZZEN (terminal)'}",
+            f"📊 Data: {_fmt_bytes(row.get('used_bytes') or 0)} used" + (f" of {_fmt_bytes(row.get('quota_bytes') or 0)}" if row.get("quota_bytes") else " (unlimited)"),
+            f"📅 Expires: {esc(exp_date)} ({left} day(s) left)",
+        ]
+        is_off = (row.get("status") or "").lower() == "suspended"
+        toggle = _btn("▶️ Turn On", f"ad:on:{row['id']}") if is_off else _btn("⏸️ Turn Off", f"ad:off:{row['id']}")
+        rows = [
+            [_btn("📋 Details", f"ad:det:{row['id']}"), toggle],
+            [_btn("🔄 Renew +30d", f"ad:ren:{row['id']}"), _btn("➖ -7d", f"ad:dec:{row['id']}")],
+            [_btn("🗑️ Delete", f"ad:del:{row['id']}")],
+            [_btn("⬅️ Back", "aa:0"), _btn("🏠 Main Menu", "m:main")],
+        ]
+        self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
+
+    def _handle_admin_accounts(self, db, chat_id, message_id, admin, data):
+        from . import bot_store as bs
+        if data == "aa:s":
+            self._save_state(db, chat_id, {"flow": "admin_search", "kind": "accounts"})
+            self._show(chat_id, message_id,
+                       "🔎 Type part of a username or a protocol (ssh, vless, vmess, trojan):",
+                       markup=inline([[_btn("⬅️ Back", "aa:0"), _btn("🏠 Main Menu", "m:main")]]))
+            return
+        if data.startswith("aa:"):
+            try:
+                page = int(data.split(":", 1)[1])
+            except ValueError:
+                page = 0
+            self._show_admin_accounts(db, chat_id, message_id, page)
+            return
+        # ad:<id> detail | ad:<action>:<id>
+        parts = data.split(":")
+        if len(parts) == 2:
+            self._show_admin_account(db, chat_id, message_id, parts[1])
+            return
+        if len(parts) != 3:
+            return
+        action, raw_id = parts[1], parts[2]
+        row = self._admin_account_row(db, raw_id)
+        if not row:
+            self._show_admin_accounts(db, chat_id, message_id, 0)
+            return
+        protocol, username = row["protocol"], row["username"]
+        try:
+            from . import account_limits as al
+            if action == "det":
+                receipt = self._receipt_for_account(db, row)
+                self._show(chat_id, message_id,
+                           f"{done_text(protocol)}\n\n{receipt_message(receipt)}",
+                           markup=inline([[_btn("⬅️ Back", f"ad:{row['id']}"), _btn("🏠 Main Menu", "m:main")]]))
+                return
+            if action == "on":
+                if protocol == "ssh":
+                    al.turn_on_ssh(db, username)
+                else:
+                    al.set_xray_account_enabled(db, protocol, username, True)
+            elif action == "off":
+                if protocol == "ssh":
+                    al.turn_off_ssh(db, username)
+                else:
+                    al.set_xray_account_enabled(db, protocol, username, False)
+            elif action == "ren":
+                al.adjust_expiry(db, protocol, username, 30)
+            elif action == "dec":
+                al.adjust_expiry(db, protocol, username, -7)
+            elif action == "del":
+                if protocol == "ssh":
+                    from . import ssh_accounts as ssh
+                    ssh.delete_ssh_account(db, username)
+                else:
+                    from . import xray_accounts as xray
+                    xray.delete_xray_account(db, protocol, username)
+            else:
+                return
+        except Exception as exc:
+            self._show(chat_id, message_id, f"💙 {esc(str(exc))}\n\nPlease try again.",
+                       markup=inline([[_btn("⬅️ Back", f"ad:{row['id']}"), _btn("🏠 Main Menu", "m:main")]]))
+            return
+        bs.log_activity(db, f"tg:{admin['tg_id']}", f"bot.admin_acct_{action}", f"{protocol}/{username}")
+        owner = bs.owner_of(db, row["id"])
+        if owner and action in ("on", "off", "ren", "dec", "del"):
+            word = {"on": "turned on ▶️", "off": "turned off ⏸️", "ren": "renewed 🔄",
+                    "dec": "had 7 days removed ➖", "del": "was deleted 🗑️"}[action]
+            msg = f"📂 Your {protocol.upper()} account '{username}' {word} by DEIZZEN."
+            bs.notify(db, owner, "account_admin", msg)
+            try:
+                self._send(owner, msg, markup=inline([[_btn("📂 My Accounts", "ma")]]))
+            except Exception:
+                pass
+        if action == "del":
+            self._show_admin_accounts(db, chat_id, message_id, 0)
+        else:
+            self._show_admin_account(db, chat_id, message_id, row["id"])
+
+    # plans -------------------------------------------------------------------
+    def _show_plans(self, db, chat_id, message_id, admin):
+        from . import bot_store as bs
+        plans = bs.list_plans(db)
+        lines = ["📦 Plans", ""]
+        for p in plans:
+            lines.append(
+                f"• {esc(p['name'])}: {p['max_days']}d, {_fmt_gb(p['quota_gb'])}, "
+                f"{p['max_devices'] or '∞'} device(s), "
+                f"{(str(p['speed_mbps']) + ' Mbps') if p['speed_mbps'] else '∞ speed'}, "
+                f"{p['max_accounts']} account(s)")
+        lines.append("")
+        lines.append("Assign a plan from a user's ⚙️ Change Limits screen.")
+        self._show(chat_id, message_id, "\n".join(lines),
+                   markup=inline([[_btn("👥 Users", "us:0"), _btn("🛡️ Admin Panel", "ap")],
+                                  [_btn("🏠 Main Menu", "m:main")]]))
+
+    # server ------------------------------------------------------------------
+    def _server_text(self, db):
+        from . import sysinfo, bandwidth, state
+        from . import online as online_mod
+        cfg = {}
+        try:
+            cfg = state.load() or {}
+        except Exception:
+            cfg = {}
+        domain = cfg.get("DOMAIN") or "—"
+        try:
+            _model, cores = sysinfo.cpu_info()
+        except Exception:
+            cores = 1
+        try:
+            cpu_pct, _load = sysinfo.cpu_pct(cores)
+        except Exception:
+            cpu_pct = 0
+        try:
+            mem_pct, _mu, _mt = sysinfo.memory()
+        except Exception:
+            mem_pct = 0
+        try:
+            disk_pct, _du, _dt = sysinfo.disk()
+        except Exception:
+            disk_pct = 0
+        try:
+            up = sysinfo.uptime()
+        except Exception:
+            up = "—"
+        counts = {}
+        for r in db.conn.execute(
+                "SELECT protocol, COUNT(*) c FROM accounts WHERE status!='deleted' GROUP BY protocol"):
+            counts[r["protocol"]] = r["c"]
+        online_counts = {"ssh": 0, "trojan": 0, "vmess": 0, "vless": 0}
+        try:
+            snap = online_mod.snapshot(db)
+            ssh_devs = snap.get("ssh_device_count") or 0
+            online_counts["ssh"] = int(ssh_devs)
+            xray_on = (snap.get("xray") or {}).get("emails") or []
+            proto_by_email = (snap.get("xray") or {}).get("protocol_by_email") or {}
+            for email in xray_on:
+                proto = proto_by_email.get(email)
+                if not proto and "@" in email:
+                    proto = email.rsplit("@", 1)[1]
+                if proto in online_counts:
+                    online_counts[proto] += 1
+        except Exception:
+            pass
+        try:
+            usage = bandwidth.usage_summary(db)
+            dl_today = _fmt_bytes(usage.get("download_today") or 0)
+            ul_today = _fmt_bytes(usage.get("upload_today") or 0)
+            month_total = _fmt_bytes(usage.get("monthly_total") or 0)
+        except Exception:
+            dl_today = ul_today = month_total = "—"
+        now_local = datetime.now(_tz(self._tz_name()))
+        def bar(pct):
+            filled = max(0, min(10, round(int(pct or 0) / 10)))
+            return "█" * filled + "░" * (10 - filled)
+        lines = [
+            "🚀 DEIZZEN STACK        🟢 LIVE",
+            "👋 Hello Admin",
+            "",
+            f"🌐 {domain}    🕒 Up {up}",
+            f"🔥 CPU     {bar(cpu_pct)} {cpu_pct}%",
+            f"💾 RAM     {bar(mem_pct)} {mem_pct}%",
+            f"💽 STORAGE {bar(disk_pct)} {disk_pct}%",
+            "",
+            "📊 Service     Accounts  Online",
+            f"🔐 SSH             {counts.get('ssh', 0):>3}       {online_counts['ssh']:>2}",
+            f"🔷 Trojan           {counts.get('trojan', 0):>3}       {online_counts['trojan']:>2}",
+            f"🚀 VLESS            {counts.get('vless', 0):>3}       {online_counts['vless']:>2}",
+            f"💎 VMess            {counts.get('vmess', 0):>3}       {online_counts['vmess']:>2}",
+            "",
+            "📅 Data     Download    Upload",
+            f"Today       {dl_today:<10} {ul_today}",
+            f"This month  {month_total} total",
+            "",
+            f"⏱️ Updated {now_local.strftime('%H:%M:%S')}",
+        ]
+        return "\n".join(lines)
+
+    def _services_text(self, db):
+        from . import health
+        try:
+            checks = health.checks()
+        except Exception:
+            checks = []
+        lines = ["⚙️ Services", ""]
+        for label, ok, detail in checks:
+            lines.append(f"{'🟢' if ok else '🔴'} {label}: {esc(str(detail))}")
+        if not checks:
+            lines.append("Status unavailable right now.")
+        return "\n".join(lines)
+
+    def _show_server(self, db, chat_id, message_id):
+        text = self._server_text(db)
+        self._save_state(db, chat_id, {"flow": "server_live", "since": int(time.time()), "message_id": message_id})
+        self._show(chat_id, message_id, f"<code>{esc(text)}</code>",
+                   markup=inline([
+                       [_btn("🔄 Refresh", "sv"), _btn("👀 Who's Online", "so")],
+                       [_btn("⚙️ Services", "sw"), _btn("⬅️ Back", "ap")],
+                   ]))
+
+    def _handle_server_callback(self, db, chat_id, message_id, admin, data):
+        if data == "so":
+            self._save_state(db, chat_id, None)
+            try:
+                from . import online as online_mod
+                snap = online_mod.snapshot(db)
+                ssh_users = snap.get("ssh_usernames") or []
+                xray_on = ((snap.get("xray") or {}).get("emails") or [])
+                lines = ["👀 Who's Online", ""]
+                lines.append(f"🔐 SSH ({snap.get('ssh_device_count') or 0} device(s)):")
+                lines.append("• " + ", ".join(ssh_users) if ssh_users else "• nobody right now")
+                lines.append(f"\n🚀 Xray accounts online: {len(xray_on)}")
+                for email in xray_on[:20]:
+                    lines.append(f"• {esc(email)}")
+                text = "\n".join(lines)
+            except Exception:
+                text = "👀 Who's Online\n\nCouldn't check right now — please tap 🔄 Refresh."
+            self._show(chat_id, message_id, text,
+                       markup=inline([[_btn("🔄 Refresh", "sv"), _btn("⬅️ Back", "ap")],
+                                      [_btn("🏠 Main Menu", "m:main")]]))
+            return
+        if data == "sw":
+            self._save_state(db, chat_id, None)
+            self._show(chat_id, message_id, self._services_text(db),
+                       markup=inline([[_btn("🔄 Refresh", "sv"), _btn("⬅️ Back", "ap")],
+                                      [_btn("🏠 Main Menu", "m:main")]]))
+            return
+        self._show_server(db, chat_id, message_id)
+
+    def _tick_server_live(self):
+        """Re-edit any open live Server screens (~3s, max 5 minutes)."""
+        try:
+            from . import bot_store as bs
+            db = self._db()
+            try:
+                rows = db.conn.execute(
+                    "SELECT chat_id, state_json FROM bot_conversations").fetchall()
+                now = int(time.time())
+                for chat_id, raw in rows:
+                    try:
+                        st = json.loads(raw)
+                    except Exception:
+                        continue
+                    if not isinstance(st, dict) or st.get("flow") != "server_live":
+                        continue
+                    since = int(st.get("since") or now)
+                    if now - since > 300:
+                        bs.clear_conversation(db, chat_id)
+                        self.state.pop(chat_id, None)
+                        continue
+                    if now - int(st.get("last_edit") or 0) < 3:
+                        continue
+                    st["last_edit"] = now
+                    bs.save_conversation(db, chat_id, st)
+                    self.state[chat_id] = st
+                    try:
+                        text = self._server_text(db)
+                        self.api.edit_message_text(
+                            chat_id, st.get("message_id"),
+                            f"<code>{esc(text)}</code>",
+                            reply_markup=inline([
+                                [_btn("🔄 Refresh", "sv"), _btn("👀 Who's Online", "so")],
+                                [_btn("⚙️ Services", "sw"), _btn("⬅️ Back", "ap")],
+                            ]))
+                    except Exception:
+                        pass
+            finally:
+                db.close()
+        except Exception:
+            pass
+
     # -- polling loop ---------------------------------------------------------
     def run(self, poll_timeout=30):
         offset = None
@@ -1886,6 +2423,7 @@ class Bot:
                 print(f"telegram poll error: {exc}", file=sys.stderr, flush=True)
                 time.sleep(min(int(retry), 60))
                 continue
+            self._tick_server_live()
             for update in updates:
                 self.handle(update)
                 uid = update.get("update_id")

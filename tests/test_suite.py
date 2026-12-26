@@ -2401,6 +2401,218 @@ def test_telegram_bot_phase3_help_and_menu():
     assert "My Accounts" not in api.last_text() or "Request Access" in api.last_text(), api.last_text()
 
 
+def test_telegram_bot_phase4_users():
+    # Admin users: counts, search, suspend/unsuspend/block/unblock,
+    # plan change, activity; owner cannot be changed; non-admin replay
+    # of admin buttons refused.
+    from stack.db import DB
+    from stack import bot_store as bs
+    _bot_clean_slate()
+    _approve_user(5101, "Uma", "uma")
+    _approve_user(5102, "Vic", "vic")
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
+    bot.handle(_bot_update(42, "s3cret-code"))
+    bot.handle(_bot_cb(42, "us:0", first_name="Deizzen"))
+    assert "Users:" in api.last_text() and "Uma" in api.last_text(), api.last_text()
+    # Search flow.
+    bot.handle(_bot_cb(42, "us:s", first_name="Deizzen"))
+    bot.handle(_bot_update(42, "uma"))
+    assert "Uma" in api.last_text() and "Vic" not in api.last_text(), api.last_text()
+    # Detail + suspend (reversible, nothing deleted).
+    bot.handle(_bot_cb(42, "ud:5101", first_name="Deizzen"))
+    assert "Uma" in api.last_text() and "5101" in api.last_text(), api.last_text()
+    assert any("Suspend" in str(b) for m in api.markups() if m for row in m.get("inline_keyboard", []) for b in row), api.markups()
+    bot.handle(_bot_cb(42, "ua:sus:5101", first_name="Deizzen"))
+    db = DB()
+    try:
+        assert bs.get_user(db, 5101)["status"] == "suspended"
+    finally:
+        db.close()
+    bot.handle(_bot_cb(42, "ua:uns:5101", first_name="Deizzen"))
+    db = DB()
+    try:
+        assert bs.get_user(db, 5101)["status"] == "approved"
+        bs.set_user_status(db, 5101, "suspended")
+    finally:
+        db.close()
+    # Block / unblock.
+    bot.handle(_bot_cb(42, "ua:blk:5101", first_name="Deizzen"))
+    db = DB()
+    try:
+        assert bs.get_user(db, 5101)["status"] == "blocked"
+    finally:
+        db.close()
+    bot.handle(_bot_cb(42, "ua:unb:5101", first_name="Deizzen"))
+    db = DB()
+    try:
+        assert bs.get_user(db, 5101)["status"] == "approved"
+        trial = bs.get_plan(db, name="Trial")
+    finally:
+        db.close()
+    # Plan change via Change Limits.
+    bot.handle(_bot_cb(42, "ua:lim:5101", first_name="Deizzen"))
+    assert "Change plan" in api.last_text(), api.last_text()
+    assert any("Trial" in str(b) for m in api.markups() if m for row in m.get("inline_keyboard", []) for b in row), api.markups()
+    bot.handle(_bot_cb(42, f"aj:5101:{trial['id']}", first_name="Deizzen"))
+    db = DB()
+    try:
+        assert bs.get_user(db, 5101)["plan_id"] == trial["id"]
+    finally:
+        db.close()
+    # Activity screen renders.
+    bot.handle(_bot_cb(42, "ua:act:5101", first_name="Deizzen"))
+    assert "Activity" in api.last_text(), api.last_text()
+    # Owner self-protection.
+    bot.handle(_bot_cb(42, "ua:sus:42", first_name="Deizzen"))
+    assert "That's you" in api.last_text(), api.last_text()
+    # Non-admin replay refused.
+    bot.handle(_bot_cb(5102, "us:0", first_name="Vic"))
+    assert "Users:" not in api.last_text() or "DEIZZEN only" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(5102, "ua:blk:5101", first_name="Vic"))
+    db = DB()
+    try:
+        assert bs.get_user(db, 5101)["status"] == "approved"
+    finally:
+        db.close()
+    # Plans screen lists both plans with limits.
+    bot.handle(_bot_cb(42, "pl", first_name="Deizzen"))
+    assert "Trial" in api.last_text() and "Standard" in api.last_text(), api.last_text()
+    assert "50 GB" in api.last_text(), api.last_text()
+
+
+def test_telegram_bot_phase4_accounts():
+    # Admin accounts: list all (incl. terminal-owned), detail,
+    # turn off/on (reversible), renew +30d, reduce -7d, details
+    # receipt, delete with cleanup; owner notified.
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import xray_accounts as xa
+    from stack import account_limits as al
+    from stack import bot_store as bs
+    _bot_clean_slate()
+    _approve_user(5201, "Amy", "amy")
+    db = DB()
+    try:
+        xa.create_xray_account(db, "vless", "admacct1", days=30)
+        xa.create_xray_account(db, "vless", "termacct1", days=30)
+        aid = db.conn.execute("SELECT id FROM accounts WHERE username='admacct1'").fetchone()[0]
+        bs.set_owner(db, aid, 5201)
+        before_exp = db.conn.execute("SELECT expires_at FROM accounts WHERE id=?", (aid,)).fetchone()[0]
+    finally:
+        db.close()
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
+    bot.handle(_bot_update(42, "s3cret-code"))
+    bot.handle(_bot_cb(42, "aa:0", first_name="Deizzen"))
+    assert "admacct1" in api.last_text() and "termacct1" in api.last_text(), api.last_text()
+    # Detail.
+    bot.handle(_bot_cb(42, f"ad:{aid}", first_name="Deizzen"))
+    assert "admacct1" in api.last_text() and "5201" in api.last_text(), api.last_text()
+    # Details receipt.
+    bot.handle(_bot_cb(42, f"ad:det:{aid}", first_name="Deizzen"))
+    assert "✅ VLESS ACCOUNT CREATED" in api.last_text() and "vless://" in api.last_text(), api.last_text()
+    # Turn off then on (Xray API mocked; config/DB still updated).
+    with patch.object(al, "_xray_api_user", return_value=(True, "ok")):
+        bot.handle(_bot_cb(42, f"ad:off:{aid}", first_name="Deizzen"))
+        db = DB()
+        try:
+            st = db.conn.execute("SELECT status FROM accounts WHERE id=?", (aid,)).fetchone()[0]
+            assert st == "suspended", st
+        finally:
+            db.close()
+        bot.handle(_bot_cb(42, f"ad:on:{aid}", first_name="Deizzen"))
+        db = DB()
+        try:
+            st = db.conn.execute("SELECT status FROM accounts WHERE id=?", (aid,)).fetchone()[0]
+            assert st == "active", st
+        finally:
+            db.close()
+    # Renew +30 then reduce -7 (net +23 vs before).
+    bot.handle(_bot_cb(42, f"ad:ren:{aid}", first_name="Deizzen"))
+    bot.handle(_bot_cb(42, f"ad:dec:{aid}", first_name="Deizzen"))
+    db = DB()
+    try:
+        after_exp = db.conn.execute("SELECT expires_at FROM accounts WHERE id=?", (aid,)).fetchone()[0]
+        assert after_exp > before_exp, (before_exp, after_exp)
+        notes = [n["text"] for n in bs.recent_notifications(db, 5201)]
+        assert any("DEIZZEN" in n for n in notes), notes
+    finally:
+        db.close()
+    # Non-admin cannot use admin account buttons.
+    bot.handle(_bot_cb(5201, f"ad:off:{aid}", first_name="Amy"))
+    db = DB()
+    try:
+        st = db.conn.execute("SELECT status FROM accounts WHERE id=?", (aid,)).fetchone()[0]
+        assert st == "active", st
+    finally:
+        db.close()
+    # Delete via admin, then cleanup terminal account.
+    bot.handle(_bot_cb(42, f"ad:del:{aid}", first_name="Deizzen"))
+    db = DB()
+    try:
+        st = db.conn.execute("SELECT status FROM accounts WHERE id=?", (aid,)).fetchone()
+        assert st is None or st[0] == "deleted", st
+        xa.delete_xray_account(db, "vless", "termacct1")
+    finally:
+        db.close()
+
+
+def test_telegram_bot_phase4_server_screen():
+    # Live server screen: monospace block with domain, bars, counts,
+    # data; Refresh re-renders; Who's Online + Services render;
+    # leaving clears live state; non-admin refused.
+    from stack.db import DB
+    from stack import bot_store as bs
+    _bot_clean_slate()
+    _approve_user(5301, "Svr", "svr")
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
+    bot.handle(_bot_update(42, "s3cret-code"))
+    bot.handle(_bot_cb(42, "sv", first_name="Deizzen"))
+    text = api.last_text()
+    assert "<code>" in text and "DEIZZEN STACK" in text, text
+    assert "LIVE" in text and "CPU" in text and "RAM" in text and "STORAGE" in text, text
+    assert "Accounts" in text and "Online" in text, text
+    assert "Updated" in text, text
+    db = DB()
+    try:
+        st = bs.load_conversation(db, 42)
+        assert st and st.get("flow") == "server_live", st
+    finally:
+        db.close()
+    # Refresh re-renders and keeps live state.
+    bot.handle(_bot_cb(42, "sv", first_name="Deizzen"))
+    assert "DEIZZEN STACK" in api.last_text(), api.last_text()
+    # Who's Online renders and stops live edits.
+    bot.handle(_bot_cb(42, "so", first_name="Deizzen"))
+    assert "Who's Online" in api.last_text(), api.last_text()
+    db = DB()
+    try:
+        st = bs.load_conversation(db, 42)
+        assert not st or st.get("flow") != "server_live", st
+    finally:
+        db.close()
+    # Services renders.
+    bot.handle(_bot_cb(42, "sw", first_name="Deizzen"))
+    assert "Services" in api.last_text(), api.last_text()
+    # Back to admin panel clears live state.
+    bot.handle(_bot_cb(42, "sv", first_name="Deizzen"))
+    bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
+    db = DB()
+    try:
+        st = bs.load_conversation(db, 42)
+        assert not st or st.get("flow") != "server_live", st
+    finally:
+        db.close()
+    # Non-admin refused.
+    bot.handle(_bot_cb(5301, "sv", first_name="Svr"))
+    assert "DEIZZEN STACK" not in api.last_text() or "DEIZZEN only" in api.last_text(), api.last_text()
+
+
 def test_more_menu_extended():
     from stack import ui
     keys = [m[3] for m in ui.MORE_MENU]
@@ -3444,6 +3656,9 @@ def main():
     run("telegram_bot_phase3_accounts", test_telegram_bot_phase3_my_accounts_profile_notifications)
     run("telegram_bot_phase3_renewal", test_telegram_bot_phase3_renewal_flow)
     run("telegram_bot_phase3_help_menu", test_telegram_bot_phase3_help_and_menu)
+    run("telegram_bot_phase4_users", test_telegram_bot_phase4_users)
+    run("telegram_bot_phase4_accounts", test_telegram_bot_phase4_accounts)
+    run("telegram_bot_phase4_server", test_telegram_bot_phase4_server_screen)
     run("telegram_bot_unit_config", test_telegram_bot_unit_and_config)
     run("telegram_bot_setup_once", test_telegram_bot_setup_saved_once)
     run("telegram_bot_service_startup", test_telegram_bot_service_style_startup_flow)
