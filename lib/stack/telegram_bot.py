@@ -65,7 +65,7 @@ BOT_DESCRIPTION = (
 )
 BOT_SHORT_DESCRIPTION = "🚀 Fast, simple VPN accounts with friendly support 🤝 by @deizzen"
 START_KEY_TEXT = "▶️ Start"
-START_KEY_HINT = "👇 Keep <b>▶️ Start</b> handy — tap it any time to come back to the welcome 🤗"
+START_KEY_HINT = "👇 Keep ▶️ Start handy — tap it any time to come back to the welcome 🤗"
 COMMAND_SCOPES = (
     {"type": "default"},
     {"type": "all_private_chats"},
@@ -452,7 +452,7 @@ def _code_value(value):
 
 
 def _receipt_blocks_html(title, blocks):
-    """Bold title, bold labels, monospace values, blank line between sections."""
+    """Bold title and headings, plain labels, monospace values, blank line between sections."""
     parts = [f"<b>{esc(title)}</b>"]
     for block in blocks:
         section = []
@@ -463,7 +463,7 @@ def _receipt_blocks_html(title, blocks):
         if kind == "fields":
             for icon, label, value in block.get("items") or []:
                 name = f"{icon} {label}" if icon else label
-                section.append(f"<b>{esc(name)}:</b> {_code_value(value)}")
+                section.append(f"{esc(name)}: {_code_value(value)}")
         elif kind == "lines":
             for line in block.get("lines") or []:
                 section.append(_code_value(line))
@@ -717,7 +717,7 @@ def welcome_text(first_name, tz_name):
     greet = greeting_for_hour(now.hour)
     name = esc(first_name or "there")
     return (
-        f"🌤️ {greet}, <b>{name}</b>! 👋\n\n"
+        f"🌤️ {greet}, {name}! 👋\n\n"
         f"<b>🚀 Welcome to DEIZZEN STACK!</b>\n\n"
         f"Your friendly home for fast, simple VPN accounts 🌍\n\n"
         f"🔐 SSH  🛡️ Trojan  💎 VMess  🚀 VLESS\n"
@@ -726,7 +726,7 @@ def welcome_text(first_name, tz_name):
         f"🔔 Get reminders before expiry ⏰\n\n"
         f"━━━━━━━━━━━━━━━━\n"
         f"<blockquote>👑 <b>MEET THE CREATOR</b>\n"
-        f"<b>{OWNER_NAME}</b> built DEIZZEN STACK and looks after it every day 🤝\n\n"
+        f"{OWNER_NAME} built DEIZZEN STACK and looks after it every day 🤝\n\n"
         f"💬 <code>{OWNER_USERNAME}</code>\n"
         f"🔗 <code>{OWNER_LINK}</code>\n"
         f"Need a hand? Send a message any time 💌</blockquote>\n"
@@ -969,8 +969,8 @@ def wiz_devices_text():
 
 
 def _kv(icon, label, value):
-    """Bold label with a monospace value, used on review and receipts."""
-    return f"<b>{esc(icon)} {esc(label)}:</b> <code>{esc(value)}</code>"
+    """Plain label with a monospace value, used on review and receipts."""
+    return f"{esc(icon)} {esc(label)}: <code>{esc(value)}</code>"
 
 
 def wiz_review_text(protocol, answers, plan, first_name="there"):
@@ -991,7 +991,6 @@ def wiz_review_text(protocol, answers, plan, first_name="there"):
         lines.append(_kv("📱", "Devices", devices_txt))
     if protocol == "ssh" and (plan or {}).get("speed_mbps"):
         lines.append(_kv("⚡", "Speed", f"{plan.get('speed_mbps')} Mbps"))
-    lines.append("")
     lines.append(_kv("🔐", "Account type", title))
     return "\n".join(lines)
 
@@ -1215,9 +1214,9 @@ def _data_lines(used, quota):
     quota = int(quota or 0)
     if quota > 0:
         left = max(0, quota - used)
-        return [f"<b>📊 Data:</b> <code>{_bars(used, quota)}</code>",
+        return [f"📊 Data: <code>{_bars(used, quota)}</code>",
                 f"   Used {_fmt_bytes(used)} · Left {_fmt_bytes(left)} · Total {_fmt_bytes(quota)}"]
-    return ["<b>📊 Data:</b> <code>♾️ Unlimited</code>",
+    return ["📊 Data: <code>♾️ Unlimited</code>",
             f"   Used {_fmt_bytes(used)}"]
 
 
@@ -1544,7 +1543,7 @@ def _user_label(u):
 def requests_text(pending, selected, page, tz_name):
     total = len(pending)
     if total == 0:
-        return "📨 Pending requests: 0\n\n🎉 All caught up — no requests waiting.", []
+        return "<b>📨 Pending requests: 0</b>\n\n🎉 All caught up — no requests waiting.", []
     pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
     page = min(max(0, page), pages - 1)
     start = page * PAGE_SIZE
@@ -1554,7 +1553,8 @@ def requests_text(pending, selected, page, tz_name):
         text = (
             f"<b>📨 Pending requests: 1</b>\n\n"
             f"👤 {esc(_user_label(u))}\n"
-            f"🆔 <code>{u['tg_id']}</code>   🕒 {esc(_fmt_time(u.get('requested_at'), tz_name))}"
+            f"🆔 <code>{u['tg_id']}</code>\n"
+            f"🕒 {esc(_fmt_time(u.get('requested_at'), tz_name))}"
         )
         rows = [
             [_btn("✅ Approve", "rqa"), _btn("❌ Reject", "rqr")],
@@ -1590,7 +1590,7 @@ def requests_text(pending, selected, page, tz_name):
 
 def confirm_text(action, names):
     verb = "approve" if action == "approve" else "reject"
-    lines = [f"📨 {verb.capitalize()} {len(names)} request(s)?", ""]
+    lines = [f"<b>📨 {verb.capitalize()} {len(names)} request(s)?</b>", ""]
     for n in names[:20]:
         lines.append(f"• {esc(n)}")
     if len(names) > 20:
@@ -2788,7 +2788,8 @@ class Bot:
             "Here is how this account is doing 😊",
             f"Status: {status_word}",
             used_line,
-            f"⏳ {_fmt_days(days_left)} left · 📅 {esc(exp_date)}",
+            f"⏳ {_fmt_days(days_left)} left",
+            f"📅 {esc(exp_date)}",
             f"📱 Devices: {esc(str(row.get('device_limit') or 'Unlimited'))}",
         ]
         pending = bs.pending_renewal(db, row["id"])
@@ -3110,9 +3111,10 @@ class Bot:
                             f"{_fmt_bytes(left_bytes)} left")
             else:
                 data_txt = f"{_fmt_bytes(used)} used · Unlimited ♾️"
-            lines.append(f"{dot} <b>{esc(a['username'])}</b> · {esc(proto)}")
+            lines.append(f"{dot} {esc(a['username'])} · {esc(proto)}")
             lines.append(f"📊 {esc(data_txt)}")
-            lines.append(f"📅 {esc(_fmt_days(left))} left · expires {esc(_fmt_date(a.get('expires_at')))}")
+            lines.append(f"📅 {esc(_fmt_days(left))} left")
+            lines.append(f"expires {esc(_fmt_date(a.get('expires_at')))}")
             lines.append("")
             rows.append([_btn(f"📋 {a['username']}", f"ac:{a['id']}")])
         rows.append([_btn("🔄 Renew / Top Up", "rt"), _btn("⬅️ Back", "mn")])
@@ -3308,12 +3310,13 @@ class Bot:
             "",
             f"👋 Hello, {name}! Here is your account summary 😊",
             "",
-            f"🙂 <b>Name:</b> <code>{name}</code>  🆔 <b>ID:</b> <code>{user['tg_id']}</code>",
-            f"💬 <b>Username:</b> <code>{esc(uname)}</code>",
-            f"📅 <b>Joined:</b> {esc(joined)}",
-            f"📦 <b>Plan:</b> {esc((plan or {}).get('name') or '—')}",
-            f"🗂️ <b>Accounts:</b> {count} of {(plan or {}).get('max_accounts') or '—'}",
-            f"⚡ <b>Speed:</b> {esc(speed_txt)} (SSH only)",
+            f"🙂 Name: <code>{name}</code>",
+            f"🆔 ID: <code>{user['tg_id']}</code>",
+            f"💬 Username: <code>{esc(uname)}</code>",
+            f"📅 Joined: {esc(joined)}",
+            f"📦 Plan: {esc((plan or {}).get('name') or '—')}",
+            f"🗂️ Accounts: {count} of {(plan or {}).get('max_accounts') or '—'}",
+            f"⚡ Speed: {esc(speed_txt)} (SSH only)",
             "",
             "📅 Duration, 📊 data and 📱 SSH devices are chosen when you create an account ✨",
         ]
@@ -4436,7 +4439,7 @@ class Bot:
             lines += [f"Here is the recorded usage for <code>{esc(row['username'])}</code> ({esc(proto)}) 📊", "",
                       f"📅 Today: <code>{_fmt_bytes(hist['today'])}</code>",
                       f"🗓️ This week: <code>{_fmt_bytes(hist['week'])}</code>",
-                      f"📆 This month: <code>{_fmt_bytes(hist['month'])}</code>", "",
+                      f"📆 This month: <code>{_fmt_bytes(hist['month'])}</code>",
                       f"🕒 Recording began: <code>{esc(began)}</code> ({esc(self._tz_name())})", "",
                       "Only samples the server has recorded are shown 😊"]
         self._show(chat_id, message_id, "\n".join(lines),
@@ -4488,9 +4491,11 @@ class Bot:
         users = bs.list_users(db, search=search)
         counts = bs.user_counts(db)
         lines = [
-            f"👥 Users: {counts['total']}",
-            f"🟢 Active {counts['active']}   ⏸️ Suspended {counts['suspended']}",
-            f"⛔ Blocked {counts['blocked']}   💤 Inactive {counts['inactive']}",
+            f"<b>👥 Users: {counts['total']}</b>",
+            f"🟢 Active {counts['active']}",
+            f"⏸️ Suspended {counts['suspended']}",
+            f"⛔ Blocked {counts['blocked']}",
+            f"💤 Inactive {counts['inactive']}",
         ]
         if search:
             lines.append(f"🔎 Search: {esc(search)} ({len(users)} found)")
@@ -4530,8 +4535,10 @@ class Bot:
                "blocked": "⛔ Blocked", "pending": "⏳ Pending"}.get(status, "💤 Inactive")
         lines = [
             f"<b>👤 {esc(_user_label(u))} · {dot}</b>",
-            f"🆔 <code>{u['tg_id']}</code>   📅 Joined {esc(_fmt_date(u.get('joined_at')))}",
-            f"📦 {esc((plan or {}).get('name') or '—')} · 🗂️ {len(accts)} accounts",
+            f"🆔 <code>{u['tg_id']}</code>",
+            f"📅 Joined {esc(_fmt_date(u.get('joined_at')))}",
+            f"📦 {esc((plan or {}).get('name') or '—')}",
+            f"🗂️ {len(accts)} accounts",
         ]
         if accts:
             lines.append("")
@@ -4639,9 +4646,9 @@ class Bot:
                     "SELECT ts, action, target, detail FROM operations WHERE actor=? ORDER BY id DESC LIMIT 15",
                     (f"tg:{tg}",)).fetchall()
                 if not rows:
-                    text = "🧾 Activity\n\nNothing recorded yet 😊"
+                    text = "<b>🧾 Activity</b>\n\nNothing recorded yet 😊"
                 else:
-                    lines = ["🧾 Recent activity", ""]
+                    lines = ["<b>🧾 Recent activity</b>", ""]
                     for r in rows:
                         lines.append(f"• {esc(str(r['ts'])[:16])} — {esc(r['action'])} {esc(r['target'] or '')}")
                     text = "\n".join(lines)
@@ -4651,10 +4658,10 @@ class Bot:
             if action == "acc":
                 accts = bs.user_accounts(db, tg)
                 if not accts:
-                    text = "🗂️ Accounts\n\nThis user has no accounts yet."
+                    text = "<b>🗂️ Accounts</b>\n\nThis user has no accounts yet."
                     rows = []
                 else:
-                    lines = ["🗂️ Accounts", ""]
+                    lines = ["<b>🗂️ Accounts</b>", ""]
                     rows = []
                     for a in accts:
                         lines.append(f"{self._acct_status_dot(a)} {esc(a['username'])} ({esc(a['protocol'].upper())})")
@@ -4668,7 +4675,7 @@ class Bot:
                 rows = [[_btn(f"📦 {p['name']}", f"aj:{tg}:{p['id']}")] for p in plans]
                 rows.append([_btn("⬅️ Back", f"ud:{tg}")])
                 self._show(chat_id, message_id,
-                           "⚙️ Change plan for this user:\n\nPick the new plan — it applies to new accounts right away.",
+                           "<b>⚙️ Change plan for this user:</b>\n\nPick the new plan — it applies to new accounts right away.",
                            markup=inline(rows))
                 return
             new_status = {"sus": "suspended", "uns": "approved", "blk": "blocked", "unb": "approved"}.get(action)
@@ -4750,8 +4757,14 @@ class Bot:
         flt_label = dict(self.ACCOUNT_FILTERS).get(flt, "🗂️ All")
         lines = [
             f"<b>🗂️ Accounts: {len(all_accts)}</b>",
-            f"🔐 SSH {counts.get('ssh', 0)}   🔷 Trojan {counts.get('trojan', 0)}   🚀 VLESS {counts.get('vless', 0)}   💎 VMess {counts.get('vmess', 0)}",
-            f"🟢 Active {flags['active']}   🟡 Expiring {flags['expiring']}   🔴 Expired {flags['expired']}   ⏸️ Off {flags['off']}",
+            f"🔐 SSH {counts.get('ssh', 0)}",
+            f"🔷 Trojan {counts.get('trojan', 0)}",
+            f"🚀 VLESS {counts.get('vless', 0)}",
+            f"💎 VMess {counts.get('vmess', 0)}",
+            f"🟢 Active {flags['active']}",
+            f"🟡 Expiring {flags['expiring']}",
+            f"🔴 Expired {flags['expired']}",
+            f"⏸️ Off {flags['off']}",
             f"Filter: {flt_label} ({len(accts)})",
         ]
         if search:
@@ -4996,10 +5009,12 @@ class Bot:
             "Plans set the SSH speed limit and the account limit.", "",
         ]
         rows = []
-        for p in plans:
+        for idx, p in enumerate(plans):
             speed = f"{p['speed_mbps']:g} Mbps" if p.get("speed_mbps") else "Unlimited speed"
+            if idx:
+                lines.append("")
             lines.append(
-                f"📦 <b>{esc(p['name'])}</b>\n"
+                f"📦 {esc(p['name'])}\n"
                 f"⚡ {esc(speed)} (SSH only)\n"
                 f"🗂️ {p['max_accounts']} accounts per user")
             rows.append([_btn(f"📦 {p['name']}", f"pl:v:{p['id']}")])
@@ -5431,7 +5446,7 @@ class Bot:
             count = len(self._broadcast_recipients(db, audience))
             who = "active users" if audience == "active" else "all users"
             self._show(chat_id, message_id,
-                       f"📢 Preview — sending to {count} {who}:\n\n{esc(st['text'])}",
+                       f"<b>📢 Preview — sending to {count} {who}:</b>\n\n{esc(st['text'])}",
                        markup=inline([
                            [_btn("✅ Send now", "bd:go"), _btn("❌ Cancel", "bd:cancel")],
                            [_btn("⬅️ Back", "bc")],
@@ -5468,7 +5483,7 @@ class Bot:
             bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.broadcast", audience,
                             f"sent={sent} failed={failed}")
             self._show(chat_id, message_id,
-                       f"📢 Broadcast done! 🎉\n\n✅ Sent: {sent}\n❌ Failed: {failed}",
+                       f"<b>📢 Broadcast done! 🎉</b>\n\n✅ Sent: {sent}\n❌ Failed: {failed}",
                        markup=inline([[_btn("🛡️ Admin Panel", "ap"), _btn("🏠 Main Menu", "m:main")]]))
             return
 
@@ -5489,7 +5504,7 @@ class Bot:
 
     def _show_alerts(self, db, chat_id, message_id):
         from . import bot_store as bs
-        lines = ["🔔 Alerts", ""]
+        lines = ["<b>🔔 Alerts</b>", ""]
         pending = bs.pending_users(db)
         renewals = bs.list_pending_renewals(db)
         topups = bs.list_pending_topups(db)
@@ -5519,7 +5534,7 @@ class Bot:
         rows = db.conn.execute(
             "SELECT ts, actor, action, target, detail FROM operations ORDER BY id DESC LIMIT ? OFFSET ?",
             (PAGE_SIZE, page * PAGE_SIZE)).fetchall()
-        lines = [f"🧾 Activity Log — {total} event(s)", ""]
+        lines = [f"<b>🧾 Activity Log — {total} event(s)</b>", ""]
         for r in rows:
             lines.append(f"• {esc(str(r['ts'])[:16])} {esc(r['actor'])} — {esc(r['action'])} {esc(r['target'] or '')}")
         if not rows:
@@ -5618,13 +5633,13 @@ class Bot:
         if bs.maintenance_on(db):
             bs.set_setting(db, "maintenance", "0")
             bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.maintenance_off")
-            text = ("▶️ Maintenance is OFF.\n\nNew accounts and access requests are open again 🎉 "
+            text = ("<b>▶️ Maintenance is OFF.</b>\n\nNew accounts and access requests are open again 🎉 "
                     "Existing connections were never interrupted ✨")
             btn = _btn("⏸️ Turn Maintenance On", "mt")
         else:
             bs.set_setting(db, "maintenance", "1")
             bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.maintenance_on")
-            text = ("⏸️ Maintenance is ON.\n\nNew accounts and access requests are paused with a polite message 😴 "
+            text = ("<b>⏸️ Maintenance is ON.</b>\n\nNew accounts and access requests are paused with a polite message 😴 "
                     "Existing connections keep working 🌍")
             btn = _btn("▶️ Turn Maintenance Off", "mt")
         self._show(chat_id, message_id, text,
