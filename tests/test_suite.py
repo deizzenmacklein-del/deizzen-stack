@@ -1518,6 +1518,7 @@ class _FakeTelegram:
         self.edited = []        # (chat_id, message_id, text, markup)
         self.deleted = []       # (chat_id, message_id)
         self.answered = []
+        self.documents = []
         self.events = []        # (text, markup) in call order
     def send_message(self, chat_id, text, reply_markup=None, parse_mode="HTML"):
         self.sent.append((chat_id, text, reply_markup))
@@ -1529,6 +1530,9 @@ class _FakeTelegram:
         return {"ok": True}
     def delete_message(self, chat_id, message_id):
         self.deleted.append((chat_id, message_id))
+        return {"ok": True}
+    def send_document(self, chat_id, filename, data_bytes, caption=None):
+        self.documents.append((chat_id, filename, len(data_bytes or b""), caption))
         return {"ok": True}
     def answer_callback(self, callback_id, text=None, show_alert=False):
         self.answered.append((callback_id, text, show_alert))
@@ -1594,6 +1598,8 @@ def _bot_clean_slate():
         db.conn.execute("DELETE FROM bot_selections")
         db.conn.execute("DELETE FROM bot_conversations")
         db.conn.execute("DELETE FROM bot_notifications")
+        db.conn.execute("DELETE FROM bot_renewals")
+        db.conn.execute("DELETE FROM bot_settings WHERE key='maintenance'")
         db.conn.commit()
     finally:
         db.close()
@@ -2611,6 +2617,171 @@ def test_telegram_bot_phase4_server_screen():
     # Non-admin refused.
     bot.handle(_bot_cb(5301, "sv", first_name="Svr"))
     assert "DEIZZEN STACK" not in api.last_text() or "DEIZZEN only" in api.last_text(), api.last_text()
+
+
+def test_telegram_bot_phase5_broadcast_alerts_log():
+    # Broadcast: type -> preview -> audience -> confirm -> sent/failed
+    # report + notification rows; cancel sends nothing; alerts list
+    # pending work; activity log shows operations; non-admin refused.
+    from stack.db import DB
+    from stack import bot_store as bs
+    _bot_clean_slate()
+    _approve_user(6101, "Bee", "bee")
+    _approve_user(6102, "Cee", "cee")
+    db = DB()
+    try:
+        bs.set_user_status(db, 6102, "suspended")
+        bs.upsert_user(db, 6103, "Dee", "dee")  # new, never requested
+    finally:
+        db.close()
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
+    bot.handle(_bot_update(42, "s3cret-code"))
+    # Cancel path first.
+    bot.handle(_bot_cb(42, "bc", first_name="Deizzen"))
+    bot.handle(_bot_update(42, "Hello everyone!"))
+    assert "Preview" in api.last_text() and "Hello everyone" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(42, "bd:cancel", first_name="Deizzen"))
+    assert "cancelled" in api.last_text(), api.last_text()
+    db = DB()
+    try:
+        assert bs.recent_notifications(db, 6101) == []
+    finally:
+        db.close()
+    # Real broadcast to active users only (6101 approved; 6102 suspended, 6103 new).
+    bot.handle(_bot_cb(42, "bc", first_name="Deizzen"))
+    bot.handle(_bot_update(42, "Weekend bonus is live!"))
+    bot.handle(_bot_cb(42, "ba:active", first_name="Deizzen"))
+    assert "Weekend bonus" in api.last_text() and "1 active" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(42, "bd:go", first_name="Deizzen"))
+    assert "Sent: 1" in api.last_text() and "Failed: 0" in api.last_text(), api.last_text()
+    db = DB()
+    try:
+        notes = [n["text"] for n in bs.recent_notifications(db, 6101)]
+        assert any("Weekend bonus" in n for n in notes), notes
+        assert bs.recent_notifications(db, 6102) == []
+        assert bs.recent_notifications(db, 6103) == []
+    finally:
+        db.close()
+    # Alerts: pending request shows; all-clear otherwise.
+    bot.handle(_bot_update(6104, "/start", first_name="Pete"))
+    bot.handle(_bot_cb(6104, "ra", first_name="Pete"))
+    bot.handle(_bot_cb(42, "alrt", first_name="Deizzen"))
+    assert "Alerts" in api.last_text() and "request" in api.last_text().lower(), api.last_text()
+    # Activity log renders recent operations.
+    bot.handle(_bot_cb(42, "lg:0", first_name="Deizzen"))
+    assert "Activity Log" in api.last_text(), api.last_text()
+    # Non-admin replay refused.
+    bot.handle(_bot_cb(6101, "bc", first_name="Bee"))
+    assert "Type the message" not in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(6101, "bd:go", first_name="Bee"))
+    assert "Broadcast done" not in api.last_text(), api.last_text()
+
+
+def test_telegram_bot_phase5_backup():
+    # Backup: export creates a file and sends it ONLY to the admin,
+    # warns it's sensitive; restore needs confirm; non-admin refused.
+    from stack.db import DB
+    from stack import bot_store as bs
+    from stack import backup_manager as bm
+    _bot_clean_slate()
+    _approve_user(6201, "Bak", "bak")
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
+    bot.handle(_bot_update(42, "s3cret-code"))
+    bot.handle(_bot_cb(42, "bk", first_name="Deizzen"))
+    assert "sensitive" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(42, "bu:now", first_name="Deizzen"))
+    assert "Backup sent" in api.last_text(), api.last_text()
+    assert len(api.documents) == 1, api.documents
+    chat_id, filename, size, caption = api.documents[0]
+    assert str(chat_id) == "42" and filename.startswith("backup-") and size > 0, api.documents
+    backups = bm.list_backups()
+    assert any(b["filename"] == filename for b in backups), backups
+    # Restore: confirm screen, then cancel via Back to list (no restore).
+    bot.handle(_bot_cb(42, f"br:{filename}", first_name="Deizzen"))
+    assert "Restore this backup" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(42, "bk", first_name="Deizzen"))
+    assert "Backup" in api.last_text(), api.last_text()
+    # Non-admin cannot export or restore.
+    before = len(api.documents)
+    bot.handle(_bot_cb(6201, "bu:now", first_name="Bak"))
+    assert len(api.documents) == before, api.documents
+    # Cleanup created backup files.
+    for b in bm.list_backups():
+        if b["filename"].startswith("backup-"):
+            try:
+                bm.delete_backup(b["filename"])
+            except Exception:
+                pass
+
+
+def test_telegram_bot_phase5_maintenance():
+    # Maintenance: one tap pauses new requests + new accounts with a
+    # polite message; existing connections untouched; owner exempt;
+    # toggling off reopens. Non-admin cannot toggle.
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import bot_store as bs
+    from stack import ssh_accounts as ssh
+    _bot_clean_slate()
+    _approve_user(6301, "Mai", "mai")
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
+    bot.handle(_bot_update(42, "s3cret-code"))
+    bot.handle(_bot_cb(42, "mt", first_name="Deizzen"))
+    assert "Maintenance is ON" in api.last_text(), api.last_text()
+    db = DB()
+    try:
+        assert bs.maintenance_on(db)
+    finally:
+        db.close()
+    # New access request paused politely, status unchanged.
+    bot.handle(_bot_update(6309, "/start", first_name="New"))
+    bot.handle(_bot_cb(6309, "ra", first_name="New"))
+    assert "maintenance" in api.last_text().lower(), api.last_text()
+    db = DB()
+    try:
+        u = bs.get_user(db, 6309)
+        assert u["status"] == "new", u
+    finally:
+        db.close()
+    # New account creation paused for regular users.
+    bot.handle(_bot_cb(6301, "c:vless", first_name="Mai"))
+    assert "maintenance" in api.last_text().lower(), api.last_text()
+    # Owner still can create (exempt) — wizard opens.
+    bot.handle(_bot_cb(42, "c:vless", first_name="Deizzen"))
+    assert "username" in api.last_text().lower(), api.last_text()
+    bot.handle(_bot_cb(42, "cx", first_name="Deizzen"))
+    # Non-admin cannot toggle it off.
+    bot.handle(_bot_cb(6301, "mt", first_name="Mai"))
+    db = DB()
+    try:
+        assert bs.maintenance_on(db)
+    finally:
+        db.close()
+    # Owner turns it off; requests work again.
+    bot.handle(_bot_cb(42, "mt", first_name="Deizzen"))
+    assert "Maintenance is OFF" in api.last_text(), api.last_text()
+    db = DB()
+    try:
+        assert not bs.maintenance_on(db)
+    finally:
+        db.close()
+    bot.handle(_bot_cb(6309, "ra", first_name="New"))
+    # The admin notification is sent after the user's confirmation,
+    # so check the user's own message, not simply the last one.
+    assert any("Your request is in" in t for t in api.texts()), api.texts()
+    # Leave the shared test DB tidy for later tests (e.g. startup flow,
+    # which asserts exactly one pending request).
+    db = DB()
+    try:
+        bs.set_user_status(db, 6309, "rejected")
+    finally:
+        db.close()
 
 
 def test_more_menu_extended():
@@ -3659,6 +3830,9 @@ def main():
     run("telegram_bot_phase4_users", test_telegram_bot_phase4_users)
     run("telegram_bot_phase4_accounts", test_telegram_bot_phase4_accounts)
     run("telegram_bot_phase4_server", test_telegram_bot_phase4_server_screen)
+    run("telegram_bot_phase5_broadcast", test_telegram_bot_phase5_broadcast_alerts_log)
+    run("telegram_bot_phase5_backup", test_telegram_bot_phase5_backup)
+    run("telegram_bot_phase5_maintenance", test_telegram_bot_phase5_maintenance)
     run("telegram_bot_unit_config", test_telegram_bot_unit_and_config)
     run("telegram_bot_setup_once", test_telegram_bot_setup_saved_once)
     run("telegram_bot_service_startup", test_telegram_bot_service_style_startup_flow)

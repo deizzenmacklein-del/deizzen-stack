@@ -235,6 +235,33 @@ class TelegramAPI:
         except Exception:
             return {}
 
+    def send_document(self, chat_id, filename, data_bytes, caption=None):
+        """sendDocument via multipart upload (used for backup exports)."""
+        import uuid as _uuid
+        boundary = "----deizzen" + _uuid.uuid4().hex
+        def _field(name, value):
+            return (f"--{boundary}\r\nContent-Disposition: form-data; "
+                    f"name=\"{name}\"\r\n\r\n{value}\r\n").encode()
+        body = _field("chat_id", str(chat_id))
+        if caption:
+            body += _field("caption", caption)
+        body += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                 f"name=\"document\"; filename=\"{filename}\"\r\n"
+                 f"Content-Type: application/octet-stream\r\n\r\n").encode()
+        body += bytes(data_bytes) + f"\r\n--{boundary}--\r\n".encode()
+        url = f"{API_BASE}/bot{self.token}/sendDocument"
+        req = urllib.request.Request(
+            url, data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as exc:
+            err = RuntimeError(f"telegram sendDocument HTTP {exc.code}")
+            err.code = exc.code
+            raise err from None
+
     def delete_message(self, chat_id, message_id):
         try:
             return self._call("deleteMessage",
@@ -769,9 +796,9 @@ def admin_panel_markup(pending_count, renewal_count=0):
         [_btn(f"📨 Requests ({pending_count})", "rq:0"), _btn(f"🔄 Renewals ({renewal_count})", "rn:0")],
         [_btn("👥 Users", "us:0"), _btn("🗂️ Accounts", "aa:0")],
         [_btn("📦 Plans", "pl"), _btn("📊 Server", "sv")],
-        [_btn("📢 Broadcast", "soon:admin"), _btn("🔔 Alerts", "soon:admin")],
-        [_btn("🧾 Activity Log", "soon:admin"), _btn("💾 Backup", "soon:admin")],
-        [_btn("⏸️ Maintenance", "soon:admin"), _btn("🚪 Log out", "al")],
+        [_btn("📢 Broadcast", "bc"), _btn("🔔 Alerts", "alrt")],
+        [_btn("🧾 Activity Log", "lg:0"), _btn("💾 Backup", "bk")],
+        [_btn("⏸️ Maintenance", "mt"), _btn("🚪 Log out", "al")],
         [_btn("🏠 Main Menu", "m:main")],
     ])
 
@@ -1059,6 +1086,9 @@ class Bot:
                 else:
                     self._show_admin_accounts(db, chat_id, message_id, 0, search=text)
                 return
+            if flow == "broadcast":
+                self._handle_broadcast_text(db, chat_id, message_id, user, text)
+                return
             if flow == "create":
                 self._handle_create_text(db, chat_id, message_id, user, is_owner, text)
                 return
@@ -1120,7 +1150,7 @@ class Bot:
             status = user.get("status") or "new"
 
             # Admin surfaces: ADMIN_ID + live session, checked EVERY time.
-            _is_admin_decision = data.startswith(("rq", "rs", "rc", "rn", "us:", "ud:", "ua:", "pl", "aa:", "ad:", "sv", "so", "sw", "aj:")) or data.startswith(("rr:a:", "rr:d:")) or data in ("ap", "al")
+            _is_admin_decision = data.startswith(("rq", "rs", "rc", "rn", "us:", "ud:", "ua:", "pl", "aa:", "ad:", "sv", "so", "sw", "aj:", "bc", "ba:", "bd:", "alrt", "lg:", "bk", "bu:", "br:", "mt")) or data.startswith(("rr:a:", "rr:d:")) or data in ("ap", "al")
             if _is_admin_decision:
                 if not is_owner or not bs.admin_session(db, user_id, ADMIN_IDLE_SECONDS):
                     self.api.answer_callback(cb.get("id", ""), "Please enter your admin code first.", show_alert=True)
@@ -1203,6 +1233,20 @@ class Bot:
                 self._handle_admin_users(db, chat_id, message_id, user, data)
             elif data.startswith("aa:") or data.startswith("ad:"):
                 self._handle_admin_accounts(db, chat_id, message_id, user, data)
+            elif data == "bc" or data.startswith(("ba:", "bd:")):
+                self._handle_broadcast(db, chat_id, message_id, user, data)
+            elif data == "alrt":
+                self._show_alerts(db, chat_id, message_id)
+            elif data.startswith("lg:"):
+                try:
+                    _pg = int(data.split(":", 1)[1])
+                except ValueError:
+                    _pg = 0
+                self._show_activity_log(db, chat_id, message_id, _pg)
+            elif data == "bk" or data.startswith(("bu:", "br:")):
+                self._handle_backup(db, chat_id, message_id, user, data)
+            elif data == "mt":
+                self._handle_maintenance(db, chat_id, message_id, user)
             elif data.startswith("soon"):
                 back = "ap" if data == "soon:admin" else "m:main"
                 self._show(chat_id, message_id,
@@ -1261,6 +1305,13 @@ class Bot:
         if status in ("blocked", "suspended"):
             self._show(chat_id, message_id, blocked_text(user.get("first_name"), status),
                        markup=status_markup(user.get("first_name"), status))
+            return
+        if bs.maintenance_on(db):
+            self._show(chat_id, message_id,
+                       "🛠️ We're doing a little maintenance right now.\n\n"
+                       "New requests are paused for a short while — please try again soon. "
+                       "Existing accounts keep working as normal.",
+                       markup=inline([[_contact_btn("💬 Contact Owner")]]))
             return
         # new or rejected -> one pending request
         updated = bs.request_access(db, user["tg_id"])
@@ -1444,6 +1495,13 @@ class Bot:
         if not self._can_create(user, is_owner):
             self._route_home(db, chat_id, message_id, user, is_owner)
             return
+        if bs.maintenance_on(db) and not is_owner:
+            self._show(chat_id, message_id,
+                       "🛠️ We're doing a little maintenance right now.\n\n"
+                       "New accounts are paused for a short while — please try again soon. "
+                       "Existing connections keep working as normal.",
+                       markup=inline([[_btn("✨ Dashboard", "db"), _btn("🏠 Main Menu", "m:main")]]))
+            return
         plan = _plan_for(db, user)
         count = bs.count_user_accounts(db, user["tg_id"]) if user else 0
         max_accounts = int((plan or {}).get("max_accounts") or 0)
@@ -1609,6 +1667,12 @@ class Bot:
         # live wizard and can never create a second account.
         self._save_state(db, chat_id, {"flow": "creating", "protocol": protocol})
         plan = _plan_for(db, user)
+        if bs.maintenance_on(db) and not self._is_owner(user["tg_id"]):
+            self._save_state(db, chat_id, None)
+            self._show(chat_id, message_id,
+                       "🛠️ Maintenance is on — new accounts are paused for a short while. Please try again soon.",
+                       markup=inline([[_btn("✨ Dashboard", "db"), _btn("🏠 Main Menu", "m:main")]]))
+            return
         try:
             max_accounts = int((plan or {}).get("max_accounts") or 0)
             if max_accounts and bs.count_user_accounts(db, user["tg_id"]) >= max_accounts:
@@ -2411,6 +2475,237 @@ class Bot:
                 db.close()
         except Exception:
             pass
+
+    # -- Broadcast / alerts / log / backup / maintenance (Phase 5) -------
+    def _broadcast_recipients(self, db, audience):
+        from . import bot_store as bs
+        if audience == "active":
+            users = [u for u in bs.list_users(db) if u.get("status") == "approved"]
+        else:
+            users = bs.list_users(db)
+        # Never broadcast to the owner themselves.
+        return [u for u in users if str(u["tg_id"]) != self.admin_id]
+
+    def _handle_broadcast(self, db, chat_id, message_id, admin, data):
+        from . import bot_store as bs
+        if data == "bc":
+            self._save_state(db, chat_id, {"flow": "broadcast", "step": "text"})
+            self._show(chat_id, message_id,
+                       "📢 Broadcast\n\nType the message you'd like to send:",
+                       markup=inline([[_btn("⬅️ Back", "ap"), _btn("🏠 Main Menu", "m:main")]]))
+            return
+        st = self._load_state(db, chat_id) or {}
+        if st.get("flow") != "broadcast" or not (st.get("text") or "").strip():
+            self._save_state(db, chat_id, {"flow": "broadcast", "step": "text"})
+            self._show(chat_id, message_id,
+                       "📢 Broadcast\n\nType the message you'd like to send:",
+                       markup=inline([[_btn("⬅️ Back", "ap"), _btn("🏠 Main Menu", "m:main")]]))
+            return
+        if data.startswith("ba:"):
+            audience = data.split(":", 1)[1]
+            if audience not in ("all", "active"):
+                audience = "all"
+            st["audience"] = audience
+            st["step"] = "confirm"
+            self._save_state(db, chat_id, st)
+            count = len(self._broadcast_recipients(db, audience))
+            who = "active users" if audience == "active" else "all users"
+            self._show(chat_id, message_id,
+                       f"📢 Preview — sending to {count} {who}:\n\n{esc(st['text'])}",
+                       markup=inline([
+                           [_btn("✅ Send now", "bd:go"), _btn("❌ Cancel", "bd:cancel")],
+                           [_btn("⬅️ Back", "bc")],
+                       ]))
+            return
+        if data == "bd:cancel":
+            self._save_state(db, chat_id, None)
+            self._show(chat_id, message_id, "📢 Broadcast cancelled — nothing was sent.",
+                       markup=inline([[_btn("🛡️ Admin Panel", "ap")]]))
+            return
+        if data == "bd:go":
+            text = st.get("text") or ""
+            audience = st.get("audience") or "all"
+            recipients = self._broadcast_recipients(db, audience)
+            self._save_state(db, chat_id, None)
+            sent = failed = 0
+            for u in recipients:
+                try:
+                    self._send(u["tg_id"], f"📢 Message from DEIZZEN\n\n{esc(text)}",
+                               markup=inline([[_contact_btn("💬 Contact DEIZZEN")]]))
+                    sent += 1
+                except Exception as exc:
+                    failed += 1
+                    retry = getattr(exc, "retry_after", None)
+                    if retry:
+                        try:
+                            time.sleep(min(int(retry), 60))
+                        except Exception:
+                            pass
+                try:
+                    bs.notify(db, u["tg_id"], "broadcast", f"📢 DEIZZEN: {text}")
+                except Exception:
+                    pass
+            bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.broadcast", audience,
+                            f"sent={sent} failed={failed}")
+            self._show(chat_id, message_id,
+                       f"📢 Broadcast done!\n\n✅ Sent: {sent}\n❌ Failed: {failed}",
+                       markup=inline([[_btn("🛡️ Admin Panel", "ap"), _btn("🏠 Main Menu", "m:main")]]))
+            return
+
+    def _handle_broadcast_text(self, db, chat_id, message_id, admin, text):
+        if not (text or "").strip():
+            self._show(chat_id, message_id,
+                       "📢 Broadcast\n\nType the message you'd like to send:",
+                       markup=inline([[_btn("⬅️ Back", "ap")]]))
+            return
+        st = {"flow": "broadcast", "step": "audience", "text": text}
+        self._save_state(db, chat_id, st)
+        self._show(chat_id, message_id,
+                   f"📢 Preview:\n\n{esc(text)}\n\nWho should receive it?",
+                   markup=inline([
+                       [_btn("👥 All users", "ba:all"), _btn("🟢 Active users", "ba:active")],
+                       [_btn("❌ Cancel", "bd:cancel"), _btn("⬅️ Back", "ap")],
+                   ]))
+
+    def _show_alerts(self, db, chat_id, message_id):
+        from . import bot_store as bs
+        lines = ["🔔 Alerts", ""]
+        pending = bs.pending_users(db)
+        renewals = bs.list_pending_renewals(db)
+        if pending:
+            lines.append(f"📨 {len(pending)} access request(s) waiting")
+        if renewals:
+            lines.append(f"🔄 {len(renewals)} renewal request(s) waiting")
+        try:
+            from . import health
+            for label, ok, detail in health.checks():
+                if not ok:
+                    lines.append(f"🔴 {esc(label)}: {esc(str(detail))}")
+        except Exception:
+            pass
+        if len(lines) == 2:
+            lines.append("🎉 All clear — nothing needs attention.")
+        self._show(chat_id, message_id, "\n".join(lines),
+                   markup=inline([[_btn("📨 Requests", "rq:0"), _btn("🔄 Renewals", "rn:0")],
+                                  [_btn("⬅️ Back", "ap"), _btn("🏠 Main Menu", "m:main")]]))
+
+    def _show_activity_log(self, db, chat_id, message_id, page):
+        total = db.conn.execute("SELECT COUNT(*) FROM operations").fetchone()[0]
+        pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+        page = min(max(0, page), pages - 1)
+        rows = db.conn.execute(
+            "SELECT ts, actor, action, target, detail FROM operations ORDER BY id DESC LIMIT ? OFFSET ?",
+            (PAGE_SIZE, page * PAGE_SIZE)).fetchall()
+        lines = [f"🧾 Activity Log — {total} event(s)", ""]
+        for r in rows:
+            lines.append(f"• {esc(str(r['ts'])[:16])} {esc(r['actor'])} — {esc(r['action'])} {esc(r['target'] or '')}")
+        if not rows:
+            lines.append("Nothing recorded yet.")
+        nav = []
+        if page > 0:
+            nav.append(_btn("◀️ Prev", f"lg:{page - 1}"))
+        if page < pages - 1:
+            nav.append(_btn("Next ▶️", f"lg:{page + 1}"))
+        buttons = []
+        if nav:
+            buttons.append(nav)
+        buttons.append([_btn("⬅️ Back", "ap"), _btn("🏠 Main Menu", "m:main")])
+        self._show(chat_id, message_id, "\n".join(lines), markup=inline(buttons))
+
+    def _handle_backup(self, db, chat_id, message_id, admin, data):
+        from . import bot_store as bs
+        from . import backup_manager as bm
+        if data == "bk":
+            try:
+                backups = bm.list_backups()
+            except Exception:
+                backups = []
+            lines = ["💾 Backup", "", "⚠️ Backups contain sensitive data — exports go only to you."]
+            rows = [[_btn("⬇️ Export now", "bu:now")]]
+            for b in backups[:8]:
+                lines.append(f"• {esc(b['filename'])} ({_fmt_bytes(b['size_bytes'])})")
+                rows.append([_btn(f"♻️ Restore {b['filename'][:24]}", f"br:{b['filename']}")])
+            rows.append([_btn("⬅️ Back", "ap"), _btn("🏠 Main Menu", "m:main")])
+            self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
+            return
+        if data == "bu:now":
+            try:
+                result = bm.create_backup(notes="telegram bot export")
+                with open(result["path"], "rb") as fh:
+                    payload = fh.read()
+            except Exception as exc:
+                self._show(chat_id, message_id, f"💙 Backup export failed: {esc(str(exc))}",
+                           markup=inline([[_btn("⬅️ Back", "bk")]]))
+                return
+            bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.backup_export", result["filename"])
+            caption = "💾 DEIZZEN STACK backup — sensitive, keep it safe."
+            sent = False
+            try:
+                self.api.send_document(int(self.admin_id), result["filename"], payload, caption=caption)
+                sent = True
+            except Exception:
+                sent = False
+            if sent:
+                text = (f"💾 Backup sent to you ✅\n\n📄 {esc(result['filename'])}\n"
+                        f"Keep it safe — it contains sensitive data.")
+            else:
+                text = (f"💾 Backup created on the server:\n\n📄 {esc(result['filename'])}\n"
+                        f"(Couldn't attach it here — it's saved in the backups folder.)")
+            self._show(chat_id, message_id, text,
+                       markup=inline([[_btn("⬅️ Back", "bk"), _btn("🏠 Main Menu", "m:main")]]))
+            return
+        if data.startswith("br:"):
+            filename = data.split(":", 1)[1]
+            # Only ever restore files inside the backups dir, by name.
+            if "/" in filename or "\\" in filename or filename in (".", ".."):
+                self._show(chat_id, message_id, "💙 Invalid backup name.",
+                           markup=inline([[_btn("⬅️ Back", "bk")]]))
+                return
+            self._save_state(db, chat_id, {"flow": "backup_restore", "filename": filename})
+            self._show(chat_id, message_id,
+                       f"⚠️ Restore this backup?\n\n📄 {esc(filename)}\n\n"
+                       f"Current data will be replaced (a safety backup is taken first). "
+                       f"This cannot be undone easily — only confirm if you're sure.",
+                       markup=inline([
+                           [_btn("♻️ Yes, restore", "bu:go"), _btn("❌ Cancel", "bk")],
+                       ]))
+            return
+        if data == "bu:go":
+            st = self._load_state(db, chat_id) or {}
+            filename = st.get("filename") or ""
+            self._save_state(db, chat_id, None)
+            if st.get("flow") != "backup_restore" or not filename:
+                self._handle_backup(db, chat_id, message_id, admin, "bk")
+                return
+            try:
+                bm.restore_backup(filename, restart_services=False)
+            except Exception as exc:
+                self._show(chat_id, message_id, f"💙 Restore failed: {esc(str(exc))}\n\nNothing was changed if it failed early — check the terminal menu if unsure.",
+                           markup=inline([[_btn("⬅️ Back", "bk")]]))
+                return
+            bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.backup_restore", filename)
+            self._show(chat_id, message_id,
+                       f"♻️ Restore complete ✅\n\n📄 {esc(filename)}\n\n"
+                       f"Please run `sudo menu update` / restart services on the VPS if anything looks off.",
+                       markup=inline([[_btn("🛡️ Admin Panel", "ap"), _btn("🏠 Main Menu", "m:main")]]))
+            return
+
+    def _handle_maintenance(self, db, chat_id, message_id, admin):
+        from . import bot_store as bs
+        if bs.maintenance_on(db):
+            bs.set_setting(db, "maintenance", "0")
+            bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.maintenance_off")
+            text = ("▶️ Maintenance is OFF.\n\nNew accounts and access requests are open again. "
+                    "Existing connections were never interrupted.")
+            btn = _btn("⏸️ Turn Maintenance On", "mt")
+        else:
+            bs.set_setting(db, "maintenance", "1")
+            bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.maintenance_on")
+            text = ("⏸️ Maintenance is ON.\n\nNew accounts and access requests are paused with a polite message. "
+                    "Existing connections keep working.")
+            btn = _btn("▶️ Turn Maintenance Off", "mt")
+        self._show(chat_id, message_id, text,
+                   markup=inline([[btn], [_btn("⬅️ Back", "ap"), _btn("🏠 Main Menu", "m:main")]]))
 
     # -- polling loop ---------------------------------------------------------
     def run(self, poll_timeout=30):
