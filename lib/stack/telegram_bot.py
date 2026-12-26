@@ -30,11 +30,13 @@ import json
 import math
 import os
 import re
+import secrets
+import string
 import sys
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 for _p in (
     os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."),
@@ -50,7 +52,7 @@ API_BASE = "https://api.telegram.org"
 OWNER_NAME = "DEIZZEN"
 OWNER_USERNAME = "@deizzen"
 OWNER_LINK = "https://t.me/deizzen"
-BOT_BUILD = "2026-12-26-polish"
+BOT_BUILD = "2026-12-26-monitor"
 BOT_DESCRIPTION = (
     "🚀 Welcome to DEIZZEN STACK!\n\n"
     "Your friendly home for fast, simple VPN accounts 🌍\n\n"
@@ -72,6 +74,7 @@ COMMAND_SCOPES = (
 )
 
 PROTOCOLS = ("ssh", "vless", "vmess", "trojan")
+XRAY_PROTOCOLS = ("vless", "vmess", "trojan")
 PROTO_LABEL = {"ssh": "🔐 SSH", "vless": "🚀 VLESS", "vmess": "💎 VMESS", "trojan": "🔷 TROJAN"}
 
 PAGE_SIZE = 8
@@ -493,12 +496,11 @@ def _receipt_blocks_plain(title, blocks):
 
 def _ssh_receipt_data(info, quota_bytes=0):
     """Title and sections for the SSH account receipt."""
-    from .account_ux import ssh_receipt_fields
+    from .account_ux import ssh_receipt_fields, ssh_payloads
 
     fields = {key: value for _icon, key, value in ssh_receipt_fields(info, quota_bytes=quota_bytes)}
     quota_txt = fields.get("Bandwidth quota") or _fmt_gb(0)
-    payload = str(fields.get("Payload (copy into HTTP Custom)") or "")
-    payloads = payload.splitlines()
+    payloads = ssh_payloads()
     blocks = [
         {"kind": "fields", "items": [
             ("👤", "Username", info.get("username") or "—"),
@@ -516,8 +518,7 @@ def _ssh_receipt_data(info, quota_bytes=0):
             ("📱", "Devices", fields.get("Devices") or info.get("device_limit") or "Unlimited"),
         ]},
         {"kind": "fields", "heading": "📋 Payload (copy into HTTP Custom)", "items": [
-            ("", "Payload 1", payloads[0] if payloads else ""),
-            ("", "Payload 2", payloads[1] if len(payloads) > 1 else ""),
+            ("", label, value) for label, value in payloads
         ]},
         {"kind": "note", "text": "✅ [SUCCESS] Operation completed."},
     ]
@@ -1105,9 +1106,11 @@ def user_panel_text(user):
 def user_panel_markup(unread=0):
     return inline([
         [_btn("📂 My Accounts", "ma"), _btn("➕ Create Account", "db")],
-        [_btn("📊 My Data & Days", "md"), _btn("🔄 Renew / Top Up", "rt")],
-        [_btn("📲 Setup Guide", "sg"), _btn("🌐 Server Status", "ss")],
-        [_btn("💬 Support", "sp"), _btn("💡 Tips & FAQ", "tf")],
+        [_btn("📡 Monitor", "mon"), _btn("📊 My Data & Days", "md")],
+        [_btn("🔄 Renew / Top Up", "rt"), _btn("📲 Setup Guide", "sg")],
+        [_btn("🌐 Server Status", "ss"), _btn("💬 Support", "sp")],
+        [_btn("🩺 Can't Connect?", "hc"), _btn("📈 Usage History", "uh")],
+        [_btn("🔔 Alert Settings", "as"), _btn("💡 Tips & FAQ", "tf")],
         [_btn("🔔 Notifications", "nt"), _btn("👤 My Profile", "pf")],
         [_btn("⬅️ Back", "m:main"), _btn("🏠 Start", "w")],
     ])
@@ -1196,6 +1199,301 @@ def topup_requested_text(first_name="there", username="", gb=0):
         f"All set, {esc(first_name or 'there')}! 🎉 I asked DEIZZEN to add {esc(gb_txt)} to "
         f"<code>{esc(username)}</code> ✨ You'll get a message here as soon as it's approved 🤝"
     )
+
+
+# ------------------------------------------------------------------ monitor / account screens
+
+ALERT_SWITCHES = (("expiry", "⏰", "Expiry reminders"),
+                  ("data", "📊", "Data warnings"),
+                  ("ann", "📢", "Announcements"))
+
+
+def _bars(used, quota, cells=10):
+    """Text meter built from the real used/quota bytes (10 cells)."""
+    if not quota or quota <= 0:
+        return ""
+    ratio = max(0.0, min(1.0, float(used or 0) / float(quota)))
+    filled = int(round(ratio * cells))
+    return "▓" * filled + "░" * (cells - filled)
+
+
+def _data_lines(used, quota):
+    used = int(used or 0)
+    quota = int(quota or 0)
+    if quota > 0:
+        left = max(0, quota - used)
+        return [f"<b>📊 Data:</b> <code>{_bars(used, quota)}</code>",
+                f"   Used {_fmt_bytes(used)} · Left {_fmt_bytes(left)} · Total {_fmt_bytes(quota)}"]
+    return ["<b>📊 Data:</b> <code>♾️ Unlimited</code>",
+            f"   Used {_fmt_bytes(used)}"]
+
+
+def _device_word(limit):
+    limit = int(limit or 0)
+    if limit <= 0:
+        return "Unlimited"
+    return f"{limit} device" + ("" if limit == 1 else "s")
+
+
+def monitor_home_text(first_name="there"):
+    name = esc(first_name or "there")
+    return (f"<b>📡 Hi {name}! 👋 Let's check on your accounts 😊</b>\n"
+            "Which would you like to see?")
+
+
+def monitor_home_markup():
+    return inline([
+        [_btn("🔐 SSH", "mon:ssh"), _btn("⚡ Xray", "mon:xr")],
+        [_btn("⬅️ Back", "up")],
+    ])
+
+
+def monitor_empty_text(kind, first_name="there"):
+    name = esc(first_name or "there")
+    if kind == "ssh":
+        return ("<b>🔐 SSH Accounts</b>\n\n"
+                f"🌱 No SSH accounts yet, {name}! Tap ➕ Create and let's make one 😊")
+    return ("<b>⚡ Xray Accounts</b>\n\n"
+            f"🌱 No Xray accounts yet, {name}! Tap ➕ Create and let's make one 😊")
+
+
+def monitor_empty_markup(kind):
+    create = _btn("➕ Create SSH", "c:ssh") if kind == "ssh" else _btn("➕ Create Xray", "db")
+    return inline([
+        [create, _btn("⬅️ Back", "mon")],
+        [_btn("🏠 Main Menu", "m:main")],
+    ])
+
+
+def monitor_list_markup():
+    return inline([
+        [_btn("⬅️ Back", "mon"), _btn("🏠 Main Menu", "m:main")],
+    ])
+
+
+def locked_account_text(reason, first_name="there"):
+    name = esc(first_name or "there")
+    first = {
+        "expired": f"🔒 This account has expired, {name}.",
+        "out_of_data": f"🔒 This account has run out of data, {name}.",
+        "admin_off": f"🔒 This account was turned off by DEIZZEN, {name}.",
+        "blocked": f"🔒 This account is blocked right now, {name}.",
+    }.get(reason, f"🔒 This account is not active right now, {name}.")
+    return f"<b>{first}</b>\nLet's get you back online 😊"
+
+
+def locked_account_markup(back="mon"):
+    return inline([
+        [_btn("🔄 Request Renewal", "rt"), _contact_btn("💬 Contact DEIZZEN")],
+        [_btn("⬅️ Back", back)],
+    ])
+
+
+def ssh_password_confirm_text(first_name="there"):
+    name = esc(first_name or "there")
+    return (f"<b>⚠️ Before you change it, {name}</b>\n"
+            "Your old password will stop working 🔒\n"
+            "Connected devices will be disconnected 📵\n"
+            "Saved setups and config files using it\n"
+            "must be updated with the new one 🔄\n\n"
+            "Would you like to continue? 🤔")
+
+
+def ssh_password_confirm_markup(account_id):
+    aid = int(account_id)
+    return inline([
+        [_btn("✅ Yes, Continue", f"mo:pwy:{aid}"),
+         _btn("❌ Keep Current", f"mo:pwk:{aid}")],
+    ])
+
+
+def ssh_new_password_text(first_name="there"):
+    name = esc(first_name or "there")
+    return ("<b>🔑 Choose a new password</b>\n\n"
+            f"Type the new password, {name} 😊 Use 3 to 12 characters, "
+            "with no colon or newline 🔐 Or tap 🎲 Auto and I'll happily make one.")
+
+
+def ssh_new_password_markup(account_id):
+    aid = int(account_id)
+    return inline([
+        [_btn("🎲 Auto", f"mo:pwa:{aid}"), _btn("❌ Keep Current", f"mo:pwk:{aid}")],
+    ])
+
+
+def ssh_devices_text(first_name="there", limit=0, note=None):
+    name = esc(first_name or "there")
+    limit = int(limit or 0)
+    cur = "unlimited devices" if limit == 0 else _device_word(limit)
+    lines = [f"<b>📱 You currently allow {cur} 😊</b>", ""]
+    if note:
+        lines += [note, ""]
+    lines.append(f"How many would you like, {name}?")
+    return "\n".join(lines)
+
+
+def ssh_devices_markup(account_id):
+    aid = int(account_id)
+    return inline([
+        [_btn("1️⃣ One", f"mo:devs:{aid}:1"), _btn("2️⃣ Two", f"mo:devs:{aid}:2")],
+        [_btn("✏️ Other Number", f"mo:devo:{aid}"), _btn("♾️ Unlimited", f"mo:devs:{aid}:0")],
+        [_btn("❌ Cancel", f"mo:pwk:{aid}")],
+    ])
+
+
+def ssh_devices_confirm_text(first_name="there", old_limit=0, new_limit=0):
+    name = esc(first_name or "there")
+    old_n = int(old_limit or 0)
+    new_n = int(new_limit or 0)
+    old_word = "Unlimited" if old_n == 0 else str(old_n)
+    new_word = "Unlimited" if new_n == 0 else _device_word(new_n)
+    return (f"<b>⚠️ Change from {old_word} to {new_word}? 🤔</b>\n\n"
+            f"All set, {name}! This changes the device limit for your SSH account 📱")
+
+
+def ssh_devices_confirm_markup(account_id, limit):
+    aid = int(account_id)
+    return inline([
+        [_btn("✅ Yes, Change", f"mo:devy:{aid}:{int(limit)}"),
+         _btn("❌ Keep Current", f"mo:pwk:{aid}")],
+    ])
+
+
+def ssh_devices_other_text(first_name="there", limit=0):
+    name = esc(first_name or "there")
+    limit = int(limit or 0)
+    cur = "unlimited devices" if limit == 0 else _device_word(limit)
+    return ("<b>✏️ Other number</b>\n\n"
+            f"You currently allow {cur}, {name} 😊\n"
+            "Type how many devices you'd like — a whole number above 0, for example: 4 🔢")
+
+
+def ssh_devices_other_markup(account_id):
+    aid = int(account_id)
+    return inline([
+        [_btn("❌ Keep Current", f"mo:pwk:{aid}"), _btn("🏠 Main Menu", "m:main")],
+    ])
+
+
+def ssh_turn_off_confirm_text(username, first_name="there"):
+    name = esc(first_name or "there")
+    return (f"<b>⚠️ Are you sure, {name}?</b>\n\n"
+            f"Turning off <code>{esc(username)}</code> will disconnect connected devices 📵\n"
+            "Your account, data and days stay safe ✅\n"
+            "You can turn it back on any time 🔄")
+
+
+def ssh_turn_off_confirm_markup(account_id):
+    aid = int(account_id)
+    return inline([
+        [_btn("✅ Yes, Turn Off", f"mo:offy:{aid}"), _btn("❌ Keep Current", f"mo:pwk:{aid}")],
+    ])
+
+
+def turn_on_confirm_text(username, first_name="there"):
+    name = esc(first_name or "there")
+    return (f"<b>⚠️ Are you sure, {name}?</b>\n\n"
+            f"Turn <code>{esc(username)}</code> back on? ▶️\n"
+            "Your username, password, data and days stay the same ✅")
+
+
+def turn_on_confirm_markup(account_id):
+    aid = int(account_id)
+    return inline([
+        [_btn("✅ Yes, Turn On", f"mo:ony:{aid}"), _btn("❌ Keep Current", f"mo:pwk:{aid}")],
+    ])
+
+
+def disconnect_confirm_text(username, first_name="there"):
+    name = esc(first_name or "there")
+    return (f"<b>⚠️ Are you sure, {name}?</b>\n\n"
+            f"Disconnect every connected device on <code>{esc(username)}</code>? 📵\n"
+            "Your account, data and days stay the same ✅")
+
+
+def disconnect_confirm_markup(account_id, yes_cb=None, keep_cb=None):
+    aid = int(account_id)
+    return inline([
+        [_btn("✅ Yes, Disconnect", yes_cb or f"mo:disy:{aid}"),
+         _btn("❌ Keep Current", keep_cb or f"mo:pwk:{aid}")],
+    ])
+
+
+def xray_reset_confirm_text(first_name="there", protocol="vless"):
+    name = esc(first_name or "there")
+    cred_word = "password" if protocol == "trojan" else "ID"
+    return (f"<b>⚠️ Are you sure, {name}?</b>\n\n"
+            "Your username, data and days stay the same ✅\n"
+            f"A new {cred_word} and link will be created 🆕\n"
+            "The old ones will stop working 🚫\n"
+            "You'll need to import the new link.")
+
+
+def xray_reset_confirm_markup(account_id):
+    aid = int(account_id)
+    return inline([
+        [_btn("✅ Yes, Reset", f"mo:rsty:{aid}"), _btn("❌ Keep Current", f"mo:pwk:{aid}")],
+    ])
+
+
+def cant_connect_intro_text(first_name="there"):
+    name = esc(first_name or "there")
+    return ("<b>🩺 Can't Connect?</b>\n\n"
+            f"Let's sort this out, {name} 🤝\n"
+            "Pick the account that's giving you trouble 😊")
+
+
+def usage_history_intro_text(first_name="there"):
+    name = esc(first_name or "there")
+    return ("<b>📈 Usage History</b>\n\n"
+            f"Pick an account to see its recorded usage, {name} 😊")
+
+
+def alerts_prefs(db, tg_id):
+    """Per-user alert switches; all on by default."""
+    from . import bot_store as bs
+    prefs = {"expiry": True, "data": True, "ann": True}
+    raw = bs.get_setting(db, f"alerts:{int(tg_id)}", "")
+    if raw:
+        try:
+            data = json.loads(raw)
+            for key in prefs:
+                if key in data:
+                    prefs[key] = bool(data[key])
+        except Exception:
+            pass
+    return prefs
+
+
+def alerts_set(db, tg_id, key, value):
+    from . import bot_store as bs
+    if key not in ("expiry", "data", "ann"):
+        return None
+    prefs = alerts_prefs(db, tg_id)
+    prefs[key] = bool(value)
+    bs.set_setting(db, f"alerts:{int(tg_id)}", json.dumps(prefs))
+    return prefs
+
+
+def alert_settings_text(prefs, first_name="there"):
+    name = esc(first_name or "there")
+    lines = ["<b>🔔 Alert Settings</b>", "",
+             f"Choose what DEIZZEN may notify you about, {name} 😊 "
+             "Tap a switch to turn it on or off.", ""]
+    for key, icon, label in ALERT_SWITCHES:
+        lines.append(f"{icon} {label}: " + ("✅ On" if prefs.get(key, True) else "❌ Off"))
+    return "\n".join(lines)
+
+
+def alert_settings_markup(prefs):
+    def state(key):
+        return "✅ On" if prefs.get(key, True) else "❌ Off"
+    return inline([
+        [_btn(f"⏰ Expiry reminders: {state('expiry')}", "as:exp"),
+         _btn(f"📊 Data warnings: {state('data')}", "as:dat")],
+        [_btn(f"📢 Announcements: {state('ann')}", "as:ann"), _btn("⬅️ Back", "up")],
+        [_btn("🏠 Main Menu", "m:main")],
+    ])
 
 
 def soon_markup(back="m:main"):
@@ -1330,6 +1628,67 @@ def error_markup(back="m:main"):
         [_btn("⬅️ Back", back)],
         [_contact_btn("💬 Contact DEIZZEN")],
     ])
+
+
+def _generate_ssh_password(length=10):
+    """Random password inside the 3-12 character SSH rule (letters + digits)."""
+    alphabet = string.ascii_letters + string.digits
+    return "".join(secrets.choice(alphabet) for _ in range(length))
+
+
+def _fmt_local_datetime(ts, tz_name):
+    try:
+        dt = datetime.strptime(str(ts), "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc).astimezone(_tz(tz_name))
+        return dt.strftime("%d %b %Y, %H:%M")
+    except Exception:
+        return str(ts)
+
+
+def _reset_xray_credential(db, protocol, username):
+    """Give one Xray account a new ID (VLESS/VMess) or password (Trojan).
+
+    Uses the existing Xray config helpers, validates and activates the
+    config with rollback on failure, and updates the stored credential.
+    The old credential stops working. Nothing is logged except the action.
+    """
+    import copy as _copy
+    from . import xray_accounts as xa
+    row = db.conn.execute(
+        "SELECT * FROM accounts WHERE username=? AND protocol=? AND status!='deleted'",
+        (username, protocol)).fetchone()
+    if not row:
+        raise ValueError("account not found")
+    cfg_path = xa.xray_config_path()
+    cfg = xa._load_config(cfg_path)
+    inbound = xa._find_inbound(cfg, protocol)
+    if not inbound:
+        raise RuntimeError(f"no {protocol} inbound in xray config")
+    previous = _copy.deepcopy(cfg)
+    email = xa._make_email(username, protocol)
+    settings = inbound.setdefault("settings", {})
+    clients = settings.setdefault("clients", [])
+    new_cred = xa._make_credential(protocol)
+    suspended = row["status"] == "suspended"
+    if suspended:
+        # Stay off: remove the old entry and save the new credential for Turn On.
+        settings["clients"] = [c for c in clients if c.get("email") != email]
+    else:
+        entry = xa._client_entry(protocol, username, new_cred)
+        idx = next((i for i, c in enumerate(clients) if c.get("email") == email), None)
+        if idx is None:
+            clients.append(entry)
+        else:
+            clients[idx] = entry
+    xa._save_validate_activate(cfg, cfg_path, previous)
+    db.conn.execute(
+        "INSERT INTO protocol_credentials (account_id, protocol, credential, active) "
+        "VALUES (?, ?, ?, ?) ON CONFLICT(account_id, protocol) DO UPDATE SET "
+        "credential=excluded.credential, active=excluded.active",
+        (row["id"], protocol, new_cred, 0 if suspended else 1))
+    db.conn.commit()
+    db.log_operation("cli", f"{protocol}.reset", username, "ok")
+    return {"username": username, "protocol": protocol, "credential": new_cred}
 
 
 # ------------------------------------------------------------------ bot
@@ -1523,6 +1882,12 @@ class Bot:
             if flow == "support_reply":
                 self._handle_support_reply_text(db, chat_id, message_id, user, st, text)
                 return
+            if flow == "mon_password":
+                self._handle_monitor_password_text(db, chat_id, message_id, user, st, text)
+                return
+            if flow == "mon_devices":
+                self._handle_monitor_devices_text(db, chat_id, message_id, user, st, text)
+                return
             if text.lower() in ("create account", "➕ create account"):
                 if is_owner or (user.get("status") == "approved"):
                     self._show_dashboard(db, chat_id, message_id, user)
@@ -1624,13 +1989,12 @@ class Bot:
                            markup=error_markup())
                 return
 
-            # Leaving a typed conversation (Support / Top Up) clears it, so
-            # the next typed message is never mistaken for a request.
-            if data in ("w", "h", "m:main", "up", "db", "mn", "ma", "nt", "pf", "hl",
-                        "md", "rt", "sg", "ss", "sp", "tf", "spx"):
-                _st = self._load_state(db, chat_id) or {}
-                if _st.get("flow") in ("support", "topup"):
-                    self._save_state(db, chat_id, None)
+            # Leaving a typed conversation (Support, Top Up, new SSH password,
+            # other device number) clears it, so the next typed message is
+            # never mistaken for a pending request.
+            _st = self._load_state(db, chat_id) or {}
+            if _st.get("flow") in ("support", "topup", "mon_password", "mon_devices"):
+                self._save_state(db, chat_id, None)
 
             if data == "w":
                 self._save_state(db, chat_id, None)
@@ -1679,7 +2043,8 @@ class Bot:
                     self._show(chat_id, message_id, menu_text(user.get("first_name")), markup=menu_markup())
                 else:
                     self._route_home(db, chat_id, message_id, user, is_owner)
-            elif data in ("ma", "nt", "pf", "hl", "md", "sg", "ss", "tf", "sp"):
+            elif data in ("ma", "nt", "pf", "hl", "md", "sg", "ss", "tf", "sp",
+                          "mon", "hc", "uh", "as"):
                 if is_owner or status == "approved":
                     if data == "ma":
                         self._show_my_accounts(db, chat_id, message_id, user, include_terminal=is_owner)
@@ -1697,6 +2062,14 @@ class Bot:
                         self._show_user_server_status(chat_id, message_id, user)
                     elif data == "tf":
                         self._show(chat_id, message_id, tips_faq_text(), markup=tips_faq_markup())
+                    elif data == "mon":
+                        self._show_monitor_home(chat_id, message_id, user)
+                    elif data == "hc":
+                        self._show_cant_connect_list(db, chat_id, message_id, user)
+                    elif data == "uh":
+                        self._show_usage_list(db, chat_id, message_id, user)
+                    elif data == "as":
+                        self._show_alert_settings(db, chat_id, message_id, user)
                     else:
                         self._save_state(db, chat_id, {"flow": "support"})
                         self._show(chat_id, message_id,
@@ -1749,6 +2122,14 @@ class Bot:
                            "Your accounts and panel are safe 😊 We're building "
                            "this feature for the next update ✨",
                            markup=soon_markup(back))
+            elif data.startswith(("mon:", "mo:")):
+                self._handle_monitor_callback(db, chat_id, message_id, user, is_owner, data)
+            elif data.startswith("hc:"):
+                self._handle_cant_connect_callback(db, chat_id, message_id, user, is_owner, data)
+            elif data.startswith("uh:"):
+                self._handle_usage_callback(db, chat_id, message_id, user, is_owner, data)
+            elif data.startswith("as:"):
+                self._handle_alert_callback(db, chat_id, message_id, user, is_owner, data)
             elif data.startswith("sp:"):
                 self._start_support_reply(db, chat_id, message_id, data)
             elif data.startswith("aq:"):
@@ -2517,9 +2898,17 @@ class Bot:
             if acct:
                 acct = dict(acct)
                 if approved:
+                    prev_status = (acct.get("status") or "").lower()
                     try:
                         from . import account_limits as al
-                        al.adjust_expiry(db, acct["protocol"], acct["username"], renewal["days"])
+                        res = al.adjust_expiry(db, acct["protocol"], acct["username"], renewal["days"])
+                        if (acct["protocol"] != "ssh" and prev_status == "expired"
+                                and res.get("status") == "active"):
+                            # Put the renewed Xray client back into the live config.
+                            try:
+                                al.set_xray_account_enabled(db, acct["protocol"], acct["username"], True)
+                            except Exception as exc2:
+                                print(f"telegram renewal xray enable error: {exc2!r}", file=sys.stderr, flush=True)
                     except Exception as exc:
                         print(f"telegram renewal apply error: {exc!r}", file=sys.stderr, flush=True)
                 msg = (f"🎉 Your renewal for '{acct['username']}' was approved! "
@@ -2553,16 +2942,37 @@ class Bot:
             acct = db.conn.execute("SELECT * FROM accounts WHERE id=?", (topup["account_id"],)).fetchone()
             if acct:
                 acct = dict(acct)
+                re_enabled = False
                 if approved:
+                    prev = dict(acct)
                     try:
                         from . import account_limits as al
                         al.edit_limits(db, acct["protocol"], acct["username"],
                                        add_quota_gb=float(topup["gb"]))
+                        # Re-enable only when the account was off solely because
+                        # data ran out (not user-off, not admin-off).
+                        old_quota = int(prev.get("quota_bytes") or 0)
+                        old_used = int(prev.get("used_bytes") or 0)
+                        was_out = ((prev.get("status") or "").lower() == "suspended"
+                                   and old_quota > 0 and old_used >= old_quota)
+                        user_off = self._get_marker(db, "user_off", prev["id"]) == str(topup["tg_id"])
+                        admin_off = self._get_marker(db, "admin_off", prev["id"]) == "1"
+                        if was_out and not user_off and not admin_off:
+                            if prev["protocol"] == "ssh":
+                                r_on = al.turn_on_ssh(db, prev["username"])
+                                re_enabled = bool(r_on.get("on"))
+                            else:
+                                r_on = al.set_xray_account_enabled(db, prev["protocol"], prev["username"], True)
+                                re_enabled = bool(r_on.get("api_ok", True))
+                            if re_enabled:
+                                bs.log_activity(db, f"tg:{user['tg_id']}", "bot.topup_reenable",
+                                                str(prev["username"]))
                     except Exception as exc:
                         print(f"telegram topup apply error: {exc!r}", file=sys.stderr, flush=True)
                 gb_txt = f"{float(topup['gb']):g} GB"
+                extra = " Your account is back on ✅" if re_enabled else ""
                 msg = (f"🎉 Your top-up for '{acct['username']}' was approved! "
-                       f"✅ {gb_txt} added to your data. Enjoy your connection 🌍"
+                       f"✅ {gb_txt} added to your data.{extra} Enjoy your connection 🌍"
                        if approved else
                        f"💙 Your top-up request for '{acct['username']}' was declined this time. "
                        f"Message DEIZZEN at {OWNER_USERNAME} if you'd like to talk it over 🤝")
@@ -2913,6 +3323,1164 @@ class Bot:
         self._show(chat_id, message_id, "\n".join(lines),
                    markup=inline([[_btn("⬅️ Back", "up"), _btn("🏠 Main Menu", "m:main")]]))
 
+    # -- Monitor: own accounts, status screens, safe account actions -------
+    def _get_marker(self, db, kind, account_id):
+        from . import bot_store as bs
+        return bs.get_setting(db, f"{kind}:{int(account_id)}", "")
+
+    def _set_marker(self, db, kind, account_id, value):
+        from . import bot_store as bs
+        bs.set_setting(db, f"{kind}:{int(account_id)}", "" if value is None else str(value))
+
+    def _clear_marker(self, db, kind, account_id):
+        self._set_marker(db, kind, account_id, None)
+
+    def _online_snapshot(self, db):
+        try:
+            from . import online as online_mod
+            return online_mod.snapshot(db)
+        except Exception:
+            return None
+
+    def _ssh_connected(self, db, row, snap=None):
+        """Live SSH connection count for one account, or None if unknown."""
+        if (row.get("status") or "").lower() != "active":
+            return 0
+        snap = snap if snap is not None else self._online_snapshot(db)
+        if not snap:
+            return None
+        ssh_info = snap.get("ssh") or {}
+        if ssh_info.get("available") is False:
+            return None
+        return int((snap.get("ssh_devices_by_account") or {}).get(row["username"], 0) or 0)
+
+    def _account_lock_reason(self, db, row, user=None):
+        """Why an account cannot be turned on by the user (None = not locked).
+
+        Users may turn on only an account they turned off themselves.
+        Admin-off, blocked, suspended, expired and out-of-data stay locked.
+        """
+        status = (row.get("status") or "active").lower()
+        exp = row.get("expires_at")
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if status == "expired" or (exp and str(exp) <= now):
+            return "expired"
+        quota = int(row.get("quota_bytes") or 0)
+        used = int(row.get("used_bytes") or 0)
+        if quota > 0 and used >= quota:
+            return "out_of_data"
+        if status == "blocked":
+            return "blocked"
+        if status == "suspended":
+            tg = int(user["tg_id"]) if user else None
+            if tg is not None and self._get_marker(db, "user_off", row["id"]) == str(tg):
+                return None
+            # Admin-off (bot or terminal) stays locked: never offer Turn On.
+            return "admin_off"
+        return None
+
+    def _monitor_dot(self, db, row, user=None):
+        reason = self._account_lock_reason(db, row, user)
+        if reason in ("expired", "out_of_data"):
+            return "🔴"
+        if reason:
+            return "🟡"
+        if (row.get("status") or "").lower() == "suspended":
+            return "🟡"
+        _exp, left = _days_left(row.get("expires_at"))
+        return "🟡" if left <= 3 else "🟢"
+
+    def _monitor_status_label(self, db, row, user=None):
+        reason = self._account_lock_reason(db, row, user)
+        if reason == "expired":
+            return "🔴 Expired"
+        if reason == "out_of_data":
+            return "🔴 Out of data"
+        if reason or (row.get("status") or "").lower() == "suspended":
+            return "⏸️ Off"
+        return f"{self._monitor_dot(db, row, user)} Active"
+
+    def _ssh_account_info(self, db, row):
+        from . import ssh_accounts as ssh
+        try:
+            info = ssh.account_info(db, row["username"]) or {}
+        except Exception:
+            info = {}
+        info = dict(info)
+        for key in ("expires_at", "created_at", "quota_bytes", "used_bytes", "status", "device_limit"):
+            info[key] = row.get(key)
+        info["username"] = row["username"]
+        try:
+            pw = ssh.get_ssh_password(db, row["username"])
+        except Exception:
+            pw = None
+        info["password"] = pw or info.get("password") or "—"
+        info["linux_username"] = info.get("linux_username") or row["username"]
+        return info
+
+    def _monitor_refused(self, chat_id, message_id, user):
+        name = esc((user.get("first_name") if user else "") or "there")
+        self._show(chat_id, message_id,
+                   f"<b>🔒 That account isn't yours, {name}</b>\n\n"
+                   "You can only see and manage your own accounts 😊",
+                   markup=inline([[_btn("📡 Monitor", "mon"), _btn("⬅️ Back", "up")]]))
+
+    def _show_monitor_home(self, chat_id, message_id, user):
+        first = (user.get("first_name") if user else "") or "there"
+        self._show(chat_id, message_id, monitor_home_text(first), markup=monitor_home_markup())
+
+    def _show_monitor_list(self, db, chat_id, message_id, user, kind):
+        include_terminal = self._is_owner(user["tg_id"])
+        first = (user.get("first_name") if user else "") or "there"
+        name = esc(first)
+        accts = self._visible_accounts(db, user, include_terminal=include_terminal)
+        if kind == "ssh":
+            accts = [a for a in accts if a.get("protocol") == "ssh"]
+        else:
+            accts = [a for a in accts if a.get("protocol") in XRAY_PROTOCOLS]
+        if not accts:
+            self._show(chat_id, message_id, monitor_empty_text(kind, first),
+                       markup=monitor_empty_markup(kind))
+            return
+        if kind == "ssh":
+            lines = ["<b>🔐 SSH Accounts</b>", "",
+                     f"Pick an account to manage it, {name} 😊", ""]
+        else:
+            lines = ["<b>⚡ Xray Accounts</b>", "",
+                     f"Pick an account to manage it, {name} 😊", ""]
+        btns = []
+        for a in accts:
+            dot = self._monitor_dot(db, a, user)
+            proto = PROTO_TITLE.get(a["protocol"], str(a["protocol"]).upper())
+            if kind == "ssh":
+                lines.append(f"{dot} <code>{esc(a['username'])}</code>")
+                btns.append(_btn(f"{dot} {a['username']}", f"mo:{a['id']}"))
+            else:
+                lines.append(f"{dot} <code>{esc(a['username'])}</code> · {esc(proto)}")
+                btns.append(_btn(f"{dot} {a['username']} · {proto}", f"mo:{a['id']}"))
+        btns += [_btn("⬅️ Back", "mon"), _btn("🏠 Main Menu", "m:main")]
+        rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+        self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
+
+    def _show_locked_account(self, db, chat_id, message_id, user, row, reason, note=None):
+        first = (user.get("first_name") if user else "") or "there"
+        back = "mon:ssh" if row["protocol"] == "ssh" else "mon:xr"
+        text = locked_account_text(reason, first)
+        if note:
+            text = f"{note}\n\n{text}"
+        self._show(chat_id, message_id, text, markup=locked_account_markup(back))
+
+    def _show_monitor_account(self, db, chat_id, message_id, user, row, note=None):
+        reason = self._account_lock_reason(db, row, user)
+        if reason:
+            self._show_locked_account(db, chat_id, message_id, user, row, reason)
+            return
+        if row["protocol"] == "ssh":
+            text = self._monitor_ssh_text(db, row, user, note=note)
+            markup = self._monitor_ssh_markup(db, row, user)
+        elif row["protocol"] in XRAY_PROTOCOLS:
+            text = self._monitor_xray_text(db, row, user, note=note)
+            markup = self._monitor_xray_markup(db, row, user)
+        else:
+            self._monitor_refused(chat_id, message_id, user)
+            return
+        self._show(chat_id, message_id, text, markup=markup)
+
+    def _monitor_ssh_text(self, db, row, user, note=None):
+        from .account_ux import ssh_receipt_fields, ssh_payloads
+        first = (user.get("first_name") if user else "") or "there"
+        name = esc(first)
+        info = self._ssh_account_info(db, row)
+        fields = {key: value for _i, key, value in
+                  ssh_receipt_fields(info, quota_bytes=row.get("quota_bytes") or 0)}
+        host = fields.get("Host") or "—"
+        ip = fields.get("IP Address") or "—"
+        ws_port = fields.get("SSH-WS") or "—"
+        password = info.get("password") or "—"
+        linux_user = info.get("linux_username") or row["username"]
+        ssh_format = fields.get("SSH") or f"{host}:{ws_port}@{linux_user}:{password}"
+        status_txt = self._monitor_status_label(db, row, user)
+        lines = [f"<b>👤 {name}'s SSH Account · {status_txt}</b>", ""]
+        if note:
+            lines += [note, ""]
+        lines += [
+            "<b>🔐 LOGIN</b>",
+            _kv("👤", "Username", row["username"]),
+            _kv("🔑", "Password", password),
+            "",
+            "<b>🌐 SERVER</b>",
+            _kv("🌐", "IP Address", ip),
+            _kv("💻", "Host", host),
+            _kv("📡", "SSH-WS", ws_port),
+            "",
+            "<b>🔐 SSH FORMAT</b>",
+            _code_value(ssh_format),
+            "",
+        ]
+        for label, value in ssh_payloads():
+            lines += [f"<b>📋 {esc(label.upper())}</b>", _code_value(value), ""]
+        _exp, left = _days_left(row.get("expires_at"))
+        lines += [
+            "<b>📅 SUBSCRIPTION</b>",
+            _kv("📆", "Created", _fmt_date(row.get("created_at"))),
+            _kv("📅", "Expires", f"{_fmt_date(row.get('expires_at'))} ({_fmt_days(left)} left ⏳)"),
+        ]
+        lines += _data_lines(row.get("used_bytes") or 0, row.get("quota_bytes") or 0)
+        limit = int(row.get("device_limit") or 0)
+        connected = self._ssh_connected(db, row)
+        if connected is not None:
+            if limit > 0:
+                dev_txt = f"{connected} connected of {limit} allowed"
+            else:
+                dev_txt = f"{connected} connected · Unlimited"
+        else:
+            dev_txt = f"{limit} allowed" if limit > 0 else "Unlimited"
+        lines.append(_kv("📱", "Devices", dev_txt))
+        lines.append(_kv("🕒", "Updated", datetime.now(_tz(self._tz_name())).strftime("%H:%M")))
+        return "\n".join(lines)
+
+    def _monitor_ssh_markup(self, db, row, user):
+        aid = int(row["id"])
+        is_off = (row.get("status") or "").lower() == "suspended"
+        if is_off and not self._account_lock_reason(db, row, user):
+            toggle = _btn("▶️ Turn On", f"mo:on:{aid}")
+        else:
+            toggle = _btn("⏸️ Turn Off", f"mo:off:{aid}")
+        return inline([
+            [_btn("🔑 Password", f"mo:pw:{aid}"), toggle],
+            [_btn("📱 Devices", f"mo:dev:{aid}"), _btn("📋 Copy Details", f"mo:cp:{aid}")],
+            [_btn("🔌 Disconnect All", f"mo:dis:{aid}"), _btn("🔄 Refresh", f"mo:r:{aid}")],
+            [_btn("⬅️ Back", "mon:ssh")],
+        ])
+
+    def _xray_live_endpoint(self, protocol):
+        """Client endpoint read from the live stack + Xray configuration."""
+        from . import state
+        from . import xray_accounts as xa
+        try:
+            cfg = state.load() or {}
+        except Exception:
+            cfg = {}
+        host = cfg.get("DOMAIN") or cfg.get("PUBLIC_IP") or "—"
+        port = str(cfg.get("TLS_PORT") or "443")
+        network = "ws"
+        path = "/trojan-ws" if protocol == "trojan" else f"/{protocol}"
+        try:
+            xcfg = xa._load_config(xa.xray_config_path())
+            inb = xa._find_inbound(xcfg, protocol) or {}
+            stream = inb.get("streamSettings") or {}
+            network = stream.get("network") or network
+            path = ((stream.get("wsSettings") or {}).get("path")) or path
+        except Exception:
+            pass
+        return {"host": host, "port": port, "network": network,
+                "security": "tls", "sni": host, "path": path}
+
+    def _xray_screen_info(self, db, protocol, username):
+        from . import xray_accounts as xa
+        try:
+            info = xa.account_info(db, protocol, username) or {}
+        except Exception:
+            info = {}
+        info = dict(info)
+        endpoint = self._xray_live_endpoint(protocol)
+        credential = info.get("credential") or ""
+        try:
+            xcfg = xa._load_config(xa.xray_config_path())
+            inb = xa._find_inbound(xcfg, protocol) or {}
+            email = f"{username}@{protocol}"
+            for client in (inb.get("settings") or {}).get("clients") or []:
+                if client.get("email") == email:
+                    credential = (client.get("password") if protocol == "trojan"
+                                  else client.get("id")) or credential
+                    break
+        except Exception:
+            pass
+        info["username"] = username
+        info["credential"] = credential
+        link = "—"
+        if credential and endpoint.get("host") and endpoint["host"] != "—":
+            try:
+                link = xa.share_link(protocol, username, credential,
+                                     host=endpoint["host"], port=endpoint["port"])
+            except Exception:
+                link = "—"
+        info["link"] = link
+        info["endpoint"] = endpoint
+        return info
+
+    def _monitor_xray_text(self, db, row, user, note=None):
+        protocol = row["protocol"]
+        first = (user.get("first_name") if user else "") or "there"
+        name = esc(first)
+        title = PROTO_TITLE.get(protocol, str(protocol).upper())
+        emoji = PROTO_EMOJI.get(protocol, "🚀")
+        info = self._xray_screen_info(db, protocol, row["username"])
+        endpoint = info["endpoint"]
+        network = endpoint.get("network") or "ws"
+        network_label = {"ws": "WebSocket (ws)", "tcp": "TCP (tcp)", "grpc": "gRPC (grpc)",
+                         "http": "HTTP (http)", "kcp": "mKCP (kcp)", "quic": "QUIC (quic)"}.get(network, network)
+        security = (endpoint.get("security") or "tls").upper()
+        status_txt = self._monitor_status_label(db, row, user)
+        lines = [f"<b>{emoji} {name}'s {esc(title)} Account · {status_txt}</b>", ""]
+        if note:
+            lines += [note, ""]
+        lines += ["<b>👤 LOGIN</b>", _kv("👤", "Username", row["username"])]
+        if protocol == "trojan":
+            lines.append(_kv("🔑", "Password", info.get("credential") or "—"))
+        else:
+            lines.append(_kv("🆔", "ID", info.get("credential") or "—"))
+        lines += [
+            "",
+            "<b>🌐 SERVER</b>",
+            _kv("💻", "Host", endpoint.get("host") or "—"),
+            _kv("🔌", "Port", endpoint.get("port") or "—"),
+            _kv("📡", "Network", network_label),
+            _kv("🔒", "Security", security),
+            _kv("🪪", "SNI", endpoint.get("sni") or "—"),
+            _kv("📂", "Path", endpoint.get("path") or "—"),
+            "",
+            f"<b>🔗 {esc(title)} LINK</b>",
+            _code_value(info.get("link") or "—"),
+            "",
+            "<b>📅 SUBSCRIPTION</b>",
+        ]
+        _exp, left = _days_left(row.get("expires_at"))
+        lines.append(_kv("📅", "Expires", f"{_fmt_date(row.get('expires_at'))} ({_fmt_days(left)} left ⏳)"))
+        lines += _data_lines(row.get("used_bytes") or 0, row.get("quota_bytes") or 0)
+        snap = self._online_snapshot(db)
+        xray_online = (snap or {}).get("xray") or {}
+        if xray_online.get("available"):
+            email = f"{row['username']}@{protocol}"
+            online = email in (xray_online.get("emails") or [])
+            lines.append(_kv("📡", "Status", "Online now 🟢" if online else "Offline now ⚪"))
+        return "\n".join(lines)
+
+    def _monitor_xray_markup(self, db, row, user):
+        aid = int(row["id"])
+        protocol = row["protocol"]
+        is_off = (row.get("status") or "").lower() == "suspended"
+        if is_off and not self._account_lock_reason(db, row, user):
+            toggle = _btn("▶️ Turn On", f"mo:on:{aid}")
+        else:
+            toggle = _btn("⏸️ Turn Off", f"mo:off:{aid}")
+        reset_label = "♻️ Reset Password" if protocol == "trojan" else "♻️ Reset ID"
+        return inline([
+            [_btn(reset_label, f"mo:rst:{aid}"), toggle],
+            [_btn("📋 Copy Link", f"mo:cp:{aid}"), _btn("📷 QR Code", f"mo:qr:{aid}")],
+            [_btn("🔄 Refresh", f"mo:r:{aid}"), _btn("⬅️ Back", "mon:xr")],
+        ])
+
+    def _monitor_copy_text(self, db, row):
+        """Plain details for Copy Details (SSH) or Copy Link (Xray)."""
+        if row["protocol"] == "ssh":
+            from .account_ux import ssh_receipt_fields, ssh_payloads
+            info = self._ssh_account_info(db, row)
+            fields = {key: value for _i, key, value in
+                      ssh_receipt_fields(info, quota_bytes=row.get("quota_bytes") or 0)}
+            lines = [
+                f"SSH ACCOUNT · {row['username']}", "",
+                f"Username: {row['username']}",
+                f"Password: {info.get('password') or '—'}", "",
+                f"Host: {fields.get('Host') or '—'}",
+                f"IP Address: {fields.get('IP Address') or '—'}",
+                f"SSH-WS: {fields.get('SSH-WS') or '—'}",
+                f"SSH: {fields.get('SSH') or '—'}", "",
+            ]
+            for label, value in ssh_payloads():
+                lines.append(f"{label}: {value}")
+            return "\n".join(lines)
+        info = self._xray_screen_info(db, row["protocol"], row["username"])
+        return f"{PROTO_TITLE.get(row['protocol'], row['protocol']).upper()} LINK · {row['username']}\n\n{info.get('link') or '—'}"
+
+    def _show_monitor_copy(self, db, chat_id, message_id, user, row):
+        first = (user.get("first_name") if user else "") or "there"
+        name = esc(first)
+        plain = self._monitor_copy_text(db, row)
+        if row["protocol"] == "ssh":
+            head = (f"<b>📋 Copy Details</b>\n\nTap the box below to copy everything for "
+                    f"<code>{esc(row['username'])}</code>, {name} ✨")
+        else:
+            head = (f"<b>🔗 {esc(PROTO_TITLE.get(row['protocol'], 'Account'))} Link</b>\n\nTap the box below to copy the full link for "
+                    f"<code>{esc(row['username'])}</code>, {name} ✨")
+        self._show(chat_id, message_id, f"{head}\n\n{receipt_message(plain)}",
+                   markup=inline([[_btn("⬅️ Back", f"mo:{row['id']}"), _btn("🏠 Main Menu", "m:main")]]))
+
+    def _send_account_qr(self, db, chat_id, message_id, user, row):
+        from . import bot_qr
+        first = (user.get("first_name") if user else "") or "there"
+        name = esc(first)
+        back = inline([[_btn("⬅️ Back", f"mo:{row['id']}"), _btn("🏠 Main Menu", "m:main")]])
+        if row["protocol"] not in XRAY_PROTOCOLS:
+            self._show_monitor_account(db, chat_id, message_id, user, row)
+            return
+        info = self._xray_screen_info(db, row["protocol"], row["username"])
+        link = info.get("link") or "—"
+        if not link or link == "—":
+            self._show(chat_id, message_id,
+                       f"💙 I couldn't build the link for the QR code, {name} 😢 Please try again in a moment 🤝",
+                       markup=back)
+            return
+        try:
+            png, _modules = bot_qr.make_qr_png(link)
+        except Exception as exc:
+            self._show(chat_id, message_id,
+                       f"💙 I couldn't make the QR code, {name}: {esc(str(exc))} 😢 Please try again 🤝",
+                       markup=back)
+            return
+        sender = getattr(self.api, "send_document", None)
+        if sender is None:
+            self._show(chat_id, message_id,
+                       f"💙 Sending images isn't available right now, {name} 😢 Please tap 📋 Copy Link instead 🤝",
+                       markup=back)
+            return
+        proto = PROTO_TITLE.get(row["protocol"], str(row["protocol"]).upper())
+        caption = (f"📷 QR Code for {row['username']} ({proto}), {esc(first)} ✨ "
+                   "Scan it in v2rayNG to import.")
+        try:
+            sender(chat_id, f"{row['username']}-{row['protocol']}-qr.png", png, caption=caption)
+        except Exception as exc:
+            self._show(chat_id, message_id,
+                       f"💙 I couldn't send the QR code, {name}: {esc(str(exc))} 😢 Please try again 🤝",
+                       markup=back)
+            return
+        self._show(chat_id, message_id,
+                   f"<b>📷 QR Code sent!</b>\n\nScan the image above, {name} ✨ "
+                   f"It imports <code>{esc(row['username'])}</code> ({esc(proto)}) into your app.",
+                   markup=inline([[_btn("⬅️ Back", f"mo:{row['id']}"), _btn("🏠 Main Menu", "m:main")]]))
+
+    def _report_change(self, db, user, log_action, row, what, log_detail=None):
+        """Log an account action and alert the owner (never with secrets)."""
+        from . import bot_store as bs
+        tg = int(user["tg_id"])
+        bs.log_activity(db, f"tg:{tg}", log_action, f"{row['protocol']}/{row['username']}",
+                        log_detail or what)
+        proto = PROTO_TITLE.get(row["protocol"], str(row["protocol"]).upper())
+        self._notify_admin(
+            "<b>🔔 Account change</b>\n\n"
+            f"👤 {esc(_user_label(user))} · <code>{tg}</code>\n"
+            f"📂 <code>{esc(row['username'])}</code> ({esc(proto)})\n\n"
+            f"{what}")
+
+    def _apply_ssh_password_change(self, db, user, row, new_password):
+        from . import account_limits as al
+        al.change_ssh_password(db, row["username"], new_password)
+        try:
+            al.disconnect_ssh_sessions(db, row["username"])
+        except Exception:
+            pass
+        self._report_change(
+            db, user, "bot.ssh_password_change", row,
+            "The user changed their SSH password 🔑 Connected devices were disconnected 📵 "
+            "No password is shown in logs or alerts.")
+
+    def _apply_device_change(self, db, user, row, new_limit):
+        from . import account_limits as al
+        old = int(row.get("device_limit") or 0)
+        new = int(new_limit)
+        al.edit_limits(db, "ssh", row["username"], device_limit=new)
+        self._report_change(
+            db, user, "bot.ssh_device_limit", row,
+            f"SSH device limit changed: {_device_word(old)} → {_device_word(new)} 📱",
+            log_detail=f"from={old} to={new}")
+
+    def _apply_turn(self, db, user, row, turn_on):
+        from . import account_limits as al
+        name = esc((user.get("first_name") if user else "") or "there")
+        protocol, username = row["protocol"], row["username"]
+        if not turn_on:
+            if protocol == "ssh":
+                res = al.turn_off_ssh(db, username)
+                ok = True
+                killed = int(res.get("sessions_disconnected") or 0)
+                note = (f"✅ Done, {name}! <code>{esc(username)}</code> is off now ⏸️ "
+                        f"{killed} connected session(s) were disconnected 📵")
+            else:
+                res = al.set_xray_account_enabled(db, protocol, username, False)
+                ok = bool(res.get("api_ok"))
+                note = (f"✅ Done, {name}! <code>{esc(username)}</code> is off now ⏸️ "
+                        "Tap ▶️ Turn On whenever you're ready 🔄" if ok else
+                        f"⚠️ I saved the change, {name}, but Xray did not confirm it yet 😢 "
+                        "Please try again in a moment 🤝")
+            self._set_marker(db, "user_off", row["id"], user["tg_id"])
+            self._clear_marker(db, "admin_off", row["id"])
+            what = ("The user turned this account off themselves ⏸️ Connected devices were disconnected 📵"
+                    if ok else "The user turned this account off; Xray did not confirm yet ⚠️")
+            self._report_change(db, user, "bot.account_off" if ok else "bot.account_off_unconfirmed",
+                                row, what, log_detail=f"on=False confirmed={ok}")
+            return ok, note
+        if protocol == "ssh":
+            res = al.turn_on_ssh(db, username)
+            ok = bool(res.get("on"))
+            if ok:
+                note = f"✅ Welcome back, {name}! <code>{esc(username)}</code> is on again ▶️"
+            else:
+                detail = res.get("detail") or "the account cannot be turned on right now"
+                note = f"⚠️ I couldn't turn it on, {name}: {esc(str(detail))} 😢"
+        else:
+            res = al.set_xray_account_enabled(db, protocol, username, True)
+            ok = bool(res.get("api_ok", True))
+            note = (f"✅ Welcome back, {name}! <code>{esc(username)}</code> is on again ▶️" if ok else
+                    f"⚠️ I saved the change, {name}, but Xray did not confirm it yet 😢 "
+                    "Please try again in a moment 🤝")
+        if ok:
+            self._clear_marker(db, "user_off", row["id"])
+            self._clear_marker(db, "admin_off", row["id"])
+        what = ("The user turned their account back on ▶️" if ok
+                else "The user tried to turn the account on, but it was not confirmed ⚠️")
+        self._report_change(db, user, "bot.account_on" if ok else "bot.account_on_failed",
+                            row, what, log_detail=f"on={ok}")
+        return ok, note
+
+    def _apply_disconnect(self, db, user, row):
+        """Disconnect all SSH sessions; claim success only when confirmed."""
+        from . import account_limits as al
+        name = esc((user.get("first_name") if user else "") or "there")
+        username = row["username"]
+        res = al.disconnect_ssh_sessions(db, username)
+        killed = int(res.get("disconnected") or 0)
+        snap = self._online_snapshot(db)
+        left = self._ssh_connected(db, row, snap) if snap is not None else None
+        self._report_change(db, user, "bot.disconnect_all", row,
+                            f"The user disconnected all devices 🔌 {killed} session(s) were closed.",
+                            log_detail=f"killed={killed} left={left}")
+        if left == 0:
+            if killed:
+                return True, (f"✅ All done, {name}! Every connected device on "
+                              f"<code>{esc(username)}</code> is disconnected 📵")
+            return True, (f"✅ All clear, {name}! There were no connected devices on "
+                          f"<code>{esc(username)}</code> 😊")
+        if left is None:
+            return False, (f"⚠️ I sent the disconnect to {killed} session(s), {name}, but I couldn't "
+                           "confirm it just now 🙏 Please check again in a moment.")
+        return False, (f"⚠️ {left} device(s) are still connected to <code>{esc(username)}</code>, {name}. "
+                       "Please try again in a moment 🙏")
+
+    def _apply_xray_reset(self, db, user, row):
+        res = _reset_xray_credential(db, row["protocol"], row["username"])
+        word = "password" if row["protocol"] == "trojan" else "ID"
+        self._report_change(
+            db, user, "bot.xray_reset", row,
+            f"The user reset their {PROTO_TITLE.get(row['protocol'], row['protocol'])} {word} ♻️ "
+            f"No {word} or link is shown in logs or alerts.")
+        return res
+
+    def _show_devices_menu(self, db, chat_id, message_id, user, row, note=None):
+        first = (user.get("first_name") if user else "") or "there"
+        self._show(chat_id, message_id,
+                   ssh_devices_text(first, row.get("device_limit") or 0, note=note),
+                   markup=ssh_devices_markup(row["id"]))
+
+    def _show_devices_confirm(self, chat_id, message_id, user, row, new_limit):
+        first = (user.get("first_name") if user else "") or "there"
+        self._show(chat_id, message_id,
+                   ssh_devices_confirm_text(first, row.get("device_limit") or 0, new_limit),
+                   markup=ssh_devices_confirm_markup(row["id"], new_limit))
+
+    def _handle_monitor_password_text(self, db, chat_id, message_id, user, st, text):
+        is_owner = self._is_owner(user["tg_id"])
+        if not self._can_create(user, is_owner):
+            self._save_state(db, chat_id, None)
+            self._route_home(db, chat_id, message_id, user, is_owner)
+            return
+        first = (user.get("first_name") or "") or "there"
+        name = esc(first)
+        row = self._owned_account(db, user, st.get("account_id"), include_terminal=is_owner)
+        if not row:
+            self._save_state(db, chat_id, None)
+            self._monitor_refused(chat_id, message_id, user)
+            return
+        if row.get("protocol") != "ssh":
+            self._save_state(db, chat_id, None)
+            self._show_monitor_account(db, chat_id, message_id, user, row)
+            return
+        clean, err = validate_field("ssh", "password", text)
+        if err or not clean:
+            self._show(chat_id, message_id,
+                       "<b>💙 Oops — let's try that again</b>\n\n"
+                       f"{esc(err or 'Please type a password of 3 to 12 characters, with no colon or newline.')} "
+                       f"{name}, or tap 🎲 Auto and I'll make one for you 😊",
+                       markup=ssh_new_password_markup(row["id"]))
+            return
+        try:
+            self._apply_ssh_password_change(db, user, row, clean)
+        except Exception as exc:
+            self._save_state(db, chat_id, None)
+            self._show(chat_id, message_id,
+                       f"💙 I couldn't change the password right now, {name}: {esc(str(exc))} 😢 "
+                       "Your old password still works 🤝",
+                       markup=inline([[_btn("⬅️ Back", f"mo:{row['id']}"), _btn("🏠 Main Menu", "m:main")]]))
+            return
+        self._save_state(db, chat_id, None)
+        fresh = self._admin_account_row(db, row["id"]) or row
+        self._show_monitor_account(db, chat_id, message_id, user, fresh,
+                                   note=f"✅ Password changed, {name}! Here are your new details ✨")
+
+    def _handle_monitor_devices_text(self, db, chat_id, message_id, user, st, text):
+        is_owner = self._is_owner(user["tg_id"])
+        if not self._can_create(user, is_owner):
+            self._save_state(db, chat_id, None)
+            self._route_home(db, chat_id, message_id, user, is_owner)
+            return
+        row = self._owned_account(db, user, st.get("account_id"), include_terminal=is_owner)
+        if not row:
+            self._save_state(db, chat_id, None)
+            self._monitor_refused(chat_id, message_id, user)
+            return
+        if row.get("protocol") != "ssh":
+            self._save_state(db, chat_id, None)
+            self._show_monitor_account(db, chat_id, message_id, user, row)
+            return
+        first = (user.get("first_name") or "") or "there"
+        name = esc(first)
+        devices = _parse_devices_answer(text)
+        if devices is None or devices > 1000:
+            self._show(chat_id, message_id,
+                       "<b>💙 Oops — let's try that again</b>\n\n"
+                       f"{name}, please type a whole number of devices above 0 — for example: 4 🔢 "
+                       "Or tap ❌ Keep Current to leave it as it is 😊",
+                       markup=ssh_devices_other_markup(row["id"]))
+            return
+        self._save_state(db, chat_id, None)
+        if int(devices) == int(row.get("device_limit") or 0):
+            self._show_devices_menu(db, chat_id, message_id, user, row,
+                                    note=f"You already allow {_device_word(devices)}, {name} 😊 Pick a different number.")
+            return
+        self._show_devices_confirm(chat_id, message_id, user, row, devices)
+
+    def _handle_monitor_callback(self, db, chat_id, message_id, user, is_owner, data):
+        from . import bot_store as bs
+        if not (is_owner or (user.get("status") == "approved")):
+            self._route_home(db, chat_id, message_id, user, is_owner)
+            return
+        first = (user.get("first_name") or "").strip() or "there"
+        name = esc(first)
+        if data == "mon":
+            self._show_monitor_home(chat_id, message_id, user)
+            return
+        if data in ("mon:ssh", "mon:xr"):
+            self._show_monitor_list(db, chat_id, message_id, user,
+                                    "ssh" if data == "mon:ssh" else "xray")
+            return
+        if not data.startswith("mo:"):
+            self._show_monitor_home(chat_id, message_id, user)
+            return
+        rest = data[3:]
+        if rest.isdigit():
+            row = self._owned_account(db, user, rest, include_terminal=is_owner)
+            if not row:
+                self._monitor_refused(chat_id, message_id, user)
+                return
+            self._show_monitor_account(db, chat_id, message_id, user, row)
+            return
+        parts = rest.split(":")
+        action = parts[0] if parts else ""
+        raw_id = parts[1] if len(parts) > 1 else ""
+        arg = parts[2] if len(parts) > 2 else None
+        row = self._owned_account(db, user, raw_id, include_terminal=is_owner)
+        if not row:
+            self._monitor_refused(chat_id, message_id, user)
+            return
+        aid = int(row["id"])
+        protocol = row["protocol"]
+        username = row["username"]
+        back_markup = inline([[_btn("⬅️ Back", f"mo:{aid}"), _btn("🏠 Main Menu", "m:main")]])
+        # Keep Current / Refresh / unknown: never changes anything.
+        if action in ("pwk", "r"):
+            self._show_monitor_account(db, chat_id, message_id, user,
+                                       self._admin_account_row(db, aid) or row)
+            return
+        if action == "pw":
+            if protocol != "ssh":
+                self._show_monitor_account(db, chat_id, message_id, user, row)
+                return
+            self._show(chat_id, message_id, ssh_password_confirm_text(first),
+                       markup=ssh_password_confirm_markup(aid))
+            return
+        if action == "pwy":
+            if protocol != "ssh":
+                self._show_monitor_account(db, chat_id, message_id, user, row)
+                return
+            self._save_state(db, chat_id, {"flow": "mon_password", "account_id": aid})
+            self._show(chat_id, message_id, ssh_new_password_text(first),
+                       markup=ssh_new_password_markup(aid))
+            return
+        if action == "pwa":
+            if protocol != "ssh":
+                self._show_monitor_account(db, chat_id, message_id, user, row)
+                return
+            self._save_state(db, chat_id, None)
+            try:
+                self._apply_ssh_password_change(db, user, row, _generate_ssh_password())
+            except Exception as exc:
+                self._show(chat_id, message_id,
+                           f"💙 I couldn't change the password right now, {name}: {esc(str(exc))} 😢 "
+                           "Your old password still works 🤝", markup=back_markup)
+                return
+            fresh = self._admin_account_row(db, aid) or row
+            self._show_monitor_account(db, chat_id, message_id, user, fresh,
+                                       note=f"✅ New password set, {name}! Here are your new details ✨")
+            return
+        if action == "dev":
+            if protocol != "ssh":
+                self._show_monitor_account(db, chat_id, message_id, user, row)
+                return
+            self._show_devices_menu(db, chat_id, message_id, user, row)
+            return
+        if action == "devs":
+            if protocol != "ssh":
+                self._show_monitor_account(db, chat_id, message_id, user, row)
+                return
+            try:
+                new_limit = int(arg)
+            except (TypeError, ValueError):
+                self._show_devices_menu(db, chat_id, message_id, user, row)
+                return
+            if new_limit == int(row.get("device_limit") or 0):
+                self._show_devices_menu(
+                    db, chat_id, message_id, user, row,
+                    note=f"You already allow {_device_word(new_limit)}, {name} 😊 Pick a different number.")
+                return
+            self._show_devices_confirm(chat_id, message_id, user, row, new_limit)
+            return
+        if action == "devo":
+            if protocol != "ssh":
+                self._show_monitor_account(db, chat_id, message_id, user, row)
+                return
+            self._save_state(db, chat_id, {"flow": "mon_devices", "account_id": aid})
+            self._show(chat_id, message_id,
+                       ssh_devices_other_text(first, row.get("device_limit") or 0),
+                       markup=inline([[_btn("❌ Keep Current", f"mo:pwk:{aid}"),
+                                      _btn("🏠 Main Menu", "m:main")]]))
+            return
+        if action == "devy":
+            if protocol != "ssh":
+                self._show_monitor_account(db, chat_id, message_id, user, row)
+                return
+            try:
+                new_limit = int(arg)
+            except (TypeError, ValueError):
+                self._show_devices_menu(db, chat_id, message_id, user, row)
+                return
+            try:
+                self._apply_device_change(db, user, row, new_limit)
+            except Exception as exc:
+                self._show(chat_id, message_id,
+                           f"💙 I couldn't change the device limit, {name}: {esc(str(exc))} 😢 Please try again 🤝",
+                           markup=back_markup)
+                return
+            fresh = self._admin_account_row(db, aid) or row
+            self._show_monitor_account(
+                db, chat_id, message_id, user, fresh,
+                note=f"✅ Done, {name}! This account now allows {_device_word(new_limit)} 📱")
+            return
+        if action in ("off", "on"):
+            if (row.get("status") or "").lower() == "suspended" and not self._account_lock_reason(db, row, user):
+                self._show(chat_id, message_id, turn_on_confirm_text(username, first),
+                           markup=turn_on_confirm_markup(aid))
+                return
+            if action == "off":
+                if protocol == "ssh":
+                    self._show(chat_id, message_id, ssh_turn_off_confirm_text(username, first),
+                               markup=ssh_turn_off_confirm_markup(aid))
+                else:
+                    text = (f"<b>⚠️ Are you sure, {name}?</b>\n\n"
+                            f"Turn off <code>{esc(username)}</code>? ⏸️\n"
+                            "Your account, data and days stay safe ✅\n"
+                            "You can turn it back on any time 🔄")
+                    self._show(chat_id, message_id, text, markup=ssh_turn_off_confirm_markup(aid))
+                return
+            self._show_monitor_account(db, chat_id, message_id, user, row)
+            return
+        if action in ("offy", "ony"):
+            turn_on = action == "ony"
+            if turn_on and self._account_lock_reason(db, row, user):
+                self._show_monitor_account(db, chat_id, message_id, user, row)
+                return
+            try:
+                _ok, note = self._apply_turn(db, user, row, turn_on)
+            except Exception as exc:
+                self._show(chat_id, message_id,
+                           f"💙 I couldn't change this account right now, {name}: {esc(str(exc))} 😢 Please try again 🤝",
+                           markup=back_markup)
+                return
+            fresh = self._admin_account_row(db, aid) or row
+            self._show_monitor_account(db, chat_id, message_id, user, fresh, note=note)
+            return
+        if action in ("dis", "disy"):
+            if protocol != "ssh":
+                self._show_monitor_account(db, chat_id, message_id, user, row)
+                return
+            if action == "dis":
+                self._show(chat_id, message_id, disconnect_confirm_text(username, first),
+                           markup=disconnect_confirm_markup(aid))
+                return
+            try:
+                _ok, note = self._apply_disconnect(db, user, row)
+            except Exception as exc:
+                self._show(chat_id, message_id,
+                           f"💙 I couldn't disconnect the devices, {name}: {esc(str(exc))} 😢 Please try again 🤝",
+                           markup=back_markup)
+                return
+            fresh = self._admin_account_row(db, aid) or row
+            self._show_monitor_account(db, chat_id, message_id, user, fresh, note=note)
+            return
+        if action == "cp":
+            self._show_monitor_copy(db, chat_id, message_id, user, row)
+            return
+        if action == "qr":
+            self._send_account_qr(db, chat_id, message_id, user, row)
+            return
+        if action == "rst":
+            if protocol not in XRAY_PROTOCOLS:
+                self._show_monitor_account(db, chat_id, message_id, user, row)
+                return
+            self._show(chat_id, message_id, xray_reset_confirm_text(first, protocol),
+                       markup=xray_reset_confirm_markup(aid))
+            return
+        if action == "rsty":
+            if protocol not in XRAY_PROTOCOLS:
+                self._show_monitor_account(db, chat_id, message_id, user, row)
+                return
+            try:
+                self._apply_xray_reset(db, user, row)
+            except Exception as exc:
+                self._show(chat_id, message_id,
+                           f"💙 I couldn't reset it right now, {name}: {esc(str(exc))} 😢 "
+                           "Your current details still work 🤝", markup=back_markup)
+                return
+            fresh = self._admin_account_row(db, aid) or row
+            word = "password" if protocol == "trojan" else "ID"
+            self._show_monitor_account(
+                db, chat_id, message_id, user, fresh,
+                note=f"✅ New {word} and link are ready, {name}! The old ones stopped working 🚫 "
+                     "Import the new link to reconnect ✨")
+            return
+        self._show_monitor_account(db, chat_id, message_id, user, row)
+
+    # -- Can't Connect? checks ----------------------------------------------
+    def _show_cant_connect_list(self, db, chat_id, message_id, user):
+        first = (user.get("first_name") if user else "") or "there"
+        name = esc(first)
+        include_terminal = self._is_owner(user["tg_id"])
+        accts = self._visible_accounts(db, user, include_terminal=include_terminal)
+        if not accts:
+            self._show(chat_id, message_id,
+                       "<b>🩺 Can't Connect?</b>\n\n"
+                       f"You don't have any accounts to check yet, {name} 🌱 "
+                       "Tap ➕ Create Account and let's make one 😊",
+                       markup=inline([[_btn("➕ Create Account", "db"), _btn("⬅️ Back", "up")],
+                                      [_btn("🏠 Main Menu", "m:main")]]))
+            return
+        lines = [cant_connect_intro_text(first), ""]
+        btns = []
+        for a in accts:
+            dot = self._monitor_dot(db, a, user)
+            proto = PROTO_TITLE.get(a["protocol"], str(a["protocol"]).upper())
+            lines.append(f"{dot} <code>{esc(a['username'])}</code> · {esc(proto)}")
+            btns.append(_btn(f"{dot} {a['username']} · {proto}", f"hc:{a['id']}"))
+        btns += [_btn("⬅️ Back", "up"), _btn("🏠 Main Menu", "m:main")]
+        rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+        self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
+
+    def _connect_checks(self, db, row, user):
+        """Real checks for one account; returns (lines, flags). No secrets."""
+        lines = []
+        flags = {}
+        server_ok = self._server_online()
+        flags["server"] = server_ok
+        lines.append("✅ Server is online" if server_ok else "⚠️ Server is offline")
+        reason = self._account_lock_reason(db, row, user)
+        flags["reason"] = reason
+        status = (row.get("status") or "active").lower()
+        if reason == "expired":
+            lines.append("⚠️ Account has expired")
+            flags["active"] = False
+        elif reason == "out_of_data":
+            lines.append("⚠️ Account has run out of data")
+            flags["active"] = False
+        elif reason or status == "suspended":
+            lines.append("⏸️ Account is turned off")
+            flags["active"] = False
+        else:
+            lines.append("✅ Account is active")
+            flags["active"] = True
+        quota = int(row.get("quota_bytes") or 0)
+        used = int(row.get("used_bytes") or 0)
+        if quota > 0:
+            left = max(0, quota - used)
+            if left > 0:
+                lines.append(f"✅ {_fmt_bytes(left)} data left")
+                flags["data_ok"] = True
+            else:
+                lines.append("⚠️ No data left")
+                flags["data_ok"] = False
+        else:
+            lines.append("✅ Unlimited data")
+            flags["data_ok"] = True
+        _exp, days_left = _days_left(row.get("expires_at"))
+        if flags["active"] and days_left <= 3:
+            lines.append(f"⚠️ Expires in {_fmt_days(days_left)}")
+            flags["expiring"] = True
+        flags["device_limit_reached"] = False
+        flags["devices_known"] = False
+        if row["protocol"] == "ssh":
+            limit = int(row.get("device_limit") or 0)
+            connected = self._ssh_connected(db, row)
+            if connected is not None:
+                flags["devices_known"] = True
+                flags["connected"] = connected
+                if limit > 0 and connected >= limit:
+                    lines.append(f"⚠️ Device limit reached ({connected} of {limit})")
+                    flags["device_limit_reached"] = True
+                elif limit > 0:
+                    lines.append(f"✅ Devices: {connected} of {limit} used")
+                else:
+                    lines.append(f"✅ Devices: {connected} connected · Unlimited")
+        return lines, flags
+
+    def _connect_tip(self, flags):
+        if flags.get("device_limit_reached"):
+            return "💡 Disconnect a device, then try again 😊"
+        if not flags.get("server"):
+            return "💡 The server is having a moment — please try again soon 🙏"
+        if flags.get("reason") == "expired":
+            return "💡 Request a renewal and DEIZZEN will help you get back online 🔄"
+        if flags.get("reason") == "out_of_data":
+            return "💡 Request a top-up to add more data ✨"
+        if flags.get("reason") == "admin_off":
+            return "💡 Contact DEIZZEN and we'll help you get back online 🤝"
+        if not flags.get("active"):
+            return "💡 Tap 🔄 Request Renewal or contact DEIZZEN 🤝"
+        if flags.get("expiring"):
+            return "💡 Your account expires soon — renew it to stay connected 🔄"
+        return "💡 Re-import your details or try another network. If it still fails, report it to DEIZZEN 📨"
+
+    def _show_connect_check(self, db, chat_id, message_id, user, row, note=None):
+        first = (user.get("first_name") if user else "") or "there"
+        name = esc(first)
+        lines, flags = self._connect_checks(db, row, user)
+        parts = [f"<b>🩺 Let's sort this out, {name} 🤝</b>"]
+        if note:
+            parts.append(note)
+        parts.append("\n".join(lines))
+        parts.append(self._connect_tip(flags))
+        report = _btn("📨 Report to DEIZZEN", f"hc:rep:{row['id']}")
+        if row["protocol"] == "ssh":
+            rows = [[_btn("🔌 Disconnect All", f"hc:dis:{row['id']}"), report],
+                    [_btn("⬅️ Back", "hc")]]
+        else:
+            rows = [[report, _btn("⬅️ Back", "hc")]]
+        self._show(chat_id, message_id, "\n\n".join(parts), markup=inline(rows))
+
+    def _report_cant_connect(self, db, chat_id, message_id, user, row):
+        from . import bot_store as bs
+        tg = int(user["tg_id"])
+        name = esc((user.get("first_name") or "") or "there")
+        back = inline([[_btn("⬅️ Back", f"hc:{row['id']}"), _btn("🏠 Main Menu", "m:main")]])
+        today = datetime.now(_tz(self._tz_name())).date().isoformat()
+        key = f"hc_report:{row['id']}"
+        if bs.get_setting(db, key, "") == today:
+            self._show(chat_id, message_id,
+                       "<b>📨 Already reported today</b>\n\n"
+                       f"You already reported <code>{esc(row['username'])}</code> today, {name} 😊 "
+                       "DEIZZEN has your report and will check it soon 🙏", markup=back)
+            return
+        lines, _flags = self._connect_checks(db, row, user)
+        proto = PROTO_TITLE.get(row["protocol"], str(row["protocol"]).upper())
+        now_local = datetime.now(_tz(self._tz_name())).strftime("%d %b %Y, %H:%M")
+        report = ("<b>🩺 Can't Connect report</b>\n\n"
+                  f"👤 From: {esc(_user_label(user))} · <code>{tg}</code>\n"
+                  f"📂 Account: <code>{esc(row['username'])}</code> ({esc(proto)})\n"
+                  f"🕒 {esc(now_local)}\n\n" + "\n".join(lines))
+        delivered = True
+        try:
+            self._send(int(self.admin_id), report,
+                       markup=inline([[_btn("🛡️ Admin Panel", "ap")]]))
+        except Exception:
+            delivered = False
+        if not delivered:
+            self._show(chat_id, message_id,
+                       f"💙 I couldn't send your report right now, {name} 😢 Please try again in a moment 🙏",
+                       markup=back)
+            return
+        bs.set_setting(db, key, today)
+        bs.log_activity(db, f"tg:{tg}", "bot.connect_report", f"{row['protocol']}/{row['username']}")
+        self._show(chat_id, message_id,
+                   "<b>✅ Report sent</b>\n\n"
+                   f"Thank you, {name}! 🤝 DEIZZEN has your check results for "
+                   f"<code>{esc(row['username'])}</code> and will help you soon ✨", markup=back)
+
+    def _handle_cant_connect_callback(self, db, chat_id, message_id, user, is_owner, data):
+        if not (is_owner or (user.get("status") == "approved")):
+            self._route_home(db, chat_id, message_id, user, is_owner)
+            return
+        parts = str(data).split(":")
+        if len(parts) == 2 and parts[1].isdigit():
+            row = self._owned_account(db, user, parts[1], include_terminal=is_owner)
+            if not row:
+                self._monitor_refused(chat_id, message_id, user)
+                return
+            self._show_connect_check(db, chat_id, message_id, user, row)
+            return
+        if len(parts) != 3:
+            self._show_cant_connect_list(db, chat_id, message_id, user)
+            return
+        action, raw_id = parts[1], parts[2]
+        row = self._owned_account(db, user, raw_id, include_terminal=is_owner)
+        if not row:
+            self._monitor_refused(chat_id, message_id, user)
+            return
+        first = (user.get("first_name") or "") or "there"
+        if action == "dis":
+            if row["protocol"] != "ssh":
+                self._show_connect_check(db, chat_id, message_id, user, row)
+                return
+            self._show(chat_id, message_id, disconnect_confirm_text(row["username"], first),
+                       markup=disconnect_confirm_markup(row["id"], yes_cb=f"hc:dsy:{row['id']}",
+                                                        keep_cb=f"hc:{row['id']}"))
+            return
+        if action == "dsy":
+            if row["protocol"] != "ssh":
+                self._show_connect_check(db, chat_id, message_id, user, row)
+                return
+            try:
+                _ok, msg = self._apply_disconnect(db, user, row)
+            except Exception as exc:
+                msg = f"💙 I couldn't disconnect the devices right now: {esc(str(exc))} 😢 Please try again 🤝"
+            fresh = self._admin_account_row(db, row["id"]) or row
+            self._show_connect_check(db, chat_id, message_id, user, fresh, note=msg)
+            return
+        if action == "rep":
+            self._report_cant_connect(db, chat_id, message_id, user, row)
+            return
+        self._show_connect_check(db, chat_id, message_id, user, row)
+
+    # -- Usage history (recorded samples only) ------------------------------
+    def _usage_bounds(self):
+        tz = _tz(self._tz_name())
+        now_local = datetime.now(tz)
+        now_utc = datetime.now(timezone.utc)
+
+        def to_utc(dt_local):
+            return dt_local.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        midnight = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+        week_start = midnight - timedelta(days=midnight.weekday())
+        month_start = midnight.replace(day=1)
+        return {"now": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "today": to_utc(midnight), "week": to_utc(week_start),
+                "month": to_utc(month_start)}
+
+    def _usage_history(self, db, row):
+        bounds = self._usage_bounds()
+        if row["protocol"] == "ssh":
+            sql = ("SELECT ts, (uplink_bytes + downlink_bytes) AS total "
+                   "FROM usage_samples WHERE account_id=?")
+            params = (int(row["id"]),)
+        else:
+            email = f"{row['username']}@{row['protocol']}"
+            sql = ("SELECT ts, total FROM ("
+                   "SELECT ts, (uplink_bytes + downlink_bytes) AS total FROM usage_samples WHERE account_id=? "
+                   "UNION ALL SELECT ts, (uplink_bytes + downlink_bytes) AS total FROM protocol_usage_samples WHERE email=?)")
+            params = (int(row["id"]), email)
+        totals = {}
+        for key in ("today", "week", "month"):
+            totals[key] = int(db.conn.execute(
+                f"SELECT COALESCE(SUM(total),0) FROM ({sql}) WHERE ts >= ? AND ts <= ?",
+                params + (bounds[key], bounds["now"])).fetchone()[0] or 0)
+        first, count = db.conn.execute(
+            f"SELECT MIN(ts), COUNT(*) FROM ({sql})", params).fetchone()
+        return {"today": totals["today"], "week": totals["week"], "month": totals["month"],
+                "began": first, "count": int(count or 0)}
+
+    def _show_usage_list(self, db, chat_id, message_id, user):
+        first = (user.get("first_name") if user else "") or "there"
+        name = esc(first)
+        include_terminal = self._is_owner(user["tg_id"])
+        accts = self._visible_accounts(db, user, include_terminal=include_terminal)
+        if not accts:
+            self._show(chat_id, message_id,
+                       "<b>📈 Usage History</b>\n\n"
+                       f"You don't have any accounts yet, {name} 🌱 "
+                       "Tap ➕ Create Account and let's make one 😊",
+                       markup=inline([[_btn("➕ Create Account", "db"), _btn("⬅️ Back", "up")],
+                                      [_btn("🏠 Main Menu", "m:main")]]))
+            return
+        lines = [usage_history_intro_text(first), ""]
+        btns = []
+        for a in accts:
+            proto = PROTO_TITLE.get(a["protocol"], str(a["protocol"]).upper())
+            lines.append(f"📈 <code>{esc(a['username'])}</code> · {esc(proto)}")
+            btns.append(_btn(f"📈 {a['username']} · {proto}", f"uh:{a['id']}"))
+        btns += [_btn("⬅️ Back", "up"), _btn("🏠 Main Menu", "m:main")]
+        rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+        self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
+
+    def _show_usage_account(self, db, chat_id, message_id, user, row):
+        first = (user.get("first_name") if user else "") or "there"
+        name = esc(first)
+        proto = PROTO_TITLE.get(row["protocol"], str(row["protocol"]).upper())
+        try:
+            hist = self._usage_history(db, row)
+        except Exception as exc:
+            self._show(chat_id, message_id,
+                       f"💙 I couldn't read the recorded usage right now, {name}: {esc(str(exc))} 😢 Please try again 🤝",
+                       markup=inline([[_btn("🔄 Refresh", f"uh:{row['id']}"), _btn("⬅️ Back", "uh")],
+                                      [_btn("🏠 Main Menu", "m:main")]]))
+            return
+        lines = [f"<b>📈 Usage History · {esc(row['username'])}</b>", ""]
+        if hist["count"] == 0:
+            lines += [f"No usage has been recorded for <code>{esc(row['username'])}</code> yet 🌱", "",
+                      "🕒 Recording began: <code>not yet</code> — it starts with the first recorded traffic sample 😊", "",
+                      "Only samples the server has recorded are shown 😊"]
+        else:
+            began = _fmt_local_datetime(hist["began"], self._tz_name())
+            lines += [f"Here is the recorded usage for <code>{esc(row['username'])}</code> ({esc(proto)}) 📊", "",
+                      f"📅 Today: <code>{_fmt_bytes(hist['today'])}</code>",
+                      f"🗓️ This week: <code>{_fmt_bytes(hist['week'])}</code>",
+                      f"📆 This month: <code>{_fmt_bytes(hist['month'])}</code>", "",
+                      f"🕒 Recording began: <code>{esc(began)}</code> ({esc(self._tz_name())})", "",
+                      "Only samples the server has recorded are shown 😊"]
+        self._show(chat_id, message_id, "\n".join(lines),
+                   markup=inline([[_btn("🔄 Refresh", f"uh:{row['id']}"), _btn("⬅️ Back", "uh")],
+                                  [_btn("🏠 Main Menu", "m:main")]]))
+
+    def _handle_usage_callback(self, db, chat_id, message_id, user, is_owner, data):
+        if not (is_owner or (user.get("status") == "approved")):
+            self._route_home(db, chat_id, message_id, user, is_owner)
+            return
+        raw = str(data).split(":", 1)[1] if ":" in str(data) else ""
+        if not raw.isdigit():
+            self._show_usage_list(db, chat_id, message_id, user)
+            return
+        row = self._owned_account(db, user, raw, include_terminal=is_owner)
+        if not row:
+            self._monitor_refused(chat_id, message_id, user)
+            return
+        self._show_usage_account(db, chat_id, message_id, user, row)
+
+    # -- Alert settings -----------------------------------------------------
+    def _show_alert_settings(self, db, chat_id, message_id, user):
+        prefs = alerts_prefs(db, user["tg_id"])
+        self._show(chat_id, message_id,
+                   alert_settings_text(prefs, user.get("first_name")),
+                   markup=alert_settings_markup(prefs))
+
+    def _handle_alert_callback(self, db, chat_id, message_id, user, is_owner, data):
+        from . import bot_store as bs
+        if not (is_owner or (user.get("status") == "approved")):
+            self._route_home(db, chat_id, message_id, user, is_owner)
+            return
+        raw = str(data).split(":", 1)[1] if ":" in str(data) else ""
+        key = {"exp": "expiry", "dat": "data", "ann": "ann"}.get(raw, raw)
+        prefs = alerts_prefs(db, user["tg_id"])
+        if key in prefs:
+            prefs = alerts_set(db, user["tg_id"], key, not prefs[key])
+            bs.log_activity(db, f"tg:{user['tg_id']}", "bot.alert_setting", key,
+                            "on" if prefs[key] else "off")
+        self._show_alert_settings(db, chat_id, message_id, user)
+
     # -- Admin: users / accounts / plans / server (Phase 4) ----------------
     def _admin_back_rows(self):
         return [[_btn("⬅️ Back", "ap"), _btn("🏠 Main Menu", "m:main")]]
@@ -2997,6 +4565,8 @@ class Bot:
                 else:
                     al.set_xray_account_enabled(db, a["protocol"], a["username"], False)
                 paused.append(a["id"])
+                bs.set_setting(db, f"admin_off:{a['id']}", "1")
+                bs.set_setting(db, f"user_off:{a['id']}", "")
             except Exception as exc:
                 print(f"telegram pause account error: {exc!r}", file=sys.stderr, flush=True)
         bs.set_setting(db, f"paused_accounts:{int(tg_id)}", json.dumps(paused))
@@ -3024,6 +4594,8 @@ class Bot:
                         al.set_xray_account_enabled(db, a["protocol"], a["username"], True)
             except Exception as exc:
                 print(f"telegram resume account error: {exc!r}", file=sys.stderr, flush=True)
+            bs.set_setting(db, f"admin_off:{aid}", "")
+            bs.set_setting(db, f"user_off:{aid}", "")
         bs.set_setting(db, f"paused_accounts:{int(tg_id)}", "[]")
 
     def _handle_admin_users(self, db, chat_id, message_id, admin, data):
@@ -3330,11 +4902,15 @@ class Bot:
                     al.turn_on_ssh(db, username)
                 else:
                     al.set_xray_account_enabled(db, protocol, username, True)
+                self._clear_marker(db, "user_off", row["id"])
+                self._clear_marker(db, "admin_off", row["id"])
             elif action == "off":
                 if protocol == "ssh":
                     al.turn_off_ssh(db, username)
                 else:
                     al.set_xray_account_enabled(db, protocol, username, False)
+                self._set_marker(db, "admin_off", row["id"], "1")
+                self._clear_marker(db, "user_off", row["id"])
             elif action == "ren":
                 al.adjust_expiry(db, protocol, username, 30)
             elif action == "add":
@@ -3348,6 +4924,8 @@ class Bot:
                 else:
                     from . import xray_accounts as xray
                     xray.delete_xray_account(db, protocol, username)
+                self._clear_marker(db, "user_off", row["id"])
+                self._clear_marker(db, "admin_off", row["id"])
             else:
                 return
         except Exception as exc:
@@ -3785,8 +5363,9 @@ class Bot:
                 tg = a["owner_id"]
                 if not tg or str(tg) == self.admin_id:
                     continue
+                prefs = alerts_prefs(db, tg)
                 pending = []
-                if a.get("expires_at"):
+                if prefs.get("expiry", True) and a.get("expires_at"):
                     try:
                         exp = datetime.strptime(str(a["expires_at"])[:10], "%Y-%m-%d").date()
                         left = (exp - today).days
@@ -3798,11 +5377,11 @@ class Bot:
                         pass
                 quota = int(a.get("quota_bytes") or 0)
                 used = int(a.get("used_bytes") or 0)
-                if quota > 0 and used / quota >= 1:
+                if prefs.get("data", True) and quota > 0 and used / quota >= 1:
                     pending.append((f"data100:{a['id']}",
                                     f"📊 You've used 100% of your data on {a['username']}. "
                                     "Tap ➕ Renew / Top Up for a top-up ✨"))
-                elif quota > 0 and used / quota >= 0.8:
+                elif prefs.get("data", True) and quota > 0 and used / quota >= 0.8:
                     pending.append((f"data80:{a['id']}",
                                     f"📊 You've used 80% of your data on {a['username']}. "
                                     "Tap 📊 My Data & Days to check ✨"))
@@ -3826,8 +5405,9 @@ class Bot:
             users = [u for u in bs.list_users(db) if u.get("status") == "approved"]
         else:
             users = bs.list_users(db)
-        # Never broadcast to the owner themselves.
-        return [u for u in users if str(u["tg_id"]) != self.admin_id]
+        # Never broadcast to the owner themselves; honour Announcements switches.
+        return [u for u in users if str(u["tg_id"]) != self.admin_id
+                and alerts_prefs(db, u["tg_id"]).get("ann", True)]
 
     def _handle_broadcast(self, db, chat_id, message_id, admin, data):
         from . import bot_store as bs

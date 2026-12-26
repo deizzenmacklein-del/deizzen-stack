@@ -69,14 +69,35 @@ def _strip_ansi(text):
     return re.sub(r"\033\[[0-9;]*m", "", str(text))
 
 
+SSH_PAYLOAD_LABELS = ("Payload 1 (Reverse Proxy)", "Payload 2 (WebSocket)")
+
+
+def ssh_payloads(cfg=None):
+    """Return the two SSH payloads as (label, payload) pairs from live config.
+
+    Payload 1 (Reverse Proxy) uses the configured domain and the
+    [host_port] placeholder; Payload 2 (WebSocket) uses the configured
+    payload host (PAYLOAD_BUILTIN_HOST, or the domain when blank).
+    Shared by the terminal receipt and the Telegram bot so they match.
+    """
+    if cfg is None:
+        from . import state
+        cfg = state.load()
+    host = cfg.get("DOMAIN") or cfg.get("PUBLIC_IP") or "—"
+    builtin = cfg.get("PAYLOAD_BUILTIN_HOST") or host
+    payload_1 = f"CONNECT {host}:GET HTTP/1.1[crlf]Host: [host_port][crlf][crlf]"
+    payload_2 = f"GET / HTTP/1.1[crlf]Host: {builtin}[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]"
+    return list(zip(SSH_PAYLOAD_LABELS, (payload_1, payload_2)))
+
+
 def ssh_receipt_fields(info, cfg=None, quota_bytes=None):
     """Build the standard SSH account receipt fields from live config + account data.
 
     Nothing about the server is hardcoded here: host, IP, ports and the
-    payload's builtin host all come from stack.conf (DOMAIN, PUBLIC_IP,
-    SSH_WS_PORT, PAYLOAD_BUILTIN_HOST). Username, password, expiry and
-    quota come from the account record / DB. Quota is resolved by the
-    caller from accounts.quota_bytes (0 = Unlimited) when not passed.
+    payload host come from stack.conf (DOMAIN, PUBLIC_IP, SSH_WS_PORT,
+    PAYLOAD_BUILTIN_HOST). Username, password, expiry and quota come
+    from the account record / DB. Quota is resolved by the caller from
+    accounts.quota_bytes (0 = Unlimited) when not passed.
     """
     if cfg is None:
         from . import state
@@ -84,11 +105,8 @@ def ssh_receipt_fields(info, cfg=None, quota_bytes=None):
     host = cfg.get("DOMAIN") or cfg.get("PUBLIC_IP") or "—"
     ip = cfg.get("PUBLIC_IP") or host
     ws_port = cfg.get("SSH_WS_PORT") or "80"
-    builtin = cfg.get("PAYLOAD_BUILTIN_HOST") or host
     linux_user = info.get("linux_username") or info.get("username") or "—"
-    payload_1 = f"CONNECT {host}:GET HTTP/1.1[crlf]Host: {builtin}[crlf][crlf]"
-    payload_2 = f"GET / HTTP/1.1[crlf]Host: {builtin}[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]"
-    payload_lines = [payload_1, payload_2]
+    payload_lines = [value for _label, value in ssh_payloads(cfg)]
     if quota_bytes is None:
         quota_bytes = info.get("quota_bytes") or 0
     try:
@@ -117,12 +135,14 @@ def ssh_receipt_text(info, cfg=None, quota_bytes=None):
     """Plain-text (ANSI-free) version of the standard SSH receipt, for copy/print."""
     fields = ssh_receipt_fields(info, cfg=cfg, quota_bytes=quota_bytes)
     lines = ["✅ SSH ACCOUNT CREATED"]
+    labels = [label for label, _value in ssh_payloads(cfg)]
     for icon, key, value in fields:
         if key.startswith("Payload"):
             lines.append(f"{key} :")
             payloads = str(value).splitlines()
-            lines.append(f"Payload 1 : {payloads[0] if payloads else ''}")
-            lines.append(f"Payload 2 : {payloads[1] if len(payloads) > 1 else ''}")
+            for idx, payload_line in enumerate(payloads):
+                label = labels[idx] if idx < len(labels) else f"Payload {idx + 1}"
+                lines.append(f"{label} : {payload_line}")
         else:
             lines.append(f"{key} : {value}")
     lines.append("")
@@ -150,12 +170,14 @@ def ssh_receipt_lines(info, cfg=None, quota_bytes=None, width=None):
             out.append(ui.row(f"{color}{chunk}{ui.R}", width))
         return out
 
+    labels = [label for label, _value in ssh_payloads(cfg)]
     for icon, key, value in fields:
         if key.startswith("Payload"):
             lines.append(ui.row(f"{ui.H}{icon} {key} :{ui.R}", width))
             payloads = str(value).splitlines()
-            for idx, payload_line in enumerate(payloads, start=1):
-                lines.append(ui.row(f"{ui.H}Payload {idx} :{ui.R}", width))
+            for idx, payload_line in enumerate(payloads):
+                label = labels[idx] if idx < len(labels) else f"Payload {idx + 1}"
+                lines.append(ui.row(f"{ui.H}{label} :{ui.R}", width))
                 lines.extend(_wrap(payload_line, ui.C))
         else:
             lines.append(ui.kv(icon, key, str(value), width, max(12, len(key)), ui.V))

@@ -1604,13 +1604,14 @@ def _bot_clean_slate():
             db.conn.execute("DELETE FROM bot_topups")
         except Exception:
             pass
-        db.conn.execute("DELETE FROM bot_settings WHERE key='maintenance'")
+        db.conn.execute("DELETE FROM bot_settings WHERE key='maintenance' OR key LIKE 'user_off:%' "
+                        "OR key LIKE 'admin_off:%' OR key LIKE 'alerts:%' OR key LIKE 'hc_report:%'")
         db.conn.commit()
     finally:
         db.close()
 
 
-_EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2300-\u23FF\u2B00-\u2BFF]")
+_EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2300-\u23FF\u2B00-\u2BFF\u25A0-\u25FF\u20E3]")
 START_KEYBOARD = {
     "keyboard": [[{"text": "▶️ Start"}]],
     "resize_keyboard": True,
@@ -3218,11 +3219,15 @@ def test_telegram_bot_account_receipts_formatted_and_copy():
     assert html.startswith("<b>✅ SSH ACCOUNT CREATED</b>\n\n"), html
     assert "\n\n<b>👤 Username:</b> <code>john</code>\n<b>🔑 Password:</b> <code>123</code>\n\n" in html, html
     assert "<b>🌐 Host:</b> <code>" in html and "<b>📊 Data:</b> <code>5 GB</code>" in html, html
-    assert "<b>📋 Payload (copy into HTTP Custom)</b>" in html and "<b>Payload 1:</b> <code>" in html, html
+    assert "<b>📋 Payload (copy into HTTP Custom)</b>" in html, html
+    assert "<b>Payload 1 (Reverse Proxy):</b> <code>CONNECT " in html, html
+    assert "<b>Payload 2 (WebSocket):</b> <code>GET / HTTP/1.1" in html, html
     plain = tb._ssh_receipt(info, quota_bytes=5 * 1024 ** 3)
     assert plain.startswith("✅ SSH ACCOUNT CREATED\n\n"), plain
     assert "<b>" not in plain and "<code>" not in plain, plain
     assert "Username: john" in plain and "Password: 123" in plain, plain
+    assert "Payload 1 (Reverse Proxy): CONNECT " in plain, plain
+    assert "Payload 2 (WebSocket): GET / HTTP/1.1" in plain, plain
     assert plain.rstrip().endswith("✅ [SUCCESS] Operation completed."), plain
     cfg = {"DOMAIN": "example.com", "PUBLIC_IP": "203.0.113.9", "TLS_PORT": "443"}
     for proto in ("trojan", "vmess", "vless"):
@@ -3318,13 +3323,16 @@ def test_telegram_bot_bigger_user_panel_and_new_screens():
     rows = _last_rows(api)
     assert rows == [
         ["📂 My Accounts", "➕ Create Account"],
-        ["📊 My Data & Days", "🔄 Renew / Top Up"],
-        ["📲 Setup Guide", "🌐 Server Status"],
-        ["💬 Support", "💡 Tips & FAQ"],
+        ["📡 Monitor", "📊 My Data & Days"],
+        ["🔄 Renew / Top Up", "📲 Setup Guide"],
+        ["🌐 Server Status", "💬 Support"],
+        ["🩺 Can't Connect?", "📈 Usage History"],
+        ["🔔 Alert Settings", "💡 Tips & FAQ"],
         ["🔔 Notifications", "👤 My Profile"],
         ["⬅️ Back", "🏠 Start"],
     ], rows
-    assert _last_callbacks(api) == ["ma", "db", "md", "rt", "sg", "ss", "sp", "tf", "nt", "pf", "m:main", "w"], _last_callbacks(api)
+    assert _last_callbacks(api) == ["ma", "db", "mon", "md", "rt", "sg", "ss", "sp",
+                                   "hc", "uh", "as", "tf", "nt", "pf", "m:main", "w"], _last_callbacks(api)
     _assert_button_rules(api.markups()[-1], "bigger user panel")
     # My Data & Days: own account only, data and days shown.
     bot.handle(_bot_cb(7801, "md", first_name="Pia"))
@@ -3538,6 +3546,1189 @@ def test_telegram_bot_renew_topup_flow():
         xa.delete_xray_account(db, "vless", "tinaacct1")
         xa.delete_xray_account(db, "vless", "tinafree1")
         xa.delete_xray_account(db, "vless", "otheracct2")
+    finally:
+        db.close()
+
+
+def _db_ssh_account(db, username, tg_id=None, days=20, password="moon42", quota_gb=0,
+                    device_limit=0, used_bytes=0, status="active", expires_days=None):
+    """Insert a monitor-ready SSH account row (no system commands)."""
+    import base64
+    from datetime import datetime, timedelta, timezone
+    from stack import bot_store as bs
+    now = datetime.now(timezone.utc)
+    exp_days = days if expires_days is None else expires_days
+    expires = (now + timedelta(days=exp_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    created = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    db.conn.execute(
+        "INSERT INTO accounts (username, protocol, status, created_at, expires_at, "
+        "quota_bytes, used_bytes, device_limit) VALUES (?, 'ssh', ?, ?, ?, ?, ?, ?)",
+        (username, status, created, expires, int(quota_gb * 1024 ** 3), int(used_bytes),
+         int(device_limit)))
+    aid = db.conn.execute("SELECT id FROM accounts WHERE username=? AND protocol='ssh'",
+                          (username,)).fetchone()[0]
+    db.conn.execute("INSERT OR REPLACE INTO ssh_account_map (account_id, linux_username, uid, shell) "
+                    "VALUES (?, ?, 0, '/bin/bash')", (aid, username))
+    db.conn.execute("INSERT OR REPLACE INTO ssh_password_vault (account_id, password_b64, updated_at) "
+                    "VALUES (?, ?, ?)", (aid, base64.b64encode(password.encode()).decode(), created))
+    if tg_id is not None:
+        bs.set_owner(db, aid, tg_id)
+    db.conn.commit()
+    return aid
+
+
+def _bot_snap(devices=None, xray_emails=None, xray_available=True, ssh_available=True):
+    devices = devices or {}
+    return {"ssh": {"available": ssh_available},
+            "xray": {"available": xray_available, "emails": list(xray_emails or [])},
+            "ssh_devices_by_account": dict(devices),
+            "ssh_device_count": sum(devices.values()),
+            "ssh_usernames": list(devices.keys()), "ssh_account_count": len(devices)}
+
+
+def test_bot_qr_encoder_matrix_and_png():
+    # Pure-Python QR encoder (no package, no online service): the matrix
+    # matches the reference encoder for every mask (checked during dev);
+    # this digest locks the output for a real VLESS share link.
+    import hashlib
+    from stack import bot_qr
+    link = ("vless://43b8549c-6915-493d-8c1b-78adfa1b0900@node.example.com:443"
+            "?encryption=none&security=tls&sni=node.example.com&type=ws&host=node.example.com"
+            "&path=%2Fvless#johnvless-vless")
+    matrix = bot_qr.make_qr_matrix(link)
+    assert len(matrix) == 53 and all(len(r) == 53 for r in matrix)
+    flat = "".join("".join(str(v) for v in row) for row in matrix)
+    assert hashlib.sha256(flat.encode()).hexdigest() == \
+        "29cff4ead716a875307e291bfd60b0503d18450f9b6e32504477888253fc89b0"
+    for r0, c0 in ((0, 0), (0, 46), (46, 0)):
+        for i in range(7):
+            assert matrix[r0 + i][c0] == 1 and matrix[r0 + i][c0 + 6] == 1
+        assert matrix[r0 + 3][c0 + 3] == 1
+    png, modules = bot_qr.make_qr_png(link)
+    assert modules == 53 and png.startswith(b"\x89PNG\r\n\x1a\n")
+    assert b"IHDR" in png and b"IEND" in png
+    assert len(bot_qr.make_qr_matrix("HELLO")) == 21
+    assert len(bot_qr.make_qr_matrix("x" * 600)) > 53
+    try:
+        bot_qr.make_qr_matrix("x" * 700)
+        raise AssertionError("expected too-long error")
+    except ValueError as exc:
+        assert "too long" in str(exc)
+
+
+def test_telegram_bot_monitor_lists_screens_and_ownership():
+    # Monitor: SSH/Xray lists with dots, SSH and Xray account screens built
+    # from real data, locked screens by reason, and another user's account
+    # is refused on every new entry point.
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import xray_accounts as xa
+    from stack import telegram_bot as tb
+    _bot_clean_slate()
+    _approve_user(8101, "John", "john")
+    _approve_user(8102, "Other", "other")
+    _approve_user(8103, "New", "newbie")
+    db = DB()
+    try:
+        ssh_id = _db_ssh_account(db, "johnmon", 8101, days=30, password="moon42",
+                                 quota_gb=30, device_limit=2, used_bytes=12 * 1024 ** 3)
+        other_ssh = _db_ssh_account(db, "otherm", 8102, days=20)
+        xa.create_xray_account(db, "vless", "johnvless", days=20)
+        xa.create_xray_account(db, "trojan", "johntrojan", days=20)
+        xa.create_xray_account(db, "vmess", "otherv", days=20)
+        vless_id = db.conn.execute("SELECT id FROM accounts WHERE username='johnvless'").fetchone()[0]
+        trojan_id = db.conn.execute("SELECT id FROM accounts WHERE username='johntrojan'").fetchone()[0]
+        other_v = db.conn.execute("SELECT id FROM accounts WHERE username='otherv'").fetchone()[0]
+        from stack import bot_store as bs
+        bs.set_owner(db, vless_id, 8101)
+        bs.set_owner(db, trojan_id, 8101)
+        bs.set_owner(db, other_v, 8102)
+        db.conn.execute("UPDATE accounts SET quota_bytes=?, used_bytes=? WHERE id=?",
+                        (30 * 1024 ** 3, 6 * 1024 ** 3, vless_id))
+        db.conn.commit()
+    finally:
+        db.close()
+    cfg = {"DOMAIN": "node.example.com", "PUBLIC_IP": "203.0.113.10",
+           "SSH_WS_PORT": "80", "TLS_PORT": "443"}
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    # Monitor home.
+    bot.handle(_bot_cb(8101, "mon", first_name="John"))
+    assert api.last_text() == tb.monitor_home_text("John"), api.last_text()
+    assert "Hi John" in api.last_text() and "Which would you like to see?" in api.last_text()
+    assert _last_rows(api) == [["🔐 SSH", "⚡ Xray"], ["⬅️ Back"]], _last_rows(api)
+    assert _last_callbacks(api) == ["mon:ssh", "mon:xr", "up"]
+    _assert_button_rules(api.markups()[-1], "monitor home")
+    # SSH list: only own SSH accounts, with a status dot.
+    bot.handle(_bot_cb(8101, "mon:ssh", first_name="John"))
+    text = api.last_text()
+    assert "SSH Accounts" in text and "johnmon" in text, text
+    assert "otherm" not in text and "johnvless" not in text, text
+    assert "🟢" in text, text
+    assert f"mo:{ssh_id}" in _last_callbacks(api), _last_callbacks(api)
+    _assert_button_rules(api.markups()[-1], "monitor ssh list")
+    # Xray list: own Trojan/VMess/VLESS only.
+    bot.handle(_bot_cb(8101, "mon:xr", first_name="John"))
+    text = api.last_text()
+    assert "Xray Accounts" in text and "johnvless" in text and "johntrojan" in text, text
+    assert "otherm" not in text and "otherv" not in text, text
+    assert "VLESS" in text and "TROJAN" in text, text
+    _assert_button_rules(api.markups()[-1], "monitor xray list")
+    # Empty lists offer Create.
+    bot.handle(_bot_cb(8103, "mon:ssh", first_name="New"))
+    assert "No SSH accounts yet" in api.last_text(), api.last_text()
+    assert "c:ssh" in _last_callbacks(api), _last_callbacks(api)
+    _assert_button_rules(api.markups()[-1], "monitor empty ssh")
+    bot.handle(_bot_cb(8103, "mon:xr", first_name="New"))
+    assert "No Xray accounts yet" in api.last_text(), api.last_text()
+    assert "db" in _last_callbacks(api), _last_callbacks(api)
+    _assert_button_rules(api.markups()[-1], "monitor empty xray")
+    # SSH account screen (real DB + live config values + measured devices).
+    snake = _bot_snap({"johnmon": 1})
+    with patch("stack.state.load", return_value=cfg), \
+         patch("stack.online.snapshot", return_value=snake):
+        bot.handle(_bot_cb(8101, f"mo:{ssh_id}", first_name="John"))
+    text = api.last_text()
+    for needle in ("<b>👤 John's SSH Account · 🟢 Active</b>", "<b>🔐 LOGIN</b>",
+                   "<b>👤 Username:</b> <code>johnmon</code>",
+                   "<b>🔑 Password:</b> <code>moon42</code>",
+                   "<b>🌐 SERVER</b>", "<b>🌐 IP Address:</b> <code>203.0.113.10</code>",
+                   "<b>💻 Host:</b> <code>node.example.com</code>",
+                   "<b>📡 SSH-WS:</b> <code>80</code>",
+                   "<b>🔐 SSH FORMAT</b>",
+                   "<code>node.example.com:80@johnmon:moon42</code>",
+                   "<b>📋 PAYLOAD 1 (REVERSE PROXY)</b>",
+                   "<code>CONNECT node.example.com:GET HTTP/1.1[crlf]Host: [host_port][crlf][crlf]</code>",
+                   "<b>📋 PAYLOAD 2 (WEBSOCKET)</b>",
+                   "<code>GET / HTTP/1.1[crlf]Host: node.example.com[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]</code>",
+                   "<b>📅 SUBSCRIPTION</b>", "<b>📆 Created:</b>",
+                   "<b>📅 Expires:</b> <code>", "left ⏳)</code>",
+                   "<b>📊 Data:</b> <code>▓▓▓▓░░░░░░</code>",
+                   "Used 12.0 GiB · Left 18.0 GiB · Total 30.0 GiB",
+                   "<b>📱 Devices:</b> <code>1 connected of 2 allowed</code>",
+                   "<b>🕒 Updated:</b> <code>"):
+        assert needle in text, (needle, text)
+    # Payloads on screen match the terminal receipt helper exactly.
+    from stack.account_ux import ssh_payloads
+    with patch("stack.state.load", return_value=cfg):
+        assert ssh_payloads()[0][1] in text and ssh_payloads()[1][1] in text
+        assert ssh_payloads()[0][0] == "Payload 1 (Reverse Proxy)"
+        assert ssh_payloads()[1][0] == "Payload 2 (WebSocket)"
+    cbs = _last_callbacks(api)
+    assert cbs[:6] == [f"mo:pw:{ssh_id}", f"mo:off:{ssh_id}", f"mo:dev:{ssh_id}",
+                       f"mo:cp:{ssh_id}", f"mo:dis:{ssh_id}", f"mo:r:{ssh_id}"], cbs
+    assert cbs[-1] == "mon:ssh" and cbs[-2] == f"mo:r:{ssh_id}", cbs
+    _assert_button_rules(api.markups()[-1], "monitor ssh account")
+    # VLESS account screen: live values, link, data bar, online status.
+    db = DB()
+    try:
+        cred = db.conn.execute("SELECT credential FROM protocol_credentials WHERE account_id=?",
+                               (vless_id,)).fetchone()[0]
+    finally:
+        db.close()
+    with patch("stack.state.load", return_value=cfg), \
+         patch("stack.online.snapshot", return_value=_bot_snap(xray_emails=["johnvless@vless"])):
+        bot.handle(_bot_cb(8101, f"mo:{vless_id}", first_name="John"))
+    text = api.last_text()
+    for needle in ("<b>🚀 John's VLESS Account · 🟢 Active</b>", "<b>👤 LOGIN</b>",
+                   "<b>👤 Username:</b> <code>johnvless</code>",
+                   f"<b>🆔 ID:</b> <code>{cred}</code>",
+                   "<b>🌐 SERVER</b>", "<b>💻 Host:</b> <code>node.example.com</code>",
+                   "<b>🔌 Port:</b> <code>443</code>",
+                   "<b>📡 Network:</b> <code>WebSocket (ws)</code>",
+                   "<b>🔒 Security:</b> <code>TLS</code>",
+                   "<b>🪪 SNI:</b> <code>node.example.com</code>",
+                   "<b>📂 Path:</b> <code>/vless</code>",
+                   "<b>🔗 VLESS LINK</b>", "<code>vless://" + cred,
+                   "<b>📅 SUBSCRIPTION</b>",
+                   "<b>📊 Data:</b> <code>▓▓░░░░░░░░</code>",
+                   "Used 6.0 GiB · Left 24.0 GiB · Total 30.0 GiB",
+                   "<b>📡 Status:</b> <code>Online now 🟢</code>"):
+        assert needle in text, (needle, text)
+    cbs = _last_callbacks(api)
+    assert cbs == [f"mo:rst:{vless_id}", f"mo:off:{vless_id}", f"mo:cp:{vless_id}",
+                   f"mo:qr:{vless_id}", f"mo:r:{vless_id}", "mon:xr"], cbs
+    _assert_button_rules(api.markups()[-1], "monitor xray account")
+    # Offline status is real; missing Xray API hides the status line.
+    with patch("stack.state.load", return_value=cfg), \
+         patch("stack.online.snapshot", return_value=_bot_snap(xray_emails=[])):
+        bot.handle(_bot_cb(8101, f"mo:r:{vless_id}", first_name="John"))
+    assert "<b>📡 Status:</b> <code>Offline now ⚪</code>" in api.last_text(), api.last_text()
+    with patch("stack.state.load", return_value=cfg), \
+         patch("stack.online.snapshot", return_value=_bot_snap(xray_available=False)):
+        bot.handle(_bot_cb(8101, f"mo:r:{vless_id}", first_name="John"))
+    assert "<b>📡 Status:</b>" not in api.last_text(), api.last_text()
+    # Trojan screen shows Password and Reset Password.
+    with patch("stack.state.load", return_value=cfg), \
+         patch("stack.online.snapshot", return_value=_bot_snap()):
+        bot.handle(_bot_cb(8101, f"mo:{trojan_id}", first_name="John"))
+    text = api.last_text()
+    assert "John's TROJAN Account" in text and "<b>🔑 Password:</b>" in text, text
+    assert "<code>/trojan-ws</code>" in text, text
+    labels = [b["text"] for row in api.markups()[-1]["inline_keyboard"] for b in row]
+    assert "♻️ Reset Password" in labels and "📷 QR Code" in labels, labels
+    # Another user's account is refused everywhere.
+    with patch("stack.state.load", return_value=cfg), \
+         patch("stack.online.snapshot", return_value=snake):
+        for data in (f"mo:{ssh_id}", f"mo:pwa:{ssh_id}", f"mo:devs:{ssh_id}:5", f"mo:off:{ssh_id}",
+                     f"hc:{ssh_id}", f"uh:{ssh_id}", f"mo:{vless_id}", f"mo:qr:{vless_id}",
+                     f"mo:rsty:{vless_id}"):
+            bot.handle(_bot_cb(8102, data, first_name="Other"))
+            assert "That account isn't yours" in api.last_text(), (data, api.last_text())
+            assert "johnmon" not in api.last_text() and "johnvless" not in api.last_text(), api.last_text()
+            _assert_button_rules(api.markups()[-1], "monitor refused")
+    db = DB()
+    try:
+        assert db.conn.execute("SELECT status FROM accounts WHERE id=?", (ssh_id,)).fetchone()[0] == "active"
+        assert db.conn.execute("SELECT device_limit FROM accounts WHERE id=?", (ssh_id,)).fetchone()[0] == 2
+        assert db.conn.execute("SELECT credential FROM protocol_credentials WHERE account_id=?",
+                               (vless_id,)).fetchone()[0] == cred
+    finally:
+        db.close()
+    # Cleanup.
+    db = DB()
+    try:
+        for name in ("johnmon", "otherm"):
+            db.conn.execute("DELETE FROM accounts WHERE protocol='ssh' AND username=?", (name,))
+        db.conn.commit()
+        for proto, name in (("vless", "johnvless"), ("trojan", "johntrojan"), ("vmess", "otherv")):
+            xa.delete_xray_account(db, proto, name)
+    finally:
+        db.close()
+
+
+def test_telegram_bot_monitor_locked_reasons():
+    # Users may turn on only an account they turned off themselves.
+    # Expired, out-of-data, admin-off and terminal-off stay locked with no
+    # Turn On; each locked screen uses its own reason line.
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import telegram_bot as tb
+    _bot_clean_slate()
+    _approve_user(8201, "John", "john")
+    db = DB()
+    try:
+        expired_id = _db_ssh_account(db, "lockexp", 8201, days=10, expires_days=-2, status="active")
+        data_id = _db_ssh_account(db, "lockdata", 8201, days=10, quota_gb=5,
+                                  used_bytes=5 * 1024 ** 3, status="suspended")
+        admin_id = _db_ssh_account(db, "lockadmin", 8201, days=10, status="suspended")
+        useroff_id = _db_ssh_account(db, "lockuser", 8201, days=10, quota_gb=5, status="suspended")
+        from stack import bot_store as bs
+        bs.set_setting(db, f"user_off:{useroff_id}", "8201")
+    finally:
+        db.close()
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    cfg = {"DOMAIN": "node.example.com", "PUBLIC_IP": "203.0.113.10", "SSH_WS_PORT": "80"}
+    snap = _bot_snap()
+    cases = [
+        (expired_id, "🔒 This account has expired, John."),
+        (data_id, "🔒 This account has run out of data, John."),
+        (admin_id, "🔒 This account was turned off by DEIZZEN, John."),
+    ]
+    with patch("stack.state.load", return_value=cfg), \
+         patch("stack.online.snapshot", return_value=snap):
+        for aid, reason_line in cases:
+            bot.handle(_bot_cb(8201, f"mo:{aid}", first_name="John"))
+            text = api.last_text()
+            assert reason_line in text and "Let's get you back online 😊" in text, (reason_line, text)
+            cbs = _last_callbacks(api)
+            assert "rt" in cbs and "up" not in cbs, cbs
+            assert not any((cb or "").startswith(("mo:on", "mo:ony")) for cb in cbs), cbs
+            assert f"mo:{aid}" not in cbs, cbs
+            _assert_button_rules(api.markups()[-1], "locked account")
+        # Trying to turn on a locked account by replay does nothing.
+        with patch("stack.account_limits.turn_on_ssh") as turn_on, \
+             patch("stack.account_limits.turn_off_ssh") as turn_off:
+            for aid in (expired_id, data_id, admin_id):
+                bot.handle(_bot_cb(8201, f"mo:ony:{aid}", first_name="John"))
+                bot.handle(_bot_cb(8201, f"mo:off:{aid}", first_name="John"))
+            assert not turn_on.called and not turn_off.called
+        # A user-off account is not locked: screen shows Off + Turn On.
+        bot.handle(_bot_cb(8201, f"mo:{useroff_id}", first_name="John"))
+        text = api.last_text()
+        assert "John's SSH Account · ⏸️ Off" in text, text
+        cbs = _last_callbacks(api)
+        assert f"mo:on:{useroff_id}" in cbs and f"mo:off:{useroff_id}" not in cbs, cbs
+        _assert_button_rules(api.markups()[-1], "user-off ssh account")
+    # Data ran out after a user-off: locked again, no Turn On.
+    db = DB()
+    try:
+        db.conn.execute("UPDATE accounts SET used_bytes=quota_bytes WHERE id=?", (useroff_id,))
+        db.conn.commit()
+    finally:
+        db.close()
+    with patch("stack.state.load", return_value=cfg), \
+         patch("stack.online.snapshot", return_value=snap):
+        bot.handle(_bot_cb(8201, f"mo:r:{useroff_id}", first_name="John"))
+    assert "run out of data" in api.last_text() and "Turn On" not in api.last_text(), api.last_text()
+    db = DB()
+    try:
+        for name in ("lockexp", "lockdata", "lockadmin", "lockuser"):
+            db.conn.execute("DELETE FROM accounts WHERE protocol='ssh' AND username=?", (name,))
+        db.conn.commit()
+    finally:
+        db.close()
+
+
+def test_telegram_bot_monitor_ssh_actions():
+    # SSH account actions: password, devices, turn off/on, disconnect all.
+    # Every change asks first; Keep Current changes nothing; alerts and
+    # logs never include the password or payloads.
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import account_limits as al
+    from stack import ssh_accounts as ssh
+    from stack import telegram_bot as tb
+    _bot_clean_slate()
+    _approve_user(8301, "John", "john")
+    db = DB()
+    try:
+        aid = _db_ssh_account(db, "actssh", 8301, days=30, password="oldpass1",
+                              quota_gb=20, device_limit=2, used_bytes=2 * 1024 ** 3)
+    finally:
+        db.close()
+    cfg = {"DOMAIN": "node.example.com", "PUBLIC_IP": "203.0.113.10", "SSH_WS_PORT": "80"}
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    admin_texts = lambda: [t for c, t, _m in api.sent if str(c) == "42"]
+    with patch("stack.state.load", return_value=cfg), \
+         patch("stack.online.snapshot", return_value=_bot_snap()):
+        # Password: confirm -> Keep Current changes nothing.
+        bot.handle(_bot_cb(8301, f"mo:pw:{aid}", first_name="John"))
+        text = api.last_text()
+        assert text == tb.ssh_password_confirm_text("John"), text
+        for line in ("Before you change it, John", "old password will stop working",
+                     "Connected devices will be disconnected", "Saved setups and config files using it",
+                     "must be updated with the new one", "Would you like to continue?"):
+            assert line in text, (line, text)
+        assert _last_callbacks(api) == [f"mo:pwy:{aid}", f"mo:pwk:{aid}"]
+        _assert_button_rules(api.markups()[-1], "ssh password confirm")
+        alerts_before = len(admin_texts())
+        bot.handle(_bot_cb(8301, f"mo:pwk:{aid}", first_name="John"))
+        assert "John's SSH Account" in api.last_text(), api.last_text()
+        db = DB()
+        try:
+            assert ssh.get_ssh_password(db, "actssh") == "oldpass1"
+        finally:
+            db.close()
+        assert len(admin_texts()) == alerts_before
+        # Yes, Continue -> prompt; bad password is refused kindly, state kept.
+        bot.handle(_bot_cb(8301, f"mo:pwy:{aid}", first_name="John"))
+        assert "Choose a new password" in api.last_text(), api.last_text()
+        assert _last_callbacks(api) == [f"mo:pwa:{aid}", f"mo:pwk:{aid}"]
+        _assert_button_rules(api.markups()[-1], "ssh new password")
+        bot.handle(_bot_update(8301, "ab", first_name="John"))
+        assert "Oops — let's try that again" in api.last_text(), api.last_text()
+        assert "3 to 12 characters" in api.last_text(), api.last_text()
+        db = DB()
+        try:
+            assert ssh.get_ssh_password(db, "actssh") == "oldpass1"
+        finally:
+            db.close()
+        changed, disconnected = [], []
+        def fake_change(db_, username, new_password):
+            changed.append(new_password)
+            ssh._store_ssh_password(db_, username, new_password)
+            return {"username": username, "protocol": "ssh", "password_changed": True}
+        def fake_disconnect(db_, username):
+            disconnected.append(username)
+            return {"username": username, "protocol": "ssh", "disconnected": 2}
+        with patch.object(al, "change_ssh_password", side_effect=fake_change), \
+             patch.object(al, "disconnect_ssh_sessions", side_effect=fake_disconnect):
+            bot.handle(_bot_update(8301, "newpass9", first_name="John"))
+            text = api.last_text()
+            assert "Password changed" in text and "What are your new details" not in text, text
+            assert "<b>🔑 Password:</b> <code>newpass9</code>" in text, text
+            assert "<code>node.example.com:80@actssh:newpass9</code>" in text, text
+            assert changed == ["newpass9"] and disconnected == ["actssh"], (changed, disconnected)
+            # The old password is gone; a new typed message is not a password.
+            bot.handle(_bot_update(8301, "random later", first_name="John"))
+            assert len(changed) == 1
+            # Auto generates a 10-char password after Yes, Continue.
+            bot.handle(_bot_cb(8301, f"mo:pwy:{aid}", first_name="John"))
+            bot.handle(_bot_cb(8301, f"mo:pwa:{aid}", first_name="John"))
+            assert len(changed) == 2 and 3 <= len(changed[-1]) <= 12, changed
+            assert changed[-1] != "newpass9"
+            assert f"<b>🔑 Password:</b> <code>{changed[-1]}</code>" in api.last_text()
+        db = DB()
+        try:
+            assert ssh.get_ssh_password(db, "actssh") == changed[-1]
+            ops = db.conn.execute("SELECT target, detail FROM operations WHERE action='bot.ssh_password_change'").fetchall()
+        finally:
+            db.close()
+        assert ops and all("newpass9" not in str(r["detail"] or "") and changed[-1] not in str(r["detail"] or "")
+                           for r in ops), ops
+        # Owner alerts exist and never contain the password.
+        joined = "\n".join(admin_texts())
+        assert "changed their SSH password" in joined and "newpass9" not in joined and changed[-1] not in joined
+        # Devices: menu, same value, confirm, Keep Current, change, Other, Unlimited.
+        bot.handle(_bot_cb(8301, f"mo:dev:{aid}", first_name="John"))
+        text = api.last_text()
+        assert "You currently allow 2 devices" in text and "How many would you like, John?" in text, text
+        assert _last_rows(api) == [["1️⃣ One", "2️⃣ Two"], ["✏️ Other Number", "♾️ Unlimited"], ["❌ Cancel"]], _last_rows(api)
+        assert _last_callbacks(api) == [f"mo:devs:{aid}:1", f"mo:devs:{aid}:2", f"mo:devo:{aid}",
+                                        f"mo:devs:{aid}:0", f"mo:pwk:{aid}"]
+        _assert_button_rules(api.markups()[-1], "ssh devices menu")
+        bot.handle(_bot_cb(8301, f"mo:devs:{aid}:2", first_name="John"))
+        assert "already allow 2 devices" in api.last_text(), api.last_text()
+        bot.handle(_bot_cb(8301, f"mo:devs:{aid}:4", first_name="John"))
+        assert "Change from 2 to 4 devices? 🤔" in api.last_text(), api.last_text()
+        assert _last_callbacks(api) == [f"mo:devy:{aid}:4", f"mo:pwk:{aid}"]
+        _assert_button_rules(api.markups()[-1], "ssh devices confirm")
+        alerts_before = len(admin_texts())
+        bot.handle(_bot_cb(8301, f"mo:pwk:{aid}", first_name="John"))
+        db = DB()
+        try:
+            assert db.conn.execute("SELECT device_limit FROM accounts WHERE id=?", (aid,)).fetchone()[0] == 2
+        finally:
+            db.close()
+        assert len(admin_texts()) == alerts_before
+        bot.handle(_bot_cb(8301, f"mo:devy:{aid}:4", first_name="John"))
+        text = api.last_text()
+        assert "<b>📱 Devices:</b> <code>0 connected of 4 allowed</code>" in text, text
+        assert "now allows 4 devices" in text, text
+        db = DB()
+        try:
+            assert db.conn.execute("SELECT device_limit FROM accounts WHERE id=?", (aid,)).fetchone()[0] == 4
+        finally:
+            db.close()
+        assert "2 devices → 4 devices" in admin_texts()[-1] and "actssh" in admin_texts()[-1]
+        # Other Number: typing a number, invalid input, then confirm.
+        bot.handle(_bot_cb(8301, f"mo:devo:{aid}", first_name="John"))
+        assert "Other number" in api.last_text() and "currently allow 4 devices" in api.last_text(), api.last_text()
+        _assert_button_rules(api.markups()[-1], "ssh devices other")
+        bot.handle(_bot_update(8301, "abc", first_name="John"))
+        assert "Oops — let's try that again" in api.last_text(), api.last_text()
+        bot.handle(_bot_update(8301, "3 devices", first_name="John"))
+        assert "Change from 4 to 3 devices? 🤔" in api.last_text(), api.last_text()
+        bot.handle(_bot_cb(8301, f"mo:devy:{aid}:3", first_name="John"))
+        assert "now allows 3 devices" in api.last_text(), api.last_text()
+        bot.handle(_bot_cb(8301, f"mo:devs:{aid}:0", first_name="John"))
+        assert "Change from 3 to Unlimited? 🤔" in api.last_text(), api.last_text()
+        bot.handle(_bot_cb(8301, f"mo:devy:{aid}:0", first_name="John"))
+        assert "<b>📱 Devices:</b> <code>0 connected · Unlimited</code>" in api.last_text(), api.last_text()
+        # Turn Off: confirm mentions disconnect; Keep Current does nothing.
+        body = _bot_snap({"actssh": 2})
+        with patch("stack.online.snapshot", return_value=body):
+            bot.handle(_bot_cb(8301, f"mo:off:{aid}", first_name="John"))
+        assert api.last_text() == tb.ssh_turn_off_confirm_text("actssh", "John"), api.last_text()
+        assert "disconnect connected devices" in api.last_text() and "Are you sure, John?" in api.last_text()
+        assert _last_callbacks(api) == [f"mo:offy:{aid}", f"mo:pwk:{aid}"]
+        _assert_button_rules(api.markups()[-1], "ssh turn off confirm")
+        alerts_before = len(admin_texts())
+        bot.handle(_bot_cb(8301, f"mo:pwk:{aid}", first_name="John"))
+        db = DB()
+        try:
+            assert db.conn.execute("SELECT status FROM accounts WHERE id=?", (aid,)).fetchone()[0] == "active"
+        finally:
+            db.close()
+        assert len(admin_texts()) == alerts_before
+        with patch.object(al, "_run", return_value=(0, "", "")), \
+             patch.object(al, "_kill_user_sessions", return_value=3), \
+             patch("stack.online.snapshot", return_value=_bot_snap()):
+            bot.handle(_bot_cb(8301, f"mo:offy:{aid}", first_name="John"))
+        text = api.last_text()
+        assert "John's SSH Account · ⏸️ Off" in text and "3 connected session(s) were disconnected" in text, text
+        cbs = _last_callbacks(api)
+        assert f"mo:on:{aid}" in cbs and f"mo:off:{aid}" not in cbs, cbs
+        _assert_button_rules(api.markups()[-1], "ssh off account")
+        db = DB()
+        try:
+            assert db.conn.execute("SELECT status FROM accounts WHERE id=?", (aid,)).fetchone()[0] == "suspended"
+            from stack import bot_store as bs
+            assert bs.get_setting(db, f"user_off:{aid}", "") == "8301"
+        finally:
+            db.close()
+        assert any("turned this account off" in t and "actssh" in t for t in admin_texts())
+        # Turn On: confirm first, then the button becomes Turn Off again.
+        bot.handle(_bot_cb(8301, f"mo:on:{aid}", first_name="John"))
+        assert "Are you sure, John?" in api.last_text() and "back on? ▶️" in api.last_text(), api.last_text()
+        assert _last_callbacks(api) == [f"mo:ony:{aid}", f"mo:pwk:{aid}"]
+        _assert_button_rules(api.markups()[-1], "ssh turn on confirm")
+        alerts_before = len(admin_texts())
+        bot.handle(_bot_cb(8301, f"mo:pwk:{aid}", first_name="John"))
+        db = DB()
+        try:
+            assert db.conn.execute("SELECT status FROM accounts WHERE id=?", (aid,)).fetchone()[0] == "suspended"
+        finally:
+            db.close()
+        assert len(admin_texts()) == alerts_before
+        with patch.object(al, "_run", return_value=(0, "", "")), \
+             patch("stack.online.snapshot", return_value=_bot_snap()):
+            bot.handle(_bot_cb(8301, f"mo:ony:{aid}", first_name="John"))
+        assert "is on again ▶️" in api.last_text(), api.last_text()
+        cbs = _last_callbacks(api)
+        assert f"mo:off:{aid}" in cbs and f"mo:on:{aid}" not in cbs, cbs
+        db = DB()
+        try:
+            assert db.conn.execute("SELECT status FROM accounts WHERE id=?", (aid,)).fetchone()[0] == "active"
+            from stack import bot_store as bs
+            assert bs.get_setting(db, f"user_off:{aid}", "") == ""
+        finally:
+            db.close()
+        # Disconnect All: confirm, Keep Current, success only when confirmed.
+        bot.handle(_bot_cb(8301, f"mo:dis:{aid}", first_name="John"))
+        assert "Disconnect every connected device on <code>actssh</code>? 📵" in api.last_text(), api.last_text()
+        assert _last_callbacks(api) == [f"mo:disy:{aid}", f"mo:pwk:{aid}"]
+        _assert_button_rules(api.markups()[-1], "ssh disconnect confirm")
+        with patch.object(al, "disconnect_ssh_sessions") as nope:
+            bot.handle(_bot_cb(8301, f"mo:pwk:{aid}", first_name="John"))
+            assert not nope.called
+        with patch.object(al, "disconnect_ssh_sessions", return_value={"disconnected": 2}), \
+             patch("stack.online.snapshot", return_value=_bot_snap()):
+            bot.handle(_bot_cb(8301, f"mo:disy:{aid}", first_name="John"))
+        assert "Every connected device on <code>actssh</code> is disconnected 📵" in api.last_text(), api.last_text()
+        with patch.object(al, "disconnect_ssh_sessions", return_value={"disconnected": 2}), \
+             patch("stack.online.snapshot", return_value=_bot_snap({"actssh": 1})):
+            bot.handle(_bot_cb(8301, f"mo:disy:{aid}", first_name="John"))
+        assert "1 device(s) are still connected" in api.last_text() and "✅ All done" not in api.last_text(), api.last_text()
+        with patch.object(al, "disconnect_ssh_sessions", return_value={"disconnected": 2}), \
+             patch("stack.online.snapshot", return_value=_bot_snap(ssh_available=False)):
+            bot.handle(_bot_cb(8301, f"mo:disy:{aid}", first_name="John"))
+        assert "couldn't confirm" in api.last_text() and "✅ All done" not in api.last_text(), api.last_text()
+        # Copy Details: one clean tap-to-copy message with both payloads.
+        bot.handle(_bot_cb(8301, f"mo:cp:{aid}", first_name="John"))
+        text = api.last_text()
+        assert text.startswith("<b>📋 Copy Details</b>"), text
+        assert "<code>SSH ACCOUNT · actssh" in text, text
+        assert f"Password: {changed[-1]}" in text and "Username: actssh" in text, text
+        assert "Payload 1 (Reverse Proxy): CONNECT node.example.com:GET HTTP/1.1[crlf]Host: [host_port][crlf][crlf]" in text, text
+        assert "Payload 2 (WebSocket): GET / HTTP/1.1[crlf]Host: node.example.com[crlf]Upgrade: websocket" in text, text
+        assert _last_callbacks(api) == [f"mo:{aid}", "m:main"]
+        _assert_button_rules(api.markups()[-1], "ssh copy details")
+    # No password or payload leaked into any owner alert.
+    joined = "\n".join(admin_texts())
+    for secret in ("oldpass1", "newpass9", changed[-1], "CONNECT node.example.com",
+                   "Upgrade: websocket"):
+        assert secret not in joined, (secret, joined)
+    db = DB()
+    try:
+        db.conn.execute("DELETE FROM accounts WHERE protocol='ssh' AND username='actssh'")
+        db.conn.commit()
+    finally:
+        db.close()
+
+
+def test_telegram_bot_monitor_xray_actions():
+    # Xray actions: Reset (confirm, Keep Current, new ID/link for VLESS and
+    # new password for Trojan), Turn Off/On, Copy Link and a server-made QR.
+    # Alerts and logs never include IDs, passwords or links.
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import xray_accounts as xa
+    from stack import account_limits as al
+    from stack import telegram_bot as tb
+    from stack import bot_store as bs
+    _bot_clean_slate()
+    _approve_user(8401, "John", "john")
+    db = DB()
+    try:
+        xa.create_xray_account(db, "vless", "actvless", days=20)
+        xa.create_xray_account(db, "trojan", "acttrojan", days=20)
+        vid = db.conn.execute("SELECT id FROM accounts WHERE username='actvless'").fetchone()[0]
+        tid = db.conn.execute("SELECT id FROM accounts WHERE username='acttrojan'").fetchone()[0]
+        bs.set_owner(db, vid, 8401)
+        bs.set_owner(db, tid, 8401)
+        db.conn.execute("UPDATE accounts SET quota_bytes=?, used_bytes=? WHERE id=?",
+                        (10 * 1024 ** 3, 2 * 1024 ** 3, vid))
+        db.conn.commit()
+        old_cred = db.conn.execute("SELECT credential FROM protocol_credentials WHERE account_id=?",
+                                   (vid,)).fetchone()[0]
+        old_tcred = db.conn.execute("SELECT credential FROM protocol_credentials WHERE account_id=?",
+                                    (tid,)).fetchone()[0]
+    finally:
+        db.close()
+    cfg = {"DOMAIN": "node.example.com", "PUBLIC_IP": "203.0.113.10", "TLS_PORT": "443"}
+
+    def make_xcfg(protocol, username, cred):
+        entry = {"password" if protocol == "trojan" else "id": cred,
+                 "email": f"{username}@{protocol}"}
+        return {"inbounds": [{"protocol": protocol, "settings": {"clients": [entry]},
+                              "streamSettings": {"network": "ws",
+                                                 "wsSettings": {"path": "/trojan-ws" if protocol == "trojan" else "/" + protocol}}}]}
+
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    admin_texts = lambda: [t for c, t, _m in api.sent if str(c) == "42"]
+    with patch("stack.state.load", return_value=cfg), \
+         patch("stack.online.snapshot", return_value=_bot_snap()):
+        # Reset ID: confirm -> Keep Current changes nothing.
+        bot.handle(_bot_cb(8401, f"mo:rst:{vid}", first_name="John"))
+        text = api.last_text()
+        assert text == tb.xray_reset_confirm_text("John", "vless"), text
+        for line in ("Are you sure, John?", "username, data and days stay the same",
+                     "A new ID and link will be created", "old ones will stop working",
+                     "import the new link"):
+            assert line in text, (line, text)
+        assert _last_callbacks(api) == [f"mo:rsty:{vid}", f"mo:pwk:{vid}"]
+        _assert_button_rules(api.markups()[-1], "xray reset confirm")
+        alerts_before = len(admin_texts())
+        bot.handle(_bot_cb(8401, f"mo:pwk:{vid}", first_name="John"))
+        assert "John's VLESS Account" in api.last_text(), api.last_text()
+        db = DB()
+        try:
+            assert db.conn.execute("SELECT credential FROM protocol_credentials WHERE account_id=?",
+                                   (vid,)).fetchone()[0] == old_cred
+        finally:
+            db.close()
+        assert len(admin_texts()) == alerts_before
+        # Yes, Reset: new ID in DB + live config; old link stops working.
+        xcfg = make_xcfg("vless", "actvless", old_cred)
+        saved = []
+        with patch.object(xa, "_load_config", return_value=xcfg), \
+             patch.object(xa, "_save_validate_activate", side_effect=lambda c, p, prev: saved.append(c)):
+            bot.handle(_bot_cb(8401, f"mo:rsty:{vid}", first_name="John"))
+            db = DB()
+            try:
+                new_cred = db.conn.execute("SELECT credential FROM protocol_credentials WHERE account_id=?",
+                                           (vid,)).fetchone()[0]
+            finally:
+                db.close()
+            assert new_cred and new_cred != old_cred
+            assert saved and saved[-1]["inbounds"][0]["settings"]["clients"][0]["id"] == new_cred
+            assert saved[-1]["inbounds"][0]["settings"]["clients"][0]["email"] == "actvless@vless"
+            text = api.last_text()
+            assert "New ID and link are ready" in text and "old ones stopped working" in text, text
+            assert f"<b>🆔 ID:</b> <code>{new_cred}</code>" in text, text
+            assert f"<code>vless://{new_cred}@node.example.com:443" in text, text
+            assert old_cred not in text, text
+            # Copy Link shows the full new link in a tap-to-copy box.
+            bot.handle(_bot_cb(8401, f"mo:cp:{vid}", first_name="John"))
+            text = api.last_text()
+            assert "<b>🔗 VLESS Link</b>" in text and f"vless://{new_cred}@node.example.com:443" in text, text
+            assert _last_callbacks(api) == [f"mo:{vid}", "m:main"]
+            _assert_button_rules(api.markups()[-1], "xray copy link")
+            # QR Code: generated on the server and sent as an image file.
+            docs_before = len(api.documents)
+            bot.handle(_bot_cb(8401, f"mo:qr:{vid}", first_name="John"))
+            assert len(api.documents) == docs_before + 1, api.documents
+            chat, filename, size, caption = api.documents[-1]
+            assert str(chat) == "8401" and filename == "actvless-vless-qr.png" and size > 500, api.documents[-1]
+            assert "actvless" in caption and "VLESS" in caption and "vless://" not in caption, caption
+            assert new_cred not in caption, caption
+            assert "QR Code sent" in api.last_text(), api.last_text()
+            assert _last_callbacks(api) == [f"mo:{vid}", "m:main"]
+            _assert_button_rules(api.markups()[-1], "xray qr sent")
+        # Alerts and logs for the reset never contain IDs or links.
+        joined = "\n".join(admin_texts())
+        assert "reset their VLESS ID" in joined and "No ID or link is shown" in joined, joined
+        assert old_cred not in joined and new_cred not in joined and "vless://" not in joined, joined
+        db = DB()
+        try:
+            ops = db.conn.execute("SELECT target, detail FROM operations WHERE action='bot.xray_reset'").fetchall()
+        finally:
+            db.close()
+        assert ops and all(old_cred not in str(r["detail"] or "") and new_cred not in str(r["detail"] or "")
+                           for r in ops), ops
+        # Trojan: Reset Password replaces the password in DB + live config.
+        bot.handle(_bot_cb(8401, f"mo:rst:{tid}", first_name="John"))
+        assert "A new password and link will be created" in api.last_text(), api.last_text()
+        txcfg = make_xcfg("trojan", "acttrojan", old_tcred)
+        with patch.object(xa, "_load_config", return_value=txcfg), \
+             patch.object(xa, "_save_validate_activate"):
+            bot.handle(_bot_cb(8401, f"mo:rsty:{tid}", first_name="John"))
+            db = DB()
+            try:
+                new_tcred = db.conn.execute("SELECT credential FROM protocol_credentials WHERE account_id=?",
+                                            (tid,)).fetchone()[0]
+            finally:
+                db.close()
+            text = api.last_text()
+            assert new_tcred and new_tcred != old_tcred
+            assert f"<b>🔑 Password:</b> <code>{new_tcred}</code>" in text, text
+            assert f"<code>trojan://{new_tcred}@" in text, text
+            assert "New password and link are ready" in text, text
+            assert txcfg["inbounds"][0]["settings"]["clients"][0]["password"] == new_tcred
+        # Turn Off / On: confirm first; Keep Current changes nothing.
+        enable_calls = []
+        def fake_enable(db_, protocol, username, enabled):
+            enable_calls.append((protocol, username, enabled))
+            db_.conn.execute("UPDATE accounts SET status=? WHERE username=? AND protocol=?",
+                             ("active" if enabled else "suspended", username, protocol))
+            db_.conn.commit()
+            return {"username": username, "protocol": protocol, "on": enabled,
+                    "api_ok": True, "api_detail": "ok"}
+        bot.handle(_bot_cb(8401, f"mo:off:{vid}", first_name="John"))
+        text = api.last_text()
+        assert "Are you sure, John?" in text and "Turn off <code>actvless</code>? ⏸️" in text, text
+        assert "data and days stay safe" in text, text
+        assert _last_callbacks(api) == [f"mo:offy:{vid}", f"mo:pwk:{vid}"]
+        _assert_button_rules(api.markups()[-1], "xray turn off confirm")
+        bot.handle(_bot_cb(8401, f"mo:pwk:{vid}", first_name="John"))
+        assert not enable_calls
+        db = DB()
+        try:
+            assert db.conn.execute("SELECT status FROM accounts WHERE id=?", (vid,)).fetchone()[0] == "active"
+        finally:
+            db.close()
+        with patch.object(al, "set_xray_account_enabled", side_effect=fake_enable):
+            bot.handle(_bot_cb(8401, f"mo:offy:{vid}", first_name="John"))
+        assert enable_calls == [("vless", "actvless", False)], enable_calls
+        text = api.last_text()
+        assert "John's VLESS Account · ⏸️ Off" in text, text
+        cbs = _last_callbacks(api)
+        assert f"mo:on:{vid}" in cbs and f"mo:off:{vid}" not in cbs, cbs
+        _assert_button_rules(api.markups()[-1], "xray off account")
+        db = DB()
+        try:
+            assert db.conn.execute("SELECT status FROM accounts WHERE id=?", (vid,)).fetchone()[0] == "suspended"
+            assert bs.get_setting(db, f"user_off:{vid}", "") == "8401"
+        finally:
+            db.close()
+        bot.handle(_bot_cb(8401, f"mo:on:{vid}", first_name="John"))
+        assert "back on? ▶️" in api.last_text(), api.last_text()
+        _assert_button_rules(api.markups()[-1], "xray turn on confirm")
+        with patch.object(al, "set_xray_account_enabled", side_effect=fake_enable):
+            bot.handle(_bot_cb(8401, f"mo:ony:{vid}", first_name="John"))
+        assert enable_calls[-1] == ("vless", "actvless", True), enable_calls
+        assert "is on again ▶️" in api.last_text(), api.last_text()
+        cbs = _last_callbacks(api)
+        assert f"mo:off:{vid}" in cbs and f"mo:on:{vid}" not in cbs, cbs
+        db = DB()
+        try:
+            assert db.conn.execute("SELECT status FROM accounts WHERE id=?", (vid,)).fetchone()[0] == "active"
+        finally:
+            db.close()
+        # An unconfirmed Xray API call is reported honestly.
+        def fake_enable_unconfirmed(db_, protocol, username, enabled):
+            db_.conn.execute("UPDATE accounts SET status='suspended' WHERE username=? AND protocol=?",
+                             (username, protocol))
+            db_.conn.commit()
+            return {"username": username, "protocol": protocol, "on": enabled,
+                    "api_ok": False, "api_detail": "api down"}
+        with patch.object(al, "set_xray_account_enabled", side_effect=fake_enable_unconfirmed):
+            bot.handle(_bot_cb(8401, f"mo:offy:{vid}", first_name="John"))
+        assert "Xray did not confirm it yet" in api.last_text(), api.last_text()
+        with patch.object(al, "set_xray_account_enabled", side_effect=fake_enable):
+            bot.handle(_bot_cb(8401, f"mo:ony:{vid}", first_name="John"))
+        # No credential or link leaked into any owner alert.
+        joined = "\n".join(admin_texts())
+        for secret in (old_cred, new_cred, old_tcred, new_tcred, "vless://", "trojan://"):
+            assert secret not in joined, (secret, joined)
+        assert any("turned this account off" in t and "actvless" in t for t in admin_texts())
+    db = DB()
+    try:
+        xa.delete_xray_account(db, "vless", "actvless")
+        xa.delete_xray_account(db, "trojan", "acttrojan")
+    finally:
+        db.close()
+
+
+def test_telegram_bot_cant_connect_checks():
+    # Can't Connect?: real checks, a tip, Disconnect All (SSH only), and a
+    # report to the owner with check results but never the password.
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import xray_accounts as xa
+    from stack import account_limits as al
+    from stack import bot_store as bs
+    from stack import telegram_bot as tb
+    _bot_clean_slate()
+    _approve_user(8501, "John", "john")
+    _approve_user(8502, "Other", "other")
+    db = DB()
+    try:
+        aid = _db_ssh_account(db, "hcuser", 8501, days=20, password="hcpass7",
+                              quota_gb=20, device_limit=2, used_bytes=2 * 1024 ** 3)
+        exp_id = _db_ssh_account(db, "hcexp", 8501, days=5, expires_days=-3, status="active")
+        _db_ssh_account(db, "hcother", 8502, days=20)
+        xa.create_xray_account(db, "vless", "hcxray", days=20)
+        xid = db.conn.execute("SELECT id FROM accounts WHERE username='hcxray'").fetchone()[0]
+        bs.set_owner(db, xid, 8501)
+        db.conn.execute("UPDATE accounts SET quota_bytes=?, used_bytes=? WHERE id=?",
+                        (10 * 1024 ** 3, 1 * 1024 ** 3, xid))
+        db.conn.commit()
+        xcred = db.conn.execute("SELECT credential FROM protocol_credentials WHERE account_id=?",
+                                (xid,)).fetchone()[0]
+    finally:
+        db.close()
+    ok_health = [("OpenSSH", True, "ok"), ("Xray", True, "ok"), ("Nginx", True, "ok"), ("SSH-HTTP", True, "ok")]
+    bad_health = [("OpenSSH", True, "ok"), ("Xray", False, "down"), ("Nginx", True, "ok"), ("SSH-HTTP", True, "ok")]
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    admin_texts = lambda: [t for c, t, _m in api.sent if str(c) == "42"]
+    with patch("stack.health.checks", return_value=ok_health), \
+         patch("stack.online.snapshot", return_value=_bot_snap({"hcuser": 2})):
+        # Account list intro and own accounts only.
+        bot.handle(_bot_cb(8501, "hc", first_name="John"))
+        text = api.last_text()
+        assert text.startswith(tb.cant_connect_intro_text("John")), text
+        assert "Pick the account" in text and "hcuser" in text and "hcxray" in text, text
+        assert "hcother" not in text, text
+        _assert_button_rules(api.markups()[-1], "cant connect list")
+        # SSH check: online, active, data left, device limit reached + tip.
+        bot.handle(_bot_cb(8501, f"hc:{aid}", first_name="John"))
+        text = api.last_text()
+        for needle in ("Let's sort this out, John 🤝", "✅ Server is online", "✅ Account is active",
+                       "✅ 18.0 GiB data left", "⚠️ Device limit reached (2 of 2)",
+                       "💡 Disconnect a device, then try again 😊"):
+            assert needle in text, (needle, text)
+        assert "hcpass7" not in text and "CONNECT " not in text, text
+        assert _last_callbacks(api) == [f"hc:dis:{aid}", f"hc:rep:{aid}", "hc"], _last_callbacks(api)
+        assert _last_rows(api) == [["🔌 Disconnect All", "📨 Report to DEIZZEN"], ["⬅️ Back"]], _last_rows(api)
+        _assert_button_rules(api.markups()[-1], "cant connect ssh")
+        # Disconnect All: confirm first; Keep Current changes nothing.
+        bot.handle(_bot_cb(8501, f"hc:dis:{aid}", first_name="John"))
+        assert api.last_text() == tb.disconnect_confirm_text("hcuser", "John"), api.last_text()
+        assert _last_callbacks(api) == [f"hc:dsy:{aid}", f"hc:{aid}"]
+        _assert_button_rules(api.markups()[-1], "cant connect disconnect confirm")
+        with patch.object(al, "disconnect_ssh_sessions") as nope:
+            bot.handle(_bot_cb(8501, f"hc:{aid}", first_name="John"))
+            assert not nope.called
+        # Yes, Disconnect: check screen refreshes and shows real result.
+        with patch.object(al, "disconnect_ssh_sessions", return_value={"disconnected": 2}), \
+             patch("stack.online.snapshot", return_value=_bot_snap()):
+            bot.handle(_bot_cb(8501, f"hc:dsy:{aid}", first_name="John"))
+        text = api.last_text()
+        assert "Every connected device on <code>hcuser</code> is disconnected 📵" in text, text
+        assert "✅ Devices: 0 of 2 used" in text and "💡 Disconnect a device" not in text, text
+        # Report to DEIZZEN: results without password; once per account per day.
+        alerts_before = len(admin_texts())
+        bot.handle(_bot_cb(8501, f"hc:rep:{aid}", first_name="John"))
+        text = api.last_text()
+        assert "Report sent" in text and "hcuser" in text, text
+        report = admin_texts()[-1]
+        assert len(admin_texts()) == alerts_before + 1
+        for needle in ("Can't Connect report", "hcuser", "✅ Server is online", "✅ Account is active",
+                       "✅ 18.0 GiB data left"):
+            assert needle in report, (needle, report)
+        assert "hcpass7" not in report and "CONNECT " not in report and "Upgrade: websocket" not in report, report
+        db = DB()
+        try:
+            from datetime import datetime
+            today = datetime.now(tb._tz(bot._tz_name())).date().isoformat()
+            assert bs.get_setting(db, f"hc_report:{aid}", "") == today
+        finally:
+            db.close()
+        bot.handle(_bot_cb(8501, f"hc:rep:{aid}", first_name="John"))
+        assert "Already reported today" in api.last_text(), api.last_text()
+        assert len(admin_texts()) == alerts_before + 1
+        _assert_button_rules(api.markups()[-1], "cant connect report limit")
+        # Xray check: no device line, no Disconnect All (not enforceable).
+        bot.handle(_bot_cb(8501, f"hc:{xid}", first_name="John"))
+        text = api.last_text()
+        assert "✅ Account is active" in text and "✅ 9.0 GiB data left" in text, text
+        assert "Devices" not in text and "Device limit" not in text, text
+        assert _last_callbacks(api) == [f"hc:rep:{xid}", "hc"], _last_callbacks(api)
+        _assert_button_rules(api.markups()[-1], "cant connect xray")
+        # Expired account: check reports it and the tip suggests renewal.
+        bot.handle(_bot_cb(8501, f"hc:{exp_id}", first_name="John"))
+        text = api.last_text()
+        assert "⚠️ Account has expired" in text and "Request a renewal" in text, text
+    # Server offline is reported honestly; report still works and hides secrets.
+    with patch("stack.health.checks", return_value=bad_health), \
+         patch("stack.online.snapshot", return_value=_bot_snap(xray_emails=[])):
+        bot.handle(_bot_cb(8501, f"hc:{xid}", first_name="John"))
+        text = api.last_text()
+        assert "⚠️ Server is offline" in text and "The server is having a moment" in text, text
+        alerts_before = len(admin_texts())
+        bot.handle(_bot_cb(8501, f"hc:rep:{xid}", first_name="John"))
+        report = admin_texts()[-1]
+        assert len(admin_texts()) == alerts_before + 1
+        assert "Can't Connect report" in report and "hcxray" in report and "Server is offline" in report, report
+        assert xcred not in report and "vless://" not in report, report
+    db = DB()
+    try:
+        for name in ("hcuser", "hcexp", "hcother"):
+            db.conn.execute("DELETE FROM accounts WHERE protocol='ssh' AND username=?", (name,))
+        db.conn.commit()
+        xa.delete_xray_account(db, "vless", "hcxray")
+    finally:
+        db.close()
+
+
+def test_telegram_bot_usage_history_recorded_only():
+    # Usage History: today / this week / this month from recorded samples
+    # only, plus when recording began; no samples shows an honest message.
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import xray_accounts as xa
+    from stack import bot_store as bs
+    _bot_clean_slate()
+    _approve_user(8601, "John", "john")
+    _approve_user(8602, "Other", "other")
+    db = DB()
+    try:
+        aid = _db_ssh_account(db, "uhssh", 8601, days=20, quota_gb=20, used_bytes=3 * 1024 ** 3)
+        nosamples = _db_ssh_account(db, "uhnone", 8601, days=20)
+        other = _db_ssh_account(db, "uhother", 8602, days=20)
+        xa.create_xray_account(db, "vless", "uhxray", days=20)
+        xid = db.conn.execute("SELECT id FROM accounts WHERE username='uhxray'").fetchone()[0]
+        bs.set_owner(db, xid, 8601)
+    finally:
+        db.close()
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    bounds = bot._usage_bounds()
+    now_ts = bounds["now"]
+    month_dt = datetime.strptime(bounds["month"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    old_dt = month_dt - timedelta(days=40)
+    old_ts = old_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    gib = 1024 ** 3
+    db = DB()
+    try:
+        db.conn.execute("INSERT INTO usage_samples(ts, account_id, protocol, email, uplink_bytes, downlink_bytes) "
+                        "VALUES(?,?,?,?,?,?)", (now_ts, aid, "ssh", "uhssh", gib // 2, gib // 2))
+        db.conn.execute("INSERT INTO usage_samples(ts, account_id, protocol, email, uplink_bytes, downlink_bytes) "
+                        "VALUES(?,?,?,?,?,?)", (old_ts, aid, "ssh", "uhssh", 3 * gib, 2 * gib))
+        db.conn.execute("INSERT INTO usage_samples(ts, account_id, protocol, email, uplink_bytes, downlink_bytes) "
+                        "VALUES(?,?,?,?,?,?)", (now_ts, xid, "vless", "uhxray@vless", 1 * gib, 0))
+        db.conn.execute("INSERT INTO protocol_usage_samples(ts, protocol, email, uplink_bytes, downlink_bytes) "
+                        "VALUES(?,?,?,?,?)", (now_ts, "vless", "uhxray@vless", 0, 1 * gib))
+        db.conn.commit()
+    finally:
+        db.close()
+    # List shows own accounts only.
+    bot.handle(_bot_cb(8601, "uh", first_name="John"))
+    text = api.last_text()
+    assert "Usage History" in text and "Pick an account" in text, text
+    assert "uhssh" in text and "uhxray" in text and "uhnone" in text, text
+    assert "uhother" not in text, text
+    _assert_button_rules(api.markups()[-1], "usage list")
+    # SSH account: today 1 GiB, week 1 GiB, month 1 GiB, began 40 days ago.
+    bot.handle(_bot_cb(8601, f"uh:{aid}", first_name="John"))
+    text = api.last_text()
+    assert "<b>📈 Usage History · uhssh</b>" in text, text
+    assert "📅 Today: <code>1.0 GiB</code>" in text, text
+    assert "🗓️ This week: <code>1.0 GiB</code>" in text, text
+    assert "📆 This month: <code>1.0 GiB</code>" in text, text
+    from stack import telegram_bot as tb
+    assert f"🕒 Recording began: <code>{tb._fmt_local_datetime(old_ts, bot._tz_name())}</code>" in text, text
+    assert "Only samples the server has recorded are shown" in text, text
+    assert _last_callbacks(api) == [f"uh:{aid}", "uh", "m:main"], _last_callbacks(api)
+    assert _last_rows(api) == [["🔄 Refresh", "⬅️ Back"], ["🏠 Main Menu"]], _last_rows(api)
+    _assert_button_rules(api.markups()[-1], "usage account")
+    # Xray account: DB usage + protocol usage added together (2 GiB today).
+    bot.handle(_bot_cb(8601, f"uh:{xid}", first_name="John"))
+    text = api.last_text()
+    assert "<b>📈 Usage History · uhxray</b>" in text and "(VLESS)" in text, text
+    assert "📅 Today: <code>2.0 GiB</code>" in text, text
+    assert "🗓️ This week: <code>2.0 GiB</code>" in text, text
+    assert "📆 This month: <code>2.0 GiB</code>" in text, text
+    # No samples yet: honest message, recording began "not yet".
+    bot.handle(_bot_cb(8601, f"uh:{nosamples}", first_name="John"))
+    text = api.last_text()
+    assert "No usage has been recorded" in text, text
+    assert "Recording began: <code>not yet</code>" in text, text
+    assert "Today:" not in text, text
+    # Another user's account is refused.
+    bot.handle(_bot_cb(8602, f"uh:{aid}", first_name="Other"))
+    assert "That account isn't yours" in api.last_text(), api.last_text()
+    assert "uhssh" not in api.last_text(), api.last_text()
+    # Empty list offers Create.
+    _approve_user(8603, "New", "newbie")
+    bot.handle(_bot_cb(8603, "uh", first_name="New"))
+    assert "don't have any accounts yet" in api.last_text(), api.last_text()
+    assert "db" in _last_callbacks(api), _last_callbacks(api)
+    _assert_button_rules(api.markups()[-1], "usage empty")
+    db = DB()
+    try:
+        for name in ("uhssh", "uhnone", "uhother"):
+            db.conn.execute("DELETE FROM accounts WHERE protocol='ssh' AND username=?", (name,))
+        db.conn.commit()
+        db.conn.execute("DELETE FROM protocol_usage_samples WHERE email='uhxray@vless'")
+        db.conn.commit()
+        xa.delete_xray_account(db, "vless", "uhxray")
+    finally:
+        db.close()
+
+
+def test_telegram_bot_alert_settings_and_reminders():
+    # Alert Settings: switches for expiry reminders, data warnings and
+    # announcements; reminders and broadcasts honour them. The new-connections
+    # switch is hidden because new connections are not reliably detectable.
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import bot_store as bs
+    from stack import telegram_bot as tb
+    _bot_clean_slate()
+    _approve_user(8701, "Ana", "ana")
+    _approve_user(8702, "Ben", "ben")
+    db = DB()
+    try:
+        a1 = _db_ssh_account(db, "alrta", 8701, days=3, quota_gb=10, used_bytes=int(9.5 * 1024 ** 3))
+        _db_ssh_account(db, "alrtb", 8702, days=3, quota_gb=10, used_bytes=int(9.5 * 1024 ** 3))
+        db.conn.commit()
+    finally:
+        db.close()
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    to = lambda uid: [t for c, t, _m in api.sent if str(c) == str(uid)
+                      and t.startswith("<b>🔔 A little reminder</b>")]
+    bot._tick_reminders()
+    assert len(to(8701)) == 2 and len(to(8702)) == 2, (to(8701), to(8702))
+    assert any("expires in 3 days" in t for t in to(8701))
+    assert any("80%" in t for t in to(8701))
+    # Screen: three switches, all On by default; nothing about new connections.
+    bot.handle(_bot_cb(8701, "as", first_name="Ana"))
+    text = api.last_text()
+    for label in ("⏰ Expiry reminders: ✅ On", "📊 Data warnings: ✅ On", "📢 Announcements: ✅ On"):
+        assert label in text, (label, text)
+    assert "Alert Settings" in text and "new connection" not in text.lower(), text
+    assert _last_callbacks(api) == ["as:exp", "as:dat", "as:ann", "up", "m:main"], _last_callbacks(api)
+    assert _last_rows(api) == [["⏰ Expiry reminders: ✅ On", "📊 Data warnings: ✅ On"],
+                               ["📢 Announcements: ✅ On", "⬅️ Back"], ["🏠 Main Menu"]], _last_rows(api)
+    _assert_button_rules(api.markups()[-1], "alert settings")
+    # Turn expiry and data off for Ana; screen and storage update.
+    bot.handle(_bot_cb(8701, "as:exp", first_name="Ana"))
+    assert "⏰ Expiry reminders: ❌ Off" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(8701, "as:dat", first_name="Ana"))
+    text = api.last_text()
+    assert "⏰ Expiry reminders: ❌ Off" in text and "📊 Data warnings: ❌ Off" in text, text
+    assert "📢 Announcements: ✅ On" in text, text
+    db = DB()
+    try:
+        prefs = tb.alerts_prefs(db, 8701)
+        assert prefs == {"expiry": False, "data": False, "ann": True}, prefs
+        ops = db.conn.execute("SELECT target FROM operations WHERE action='bot.alert_setting'").fetchall()
+        assert len(ops) == 2, ops
+        db.conn.execute("DELETE FROM bot_notifications WHERE tg_id=8701")
+        db.conn.commit()
+    finally:
+        db.close()
+    # With both off, a new reminder cycle sends nothing to Ana.
+    base = len(to(8701))
+    bot._tick_reminders()
+    assert len(to(8701)) == base, to(8701)
+    # Expiry back on -> only the expiry reminder is sent.
+    bot.handle(_bot_cb(8701, "as:exp", first_name="Ana"))
+    db = DB()
+    try:
+        db.conn.execute("DELETE FROM bot_notifications WHERE tg_id=8701")
+        db.conn.commit()
+    finally:
+        db.close()
+    bot._tick_reminders()
+    assert len(to(8701)) == base + 1 and "expires in 3 days" in to(8701)[-1], to(8701)
+    # Data back on -> data warning is sent too (expiry stays recorded).
+    bot.handle(_bot_cb(8701, "as:dat", first_name="Ana"))
+    db = DB()
+    try:
+        db.conn.execute("DELETE FROM bot_notifications WHERE tg_id=8701 AND kind LIKE 'data%'")
+        db.conn.commit()
+    finally:
+        db.close()
+    bot._tick_reminders()
+    assert len(to(8701)) == base + 2 and "80%" in to(8701)[-1], to(8701)
+    # Announcements off for Ben: broadcasts skip Ben, keep Ana, never the owner.
+    bot.handle(_bot_cb(8702, "as:ann", first_name="Ben"))
+    assert "📢 Announcements: ❌ Off" in api.last_text(), api.last_text()
+    db = DB()
+    try:
+        recipients = [int(u["tg_id"]) for u in bot._broadcast_recipients(db, "active")]
+    finally:
+        db.close()
+    assert 8701 in recipients and 8702 not in recipients and 42 not in recipients, recipients
+    # Unapproved users cannot open Alert Settings.
+    bot.handle(_bot_cb(8703, "as:exp", first_name="New"))
+    assert "Alert Settings" not in api.last_text(), api.last_text()
+    assert not any((cb or "").startswith("as:") for cb in _last_callbacks(api)), _last_callbacks(api)
+    db = DB()
+    try:
+        assert bs.get_setting(db, "alerts:8703", "") == ""
+    finally:
+        db.close()
+    db = DB()
+    try:
+        for name in ("alrta", "alrtb"):
+            db.conn.execute("DELETE FROM accounts WHERE protocol='ssh' AND username=?", (name,))
+        db.conn.commit()
+    finally:
+        db.close()
+
+
+def test_telegram_bot_topup_and_renewal_reenable_rules():
+    # Approved top-up re-enables only an account that was off solely because
+    # data ran out (no user-off or admin-off marker). Renewed Xray accounts
+    # are put back into the live config.
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import xray_accounts as xa
+    from stack import account_limits as al
+    from stack import bot_store as bs
+    _bot_clean_slate()
+    _approve_user(8801, "John", "john")
+    gib = 1024 ** 3
+    names = ("tpxq", "tpxu", "tpxa", "rnxq")
+    db = DB()
+    try:
+        for name in names:
+            xa.create_xray_account(db, "vless", name, days=20)
+        ids = {n: db.conn.execute("SELECT id FROM accounts WHERE username=?", (n,)).fetchone()[0] for n in names}
+        for n in names:
+            bs.set_owner(db, ids[n], 8801)
+        for n in ("tpxq", "tpxu", "tpxa"):
+            db.conn.execute("UPDATE accounts SET quota_bytes=?, used_bytes=?, status='suspended' WHERE id=?",
+                            (10 * gib, 10 * gib, ids[n]))
+        db.conn.execute("UPDATE accounts SET expires_at='2020-01-01T00:00:00Z', status='expired' WHERE id=?",
+                        (ids["rnxq"],))
+        bs.set_setting(db, f"user_off:{ids['tpxu']}", "8801")
+        bs.set_setting(db, f"admin_off:{ids['tpxa']}", "1")
+        db.conn.commit()
+        sids = {n: _db_ssh_account(db, n, 8801, days=20, quota_gb=10, used_bytes=10 * gib, status="suspended")
+                for n in ("tpsq", "tpsu")}
+        bs.set_setting(db, f"user_off:{sids['tpsu']}", "8801")
+        topups = {n: bs.create_topup(db, 8801, ids[n], 5) for n in ("tpxq", "tpxu", "tpxa")}
+        topups.update({n: bs.create_topup(db, 8801, sids[n], 5) for n in ("tpsq", "tpsu")})
+        rid = bs.create_renewal(db, 8801, ids["rnxq"], days=30)["id"]
+    finally:
+        db.close()
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    enable_calls = []
+    def fake_enable(db_, protocol, username, enabled):
+        enable_calls.append((protocol, username, enabled))
+        db_.conn.execute("UPDATE accounts SET status=? WHERE username=? AND protocol=?",
+                         ("active" if enabled else "suspended", username, protocol))
+        db_.conn.commit()
+        return {"username": username, "protocol": protocol, "on": enabled, "api_ok": True}
+    expectations = {
+        "tpxq": ("vless", True), "tpxu": ("vless", False), "tpxa": ("vless", False),
+        "tpsq": ("ssh", True), "tpsu": ("ssh", False),
+    }
+    with patch.object(al, "_run", return_value=(0, "", "")), \
+         patch.object(al, "set_xray_account_enabled", side_effect=fake_enable):
+        for name, (proto, should_on) in expectations.items():
+            bot.handle(_bot_cb(42, f"tp:a:{topups[name]['id']}", first_name="Owner"))
+            last_user = [t for c, t, _m in api.sent if str(c) == "8801"][-1]
+            assert "approved" in last_user and "5 GB added" in last_user, last_user
+            if should_on:
+                assert "Your account is back on ✅" in last_user, (name, last_user)
+            else:
+                assert "Your account is back on ✅" not in last_user, (name, last_user)
+            db = DB()
+            try:
+                row = db.conn.execute("SELECT status, quota_bytes FROM accounts WHERE username=?", (name,)).fetchone()
+            finally:
+                db.close()
+            assert int(row["quota_bytes"]) == 15 * gib, (name, row["quota_bytes"])
+            assert row["status"] == ("active" if should_on else "suspended"), (name, row["status"])
+        assert enable_calls == [("vless", "tpxq", True)], enable_calls
+        # Renewal of an expired Xray account puts the client back in config.
+        enable_calls.clear()
+        bot.handle(_bot_cb(42, f"rr:a:{rid}", first_name="Owner"))
+        assert enable_calls == [("vless", "rnxq", True)], enable_calls
+        db = DB()
+        try:
+            row = db.conn.execute("SELECT status, expires_at FROM accounts WHERE id=?", (ids["rnxq"],)).fetchone()
+            assert row["status"] == "active" and row["expires_at"] > "2026", row
+            ops = db.conn.execute("SELECT action FROM operations WHERE action LIKE 'bot.%reenable%' "
+                                  "OR action='bot.renewal_approve'").fetchall()
+            assert any(r["action"] == "bot.topup_reenable" for r in ops), ops
+            assert any(r["action"] == "bot.renewal_approve" for r in ops), ops
+        finally:
+            db.close()
+        last_user = [t for c, t, _m in api.sent if str(c) == "8801"][-1]
+        assert "renewal for 'rnxq' was approved" in last_user, last_user
+    db = DB()
+    try:
+        for name in names:
+            xa.delete_xray_account(db, "vless", name)
+        for name in ("tpsq", "tpsu"):
+            db.conn.execute("DELETE FROM accounts WHERE protocol='ssh' AND username=?", (name,))
+        db.conn.commit()
     finally:
         db.close()
 
@@ -4623,15 +5814,17 @@ def test_ssh_receipt_template_dynamic():
     assert "Host : node.example.com" in text
     assert "SSH-WS : 80" in text
     assert "SSH : node.example.com:80@Deizzen:1234" in text
-    assert "CONNECT node.example.com:GET HTTP/1.1[crlf]Host: builtin.example.net[crlf][crlf]" in text
+    assert "CONNECT node.example.com:GET HTTP/1.1[crlf]Host: [host_port][crlf][crlf]" in text
     assert "GET / HTTP/1.1[crlf]Host: builtin.example.net[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]" in text
-    assert "Payload 1 :" in text and "Payload 2 :" in text
+    assert "Payload 1 (Reverse Proxy) : CONNECT node.example.com:GET HTTP/1.1[crlf]Host: [host_port][crlf][crlf]" in text
+    assert "Payload 2 (WebSocket) : GET / HTTP/1.1[crlf]Host: builtin.example.net[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]" in text
+    assert "Payload 1 :" not in text and "Payload 2 :" not in text, text
     assert "✅ [SUCCESS] Operation completed." in text
     # Nothing hardcoded: different config produces different receipt.
     other = ssh_receipt_text(info, cfg={"DOMAIN": "other.example.com", "PUBLIC_IP": "203.0.113.9", "SSH_WS_PORT": "8080"})
     assert "Host : other.example.com" in other
     assert "SSH-WS : 8080" in other
-    assert "CONNECT other.example.com:GET HTTP/1.1[crlf]Host: other.example.com[crlf][crlf]" in other
+    assert "CONNECT other.example.com:GET HTTP/1.1[crlf]Host: [host_port][crlf][crlf]" in other
     assert "node.example.com" not in other
     # Quota renders in GB when set, Unlimited when 0.
     fields = {key: value for _icon, key, value in ssh_receipt_fields(info, cfg=cfg, quota_bytes=5 * 1024 ** 3)}
@@ -4667,7 +5860,7 @@ def test_ssh_receipt_template_dynamic():
     boxed = "\n".join(ssh_receipt_lines(info, cfg=cfg))
     plain_boxed = _re.sub(r"\033\[[0-9;]*m", "", boxed)
     assert "DEIZZEN STACK" in plain_boxed and "SSH ACCOUNT" in plain_boxed
-    assert "Payload 1" in plain_boxed and "Payload 2" in plain_boxed
+    assert "Payload 1 (Reverse Proxy)" in plain_boxed and "Payload 2 (WebSocket)" in plain_boxed
     assert "[SUCCESS] Operation completed." in plain_boxed
     assert "Username" in plain_boxed and "Password" in plain_boxed
     # CLI --copy path uses the same warm copy confirmation, not cold text.
@@ -4813,6 +6006,15 @@ def main():
     run("telegram_bot_admin_plan_edit_filters", test_telegram_bot_admin_plan_edit_and_account_filters)
     run("telegram_bot_reminders_once", test_telegram_bot_reminders_sent_once)
     run("telegram_bot_owner_terminal_accounts", test_telegram_bot_owner_sees_terminal_accounts)
+    run("bot_qr_encoder", test_bot_qr_encoder_matrix_and_png)
+    run("telegram_bot_monitor_lists_screens", test_telegram_bot_monitor_lists_screens_and_ownership)
+    run("telegram_bot_monitor_locked_reasons", test_telegram_bot_monitor_locked_reasons)
+    run("telegram_bot_monitor_ssh_actions", test_telegram_bot_monitor_ssh_actions)
+    run("telegram_bot_monitor_xray_actions", test_telegram_bot_monitor_xray_actions)
+    run("telegram_bot_cant_connect_checks", test_telegram_bot_cant_connect_checks)
+    run("telegram_bot_usage_history", test_telegram_bot_usage_history_recorded_only)
+    run("telegram_bot_alert_settings", test_telegram_bot_alert_settings_and_reminders)
+    run("telegram_bot_topup_reenable_rules", test_telegram_bot_topup_and_renewal_reenable_rules)
     run("updater_restarts_bot", test_updater_restarts_bot_after_update)
     run("limits_module", test_limits_module)
     run("more_menu_extended", test_more_menu_extended)
