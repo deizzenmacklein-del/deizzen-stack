@@ -26,6 +26,46 @@ def _now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _table_columns(db, table):
+    try:
+        return {r[1] for r in db.conn.execute(f"PRAGMA table_info({table})")}
+    except Exception:
+        return set()
+
+
+def ensure_bot_columns(db):
+    """Add optional bot-only columns on older databases (no core migration)."""
+    changed = False
+    ucols = _table_columns(db, "bot_users")
+    if ucols and "timezone" not in ucols:
+        db.conn.execute("ALTER TABLE bot_users ADD COLUMN timezone TEXT NOT NULL DEFAULT ''")
+        changed = True
+    rcols = _table_columns(db, "bot_renewals")
+    if rcols:
+        if "message" not in rcols:
+            db.conn.execute("ALTER TABLE bot_renewals ADD COLUMN message TEXT NOT NULL DEFAULT ''")
+            changed = True
+        if "granted_days" not in rcols:
+            db.conn.execute("ALTER TABLE bot_renewals ADD COLUMN granted_days INTEGER")
+            changed = True
+        if "decision_reason" not in rcols:
+            db.conn.execute("ALTER TABLE bot_renewals ADD COLUMN decision_reason TEXT NOT NULL DEFAULT ''")
+            changed = True
+    tcols = _table_columns(db, "bot_topups")
+    if tcols:
+        if "message" not in tcols:
+            db.conn.execute("ALTER TABLE bot_topups ADD COLUMN message TEXT NOT NULL DEFAULT ''")
+            changed = True
+        if "granted_gb" not in tcols:
+            db.conn.execute("ALTER TABLE bot_topups ADD COLUMN granted_gb REAL")
+            changed = True
+        if "decision_reason" not in tcols:
+            db.conn.execute("ALTER TABLE bot_topups ADD COLUMN decision_reason TEXT NOT NULL DEFAULT ''")
+            changed = True
+    if changed:
+        db.conn.commit()
+
+
 # ------------------------------------------------------------------ plans
 
 def ensure_default_plans(db):
@@ -78,8 +118,22 @@ def update_plan(db, plan_id, **fields):
 # ------------------------------------------------------------------ users
 
 def get_user(db, tg_id):
+    ensure_bot_columns(db)
     row = db.conn.execute("SELECT * FROM bot_users WHERE tg_id=?", (int(tg_id),)).fetchone()
     return dict(row) if row else None
+
+
+def get_user_timezone(db, tg_id):
+    user = get_user(db, tg_id)
+    return (user or {}).get("timezone") or ""
+
+
+def set_user_timezone(db, tg_id, tz_name):
+    ensure_bot_columns(db)
+    db.conn.execute("UPDATE bot_users SET timezone=?, updated_at=? WHERE tg_id=?",
+                    (str(tz_name or ""), _now(), int(tg_id)))
+    db.conn.commit()
+    return get_user(db, tg_id)
 
 
 def upsert_user(db, tg_id, first_name="", username=""):
@@ -183,16 +237,18 @@ def count_user_accounts(db, tg_id):
 
 # ------------------------------------------------------------------ renewals
 
-def create_renewal(db, tg_id, account_id, days=30):
+def create_renewal(db, tg_id, account_id, days=30, message=""):
     """One pending renewal per account; returns the row dict."""
+    ensure_bot_columns(db)
     existing = db.conn.execute(
         "SELECT * FROM bot_renewals WHERE account_id=? AND status='pending'",
         (int(account_id),)).fetchone()
     if existing:
         return dict(existing)
     db.conn.execute(
-        "INSERT INTO bot_renewals(tg_id,account_id,days,status,created_at) VALUES(?,?,?,'pending',?)",
-        (int(tg_id), int(account_id), int(days), _now()))
+        "INSERT INTO bot_renewals(tg_id,account_id,days,message,status,created_at) "
+        "VALUES(?,?,?,?,'pending',?)",
+        (int(tg_id), int(account_id), int(days), str(message or "")[:500], _now()))
     db.conn.commit()
     row = db.conn.execute("SELECT * FROM bot_renewals WHERE id=?",
                           (db.conn.execute("SELECT last_insert_rowid()").fetchone()[0],)).fetchone()
@@ -200,22 +256,49 @@ def create_renewal(db, tg_id, account_id, days=30):
 
 
 def pending_renewal(db, account_id):
+    ensure_bot_columns(db)
     row = db.conn.execute(
         "SELECT * FROM bot_renewals WHERE account_id=? AND status='pending' ORDER BY id DESC",
         (int(account_id),)).fetchone()
     return dict(row) if row else None
 
 
+def _renewal_select():
+    return ("SELECT r.*, a.username, a.protocol, a.expires_at, a.quota_bytes, "
+            "a.used_bytes, a.status AS account_status, a.device_limit "
+            "FROM bot_renewals r JOIN accounts a ON a.id=r.account_id ")
+
+
+def get_renewal(db, renewal_id):
+    ensure_bot_columns(db)
+    row = db.conn.execute(_renewal_select() + "WHERE r.id=?", (int(renewal_id),)).fetchone()
+    return dict(row) if row else None
+
+
 def list_pending_renewals(db):
+    ensure_bot_columns(db)
     return [dict(r) for r in db.conn.execute(
-        "SELECT r.*, a.username, a.protocol FROM bot_renewals r "
-        "JOIN accounts a ON a.id=r.account_id WHERE r.status='pending' ORDER BY r.id")]
+        _renewal_select() + "WHERE r.status='pending' ORDER BY r.id")]
 
 
-def decide_renewal(db, renewal_id, approved):
+def set_renewal_days(db, renewal_id, days):
+    ensure_bot_columns(db)
+    db.conn.execute("UPDATE bot_renewals SET days=? WHERE id=? AND status='pending'",
+                    (int(days), int(renewal_id)))
+    db.conn.commit()
+    return get_renewal(db, renewal_id)
+
+
+def decide_renewal(db, renewal_id, approved, granted_days=None, reason=""):
+    ensure_bot_columns(db)
+    row = db.conn.execute("SELECT * FROM bot_renewals WHERE id=?", (int(renewal_id),)).fetchone()
+    if not row:
+        return None
+    days = int(granted_days if granted_days is not None else row["days"])
     db.conn.execute(
-        "UPDATE bot_renewals SET status=?, decided_at=? WHERE id=?",
-        ("approved" if approved else "declined", _now(), int(renewal_id)))
+        "UPDATE bot_renewals SET status=?, decided_at=?, granted_days=?, decision_reason=? WHERE id=?",
+        ("approved" if approved else "declined", _now(),
+         days if approved else None, str(reason or "")[:300], int(renewal_id)))
     db.conn.commit()
     row = db.conn.execute("SELECT * FROM bot_renewals WHERE id=?", (int(renewal_id),)).fetchone()
     return dict(row) if row else None
@@ -231,14 +314,18 @@ def ensure_topup_table(db):
         "tg_id INTEGER NOT NULL, "
         "account_id INTEGER NOT NULL, "
         "gb REAL NOT NULL DEFAULT 0, "
+        "message TEXT NOT NULL DEFAULT '', "
+        "granted_gb REAL, "
+        "decision_reason TEXT NOT NULL DEFAULT '', "
         "status TEXT NOT NULL DEFAULT 'pending', "
         "created_at TEXT NOT NULL, "
         "decided_at TEXT, "
         "FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE)")
     db.conn.commit()
+    ensure_bot_columns(db)
 
 
-def create_topup(db, tg_id, account_id, gb):
+def create_topup(db, tg_id, account_id, gb, message=""):
     """One pending top-up per account; returns the row dict."""
     ensure_topup_table(db)
     existing = db.conn.execute(
@@ -247,8 +334,9 @@ def create_topup(db, tg_id, account_id, gb):
     if existing:
         return dict(existing)
     db.conn.execute(
-        "INSERT INTO bot_topups(tg_id,account_id,gb,status,created_at) VALUES(?,?,?,'pending',?)",
-        (int(tg_id), int(account_id), float(gb), _now()))
+        "INSERT INTO bot_topups(tg_id,account_id,gb,message,status,created_at) "
+        "VALUES(?,?,?,?,'pending',?)",
+        (int(tg_id), int(account_id), float(gb), str(message or "")[:500], _now()))
     db.conn.commit()
     row = db.conn.execute("SELECT * FROM bot_topups WHERE id=?",
                           (db.conn.execute("SELECT last_insert_rowid()").fetchone()[0],)).fetchone()
@@ -263,18 +351,42 @@ def pending_topup(db, account_id):
     return dict(row) if row else None
 
 
+def _topup_select():
+    return ("SELECT t.*, a.username, a.protocol, a.expires_at, a.quota_bytes, "
+            "a.used_bytes, a.status AS account_status, a.device_limit "
+            "FROM bot_topups t JOIN accounts a ON a.id=t.account_id ")
+
+
+def get_topup(db, topup_id):
+    ensure_topup_table(db)
+    row = db.conn.execute(_topup_select() + "WHERE t.id=?", (int(topup_id),)).fetchone()
+    return dict(row) if row else None
+
+
 def list_pending_topups(db):
     ensure_topup_table(db)
     return [dict(r) for r in db.conn.execute(
-        "SELECT t.*, a.username, a.protocol FROM bot_topups t "
-        "JOIN accounts a ON a.id=t.account_id WHERE t.status='pending' ORDER BY t.id")]
+        _topup_select() + "WHERE t.status='pending' ORDER BY t.id")]
 
 
-def decide_topup(db, topup_id, approved):
+def set_topup_gb(db, topup_id, gb):
     ensure_topup_table(db)
+    db.conn.execute("UPDATE bot_topups SET gb=? WHERE id=? AND status='pending'",
+                    (float(gb), int(topup_id)))
+    db.conn.commit()
+    return get_topup(db, topup_id)
+
+
+def decide_topup(db, topup_id, approved, granted_gb=None, reason=""):
+    ensure_topup_table(db)
+    row = db.conn.execute("SELECT * FROM bot_topups WHERE id=?", (int(topup_id),)).fetchone()
+    if not row:
+        return None
+    gb = float(granted_gb if granted_gb is not None else row["gb"])
     db.conn.execute(
-        "UPDATE bot_topups SET status=?, decided_at=? WHERE id=?",
-        ("approved" if approved else "declined", _now(), int(topup_id)))
+        "UPDATE bot_topups SET status=?, decided_at=?, granted_gb=?, decision_reason=? WHERE id=?",
+        ("approved" if approved else "declined", _now(),
+         gb if approved else None, str(reason or "")[:300], int(topup_id)))
     db.conn.commit()
     row = db.conn.execute("SELECT * FROM bot_topups WHERE id=?", (int(topup_id),)).fetchone()
     return dict(row) if row else None

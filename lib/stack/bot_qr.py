@@ -360,9 +360,11 @@ def matrix_to_png(matrix, scale=6, border=4):
     white_row = b"\x00" + b"\xff" * width
     raw = bytearray(white_row * (border * scale))
     for row in matrix:
-        line = bytearray(b"\x00")
+        quiet = b"\xff" * (border * scale)
+        line = bytearray(b"\x00") + quiet
         for cell in row:
             line += (b"\x00" if cell else b"\xff") * scale
+        line += quiet
         raw += line * scale
     raw += white_row * (border * scale)
     ihdr = struct.pack(">IIBBBBB", width, width, 8, 0, 0, 0, 0)

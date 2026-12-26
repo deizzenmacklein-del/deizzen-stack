@@ -1906,7 +1906,7 @@ def test_telegram_bot_vless_flow_creates_and_cleans_up():
         "Wonderful to have you here, Vera! 🤗 Let's create something just for you ✨ "
         "What username 👤 would you like? Short and memorable works best 😊"), api.last_text()
     bot.handle(_bot_update(3101, "botvless1", first_name="Vera"))
-    assert api.last_text() == "Great going! 🙌 How many days 📅 would you like to stay connected 🌍?", api.last_text()
+    assert api.last_text() == "Great going! 🙌 How many days ⏱️ would you like to stay connected 🌍?", api.last_text()
     assert "🔑" not in api.last_text()  # no password step for Xray
     bot.handle(_bot_cb(3101, "ce:7", first_name="Vera"))
     assert api.last_text() == "Nice! 😊 How much data 📊 will you need? Type the GB, or choose Unlimited ♾️", api.last_text()
@@ -1915,7 +1915,7 @@ def test_telegram_bot_vless_flow_creates_and_cleans_up():
     bot.handle(_bot_update(3101, "25", first_name="Vera"))
     assert "Looking good, Vera! 👀 Please check your details ✅ before we create your account." in api.last_text(), api.last_text()
     assert "👤 Username: <code>botvless1</code>" in api.last_text(), api.last_text()
-    assert "📊 Data: <code>25 GB</code>" in api.last_text() and "📅 Duration: <code>7 days</code>" in api.last_text(), api.last_text()
+    assert "📊 Data: <code>25 GB</code>" in api.last_text() and "⏱️ Duration: <code>7 days</code>" in api.last_text(), api.last_text()
     assert "Devices" not in api.last_text()  # Xray device limit is not enforced, so not asked
     _assert_button_rules(api.markups()[-1], "review step")
     bot.handle(_bot_cb(3101, "cc", first_name="Vera"))
@@ -1971,7 +1971,7 @@ def test_telegram_bot_all_protocols_create():
             bot.handle(_bot_update(tg, uname, first_name="Paul"))
             if proto == "ssh":
                 bot.handle(_bot_update(tg, "123", first_name="Paul"))
-            assert "How many days 📅 would you like to stay connected 🌍?" in api.last_text(), api.last_text()
+            assert "How many days ⏱️ would you like to stay connected 🌍?" in api.last_text(), api.last_text()
             bot.handle(_bot_update(tg, "11", first_name="Paul"))
             assert "How much data 📊 will you need? Type the GB, or choose Unlimited ♾️" in api.last_text(), api.last_text()
             bot.handle(_bot_update(tg, "25", first_name="Paul"))
@@ -1979,7 +1979,7 @@ def test_telegram_bot_all_protocols_create():
                 assert "How many devices 📱💻 will be joining you?" in api.last_text(), api.last_text()
                 bot.handle(_bot_update(tg, "3", first_name="Paul"))
             assert "Looking good, Paul! 👀 Please check your details ✅ before we create your account." in api.last_text(), api.last_text()
-            assert "📅 Duration: <code>11 days</code>" in api.last_text() and "📊 Data: <code>25 GB</code>" in api.last_text(), api.last_text()
+            assert "⏱️ Duration: <code>11 days</code>" in api.last_text() and "📊 Data: <code>25 GB</code>" in api.last_text(), api.last_text()
             if proto == "ssh":
                 assert "📱 Devices: <code>3</code>" in api.last_text(), api.last_text()
             else:
@@ -2072,7 +2072,7 @@ def test_telegram_bot_ssh_flow_uses_menu_creation():
         assert "3 to 12" in api.last_text(), api.last_text()
         assert "3 to 12" in api.last_text() and ("moon42" in api.last_text() or "example" in api.last_text().lower()), api.last_text()
         bot.handle(_bot_update(3301, "123", first_name="Sue"))
-        assert "How many days 📅 would you like to stay connected 🌍?" in api.last_text(), api.last_text()
+        assert "How many days ⏱️ would you like to stay connected 🌍?" in api.last_text(), api.last_text()
         bot.handle(_bot_cb(3301, "ce:30", first_name="Sue"))
         assert "How much data 📊 will you need? Type the GB, or choose Unlimited ♾️" in api.last_text(), api.last_text()
         bot.handle(_bot_cb(3301, "cq:u", first_name="Sue"))
@@ -2111,7 +2111,7 @@ def test_telegram_bot_ssh_flow_uses_menu_creation():
         bot.handle(_bot_cb(3303, "c:ssh", first_name="Eve"))
         bot.handle(_bot_update(3303, "autopw1", first_name="Eve"))
         bot.handle(_bot_cb(3303, "ca", first_name="Eve"))
-        assert "How many days 📅 would you like to stay connected 🌍?" in api.last_text(), api.last_text()
+        assert "How many days ⏱️ would you like to stay connected 🌍?" in api.last_text(), api.last_text()
         bot.handle(_bot_cb(3303, "ce:1", first_name="Eve"))
         assert "How much data 📊 will you need? Type the GB, or choose Unlimited ♾️" in api.last_text(), api.last_text()
         bot.handle(_bot_cb(3303, "cq:u", first_name="Eve"))
@@ -2448,12 +2448,19 @@ def test_telegram_bot_phase3_renewal_flow():
         db.close()
     api = _FakeTelegram()
     bot = _make_bot(api)
-    bot.handle(_bot_cb(4201, f"rr:{rid}", first_name="Ren"))
-    assert "Renewal requested" in api.last_text(), api.last_text()
+    # Renew flow: pick account -> 30 days -> message -> review -> Send.
+    bot.handle(_bot_cb(4201, f"ren:a:{rid}", first_name="Ren"))
+    assert "Renew renacct1" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(4201, f"ren:d:{rid}:30", first_name="Ren"))
+    assert "Message for DEIZZEN (optional)" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(4201, "ren:skip", first_name="Ren"))
+    assert "Renewal request" in api.last_text() and "30 days" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(4201, "ren:send", first_name="Ren"))
+    assert "Renewal request sent" in api.last_text(), api.last_text()
     assert any("Renewal request" in t for _c, t, _m in api.sent), api.sent
-    # Second tap: already requested, still one pending row.
-    bot.handle(_bot_cb(4201, f"rr:{rid}", first_name="Ren"))
-    assert "already requested" in api.last_text(), api.last_text()
+    # Second tap: already pending, still one pending row.
+    bot.handle(_bot_cb(4201, f"ren:a:{rid}", first_name="Ren"))
+    assert "Already requested" in api.last_text(), api.last_text()
     db = DB()
     try:
         pending = bs.list_pending_renewals(db)
@@ -2469,7 +2476,7 @@ def test_telegram_bot_phase3_renewal_flow():
         assert db.conn.execute("SELECT expires_at FROM accounts WHERE id=?", (rid,)).fetchone()[0] == before
     finally:
         db.close()
-    # Owner approves through the real admin gate.
+    # Owner reviews and approves through the real admin gate.
     bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
     bot.handle(_bot_cb(42, "rn:0", first_name="Deizzen"))
     assert "renacct1" in api.last_text(), api.last_text()
@@ -2481,12 +2488,14 @@ def test_telegram_bot_phase3_renewal_flow():
         assert bs.pending_renewal(db, rid) is None
         notes = [n["text"] for n in bs.recent_notifications(db, 4201)]
         assert any("renewal" in n.lower() and "approved" in n.lower() for n in notes), notes
-        # Decline path: new request, owner declines, expiry unchanged.
+        # Decline path: new request, owner declines (optional reason skipped), expiry unchanged.
         bs.create_renewal(db, 4201, rid, 30)
         pending2 = bs.pending_renewal(db, rid)
     finally:
         db.close()
     bot.handle(_bot_cb(42, f"rr:d:{pending2['id']}", first_name="Deizzen"))
+    assert "Decline request" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(42, f"rr:ds:{pending2['id']}", first_name="Deizzen"))
     db = DB()
     try:
         assert db.conn.execute("SELECT expires_at FROM accounts WHERE id=?", (rid,)).fetchone()[0] == after
@@ -2504,8 +2513,9 @@ def test_telegram_bot_phase3_help_and_menu():
     bot = _make_bot(api)
     bot.handle(_bot_cb(4301, "mn", first_name="Hal"))
     cbs = api.all_callbacks()
-    assert all(c in cbs for c in ("ma", "mon", "md", "rt", "hc", "uh", "sg", "ss",
+    assert all(c in cbs for c in ("ma", "mon", "md", "ren", "top", "hc", "uh", "sg", "ss",
                                   "sp", "tf", "nt", "as", "pf", "up")), cbs
+    assert "rt" not in cbs, cbs
     assert "hl" not in _last_callbacks(api), _last_callbacks(api)
     bot.handle(_bot_cb(4301, "hl", first_name="Hal"))
     assert "HTTP Custom" in api.last_text() and "@deizzen" in api.last_text(), api.last_text()
@@ -3016,14 +3026,14 @@ def test_telegram_bot_wizard_back_keeps_step():
     assert "Wonderful to have you here, Bea!" in api.last_text() and "What username 👤 would you like?" in api.last_text(), api.last_text()
     bot.handle(_bot_update(7501, "backuser2", first_name="Bea"))
     bot.handle(_bot_update(7501, "123", first_name="Bea"))
-    assert "How many days 📅 would you like to stay connected 🌍?" in api.last_text(), api.last_text()
+    assert "How many days ⏱️ would you like to stay connected 🌍?" in api.last_text(), api.last_text()
     bot.handle(_bot_cb(7501, "cb", first_name="Bea"))
     assert "backuser2" in api.last_text() and "Lovely choice, backuser2!" in api.last_text(), api.last_text()
     bot.handle(_bot_update(7501, "123", first_name="Bea"))
     bot.handle(_bot_cb(7501, "ce:30", first_name="Bea"))
     assert "How much data 📊 will you need?" in api.last_text(), api.last_text()
     bot.handle(_bot_cb(7501, "cb", first_name="Bea"))
-    assert "How many days 📅" in api.last_text(), api.last_text()
+    assert "How many days ⏱️" in api.last_text(), api.last_text()
     bot.handle(_bot_cb(7501, "ce:30", first_name="Bea"))
     bot.handle(_bot_update(7501, "15", first_name="Bea"))
     assert "How many devices 📱💻 will be joining you?" in api.last_text(), api.last_text()
@@ -3043,14 +3053,14 @@ def test_telegram_bot_wizard_back_keeps_step():
     bot.handle(_bot_cb(7501, "c:vless", first_name="Bea"))
     assert "Wonderful to have you here, Bea!" in api.last_text(), api.last_text()
     bot.handle(_bot_update(7501, "backvless1", first_name="Bea"))
-    assert "How many days 📅" in api.last_text(), api.last_text()
+    assert "How many days ⏱️" in api.last_text(), api.last_text()
     bot.handle(_bot_cb(7501, "cb", first_name="Bea"))
     assert "What username 👤 would you like?" in api.last_text(), api.last_text()
     bot.handle(_bot_update(7501, "backvless2", first_name="Bea"))
     bot.handle(_bot_cb(7501, "ce:7", first_name="Bea"))
     assert "How much data 📊" in api.last_text(), api.last_text()
     bot.handle(_bot_cb(7501, "cb", first_name="Bea"))
-    assert "How many days 📅" in api.last_text(), api.last_text()
+    assert "How many days ⏱️" in api.last_text(), api.last_text()
     bot.handle(_bot_cb(7501, "ce:7", first_name="Bea"))
     bot.handle(_bot_update(7501, "20", first_name="Bea"))
     assert "Looking good, Bea!" in api.last_text() and "backvless2" in api.last_text(), api.last_text()
@@ -3058,7 +3068,7 @@ def test_telegram_bot_wizard_back_keeps_step():
     bot.handle(_bot_cb(7501, "cb", first_name="Bea"))
     assert "How much data 📊" in api.last_text(), api.last_text()
     bot.handle(_bot_cb(7501, "cb", first_name="Bea"))
-    assert "How many days 📅" in api.last_text(), api.last_text()
+    assert "How many days ⏱️" in api.last_text(), api.last_text()
     bot.handle(_bot_cb(7501, "cb", first_name="Bea"))
     assert "What username 👤 would you like?" in api.last_text(), api.last_text()
     _assert_button_rules(api.markups()[-1], "back username")
@@ -3100,8 +3110,8 @@ def test_telegram_bot_warm_wizard_texts_and_buttons():
     assert "3 to 12" in api.last_text() and "moon42" in api.last_text(), api.last_text()
     bot.handle(_bot_update(7601, "moon42", first_name="Ama"))
     assert api.last_text() == wiz_expiry_text("ssh"), api.last_text()
-    assert api.last_text() == "Great going! 🙌 How many days 📅 would you like to stay connected 🌍?", api.last_text()
-    assert _last_rows(api) == [["📅 1 day", "📅 7 days"], ["📅 30 days", "🏠 Main Menu"], ["⬅️ Back", "❌ Cancel"]], _last_rows(api)
+    assert api.last_text() == "Great going! 🙌 How many days ⏱️ would you like to stay connected 🌍?", api.last_text()
+    assert _last_rows(api) == [["⏱️ 1 day", "⏱️ 7 days"], ["⏱️ 30 days", "🏠 Main Menu"], ["⬅️ Back", "❌ Cancel"]], _last_rows(api)
     _assert_button_rules(api.markups()[-1], "expiry")
     bot.handle(_bot_update(7601, "soon", first_name="Ama"))
     assert "whole number of days" in api.last_text() and "30" in api.last_text(), api.last_text()
@@ -3123,12 +3133,12 @@ def test_telegram_bot_warm_wizard_texts_and_buttons():
     assert "Looking good, Ama! 👀 Please check your details ✅ before we create your account." in api.last_text(), api.last_text()
     assert "create your account.\n\n👤 Username: <code>warmssh1</code>" in api.last_text(), api.last_text()
     assert "🔑 Password: <code>moon42</code>" in api.last_text(), api.last_text()
-    assert "📅 Duration: <code>45 days</code>" in api.last_text(), api.last_text()
+    assert "⏱️ Duration: <code>45 days</code>" in api.last_text(), api.last_text()
     assert "📊 Data: <code>12.5 GB</code>" in api.last_text() and "📱 Devices: <code>3</code>" in api.last_text(), api.last_text()
-    assert "🔐 Account type: <code>SSH</code>" in api.last_text(), api.last_text()
+    assert "🏷️ Account type: <code>SSH</code>" in api.last_text(), api.last_text()
     review = api.last_text()
     assert "<b>" not in review and "\n\n" not in review.split("\n\n", 1)[1], review
-    assert _last_rows(api) == [["✅ Create Account", "🏠 Main Menu"], ["⬅️ Back", "❌ Cancel"]], _last_rows(api)
+    assert _last_rows(api) == [["🆕 Create Account", "🏠 Main Menu"], ["⬅️ Back", "❌ Cancel"]], _last_rows(api)
     _assert_button_rules(api.markups()[-1], "review")
     # Cancel is present on every step and leaves nothing behind.
     bot.handle(_bot_cb(7601, "cx", first_name="Ama"))
@@ -3158,7 +3168,7 @@ def test_telegram_bot_warm_wizard_texts_and_buttons():
         assert api.last_text() == wiz_devices_text(), api.last_text()
         bot.handle(_bot_cb(7601, "cd:u", first_name="Ama"))
         assert "📊 Data: <code>Unlimited</code>" in api.last_text() and "📱 Devices: <code>Unlimited</code>" in api.last_text(), api.last_text()
-        assert "📅 Duration: <code>7 days</code>" in api.last_text(), api.last_text()
+        assert "⏱️ Duration: <code>7 days</code>" in api.last_text(), api.last_text()
         bot.handle(_bot_cb(7601, "cc", first_name="Ama"))
         texts = api.texts()
         assert creating_text("Ama") in texts, texts
@@ -3224,7 +3234,7 @@ def test_telegram_bot_account_receipts_formatted_and_copy():
     assert html.startswith("<b>✅ SSH ACCOUNT CREATED</b>\n\n"), html
     assert "\n\n👤 Username: <code>john</code>\n🔑 Password: <code>123</code>\n\n" in html, html
     assert "🌐 Host: <code>" in html and "📊 Data: <code>5 GB</code>" in html, html
-    assert "<b>📋 Payload (copy into HTTP Custom)</b>" in html, html
+    assert "<b>🧩 Payload (copy into HTTP Custom)</b>" in html, html
     assert "Payload 1 (Reverse Proxy): <code>CONNECT " in html, html
     assert "Payload 2 (WebSocket): <code>GET / HTTP/1.1" in html, html
     assert ":</b>" not in html, html
@@ -3329,7 +3339,7 @@ def test_telegram_bot_bigger_user_panel_and_new_screens():
     assert "User Panel" in api.last_text() and "Pia" in api.last_text(), api.last_text()
     rows = _last_rows(api)
     assert rows == [
-        ["➕ Create Account", "📋 Menu"],
+        ["🆕 Create Account", "📋 Menu"],
         ["⬅️ Back"],
     ], rows
     assert _last_callbacks(api) == ["db", "mn", "m:main"], _last_callbacks(api)
@@ -3339,15 +3349,16 @@ def test_telegram_bot_bigger_user_panel_and_new_screens():
     assert api.last_text() == "<b>📋 Your Menu ✨</b>", api.last_text()
     assert _last_rows(api) == [
         ["📂 My Accounts", "📡 Monitor"],
-        ["📊 My Data & Days", "🔄 Renew / Top Up"],
-        ["🩺 Can't Connect?", "📈 Usage History"],
-        ["📲 Setup Guide", "🌐 Server Status"],
-        ["💬 Support", "💡 Tips & FAQ"],
-        ["🔔 Notifications", "⚙️ Alert Settings"],
-        ["👤 My Profile", "⬅️ Back"],
+        ["📊 My Data & Days", "🗓️ Renew"],
+        ["➕ Top Up", "🩺 Can't Connect?"],
+        ["🕘 Usage History", "📲 Setup Guide"],
+        ["🖥️ Server Status", "💬 Support"],
+        ["💡 Tips & FAQ", "🔔 Notifications"],
+        ["⚙️ Alert Settings", "👤 My Profile"],
+        ["⬅️ Back", "🏠 Main Menu"],
     ], _last_rows(api)
-    assert _last_callbacks(api) == ["ma", "mon", "md", "rt", "hc", "uh", "sg", "ss", "sp",
-                                   "tf", "nt", "as", "pf", "up"], _last_callbacks(api)
+    assert _last_callbacks(api) == ["ma", "mon", "md", "ren", "top", "hc", "uh", "sg",
+                                   "ss", "sp", "tf", "nt", "as", "pf", "up", "m:main"], _last_callbacks(api)
     _assert_button_rules(api.markups()[-1], "user menu")
     # My Data & Days: own account only, data and days shown; Back -> Menu.
     bot.handle(_bot_cb(7801, "md", first_name="Pia"))
@@ -3450,9 +3461,11 @@ def test_telegram_bot_support_flow():
 
 
 def test_telegram_bot_renew_topup_flow():
-    # Renew / Top Up: only own accounts; renewal and top-up requests wait
-    # for owner approval; top-up adds data only after approval; unlimited
-    # accounts do not need a top-up; non-admin replay is refused.
+    # Renew and Top Up are separate flows: account -> amount -> optional
+    # message/Skip -> review -> Send; owner reviews each kind separately,
+    # can change the amount, reply (request stays open), decline with a
+    # reason; users are told exactly what was granted or why not.
+    from datetime import datetime
     from stack.db import DB
     from stack import xray_accounts as xa
     from stack import bot_store as bs
@@ -3473,97 +3486,231 @@ def test_telegram_bot_renew_topup_flow():
         db.conn.execute("UPDATE accounts SET quota_bytes=? WHERE id=?", (10 * 1024 ** 3, aid))
         db.conn.execute("UPDATE accounts SET quota_bytes=0 WHERE id=?", (free_id,))
         db.conn.commit()
+        before = db.conn.execute("SELECT expires_at FROM accounts WHERE id=?", (aid,)).fetchone()[0]
     finally:
         db.close()
     api = _FakeTelegram()
     bot = _make_bot(api)
-    bot.handle(_bot_cb(8001, "rt", first_name="Tina"))
-    text = api.last_text()
-    assert "Renew / Top Up" in text and "tinaacct1" in text and "tinafree1" in text, text
-    assert "otheracct2" not in text, text
-    _assert_button_rules(api.markups()[-1], "renew topup")
+    # Menu offers separate Renew and Top Up buttons, never a combined one.
+    bot.handle(_bot_cb(8001, "mn", first_name="Tina"))
     cbs = _last_callbacks(api)
-    assert f"rt:r:{aid}" in cbs and f"rt:t:{aid}" in cbs, cbs
-    assert f"rt:r:{oid}" not in cbs and f"rt:t:{oid}" not in cbs, cbs
-    # Renewal request: pending until owner approves; non-admin approve refused.
-    bot.handle(_bot_cb(8001, f"rt:r:{aid}", first_name="Tina"))
-    assert "Renewal requested" in api.last_text(), api.last_text()
+    assert "ren" in cbs and "top" in cbs and "rt" not in cbs, cbs
+    _assert_button_rules(api.markups()[-1], "user menu")
+    # Renew list: own accounts only.
+    bot.handle(_bot_cb(8001, "ren", first_name="Tina"))
+    text = api.last_text()
+    assert "<b>🗓️ Renew</b>" in text and "tinaacct1" in text and "tinafree1" in text, text
+    assert "otheracct2" not in text, text
+    _assert_button_rules(api.markups()[-1], "renew list")
+    cbs = _last_callbacks(api)
+    assert f"ren:a:{aid}" in cbs and f"ren:a:{oid}" not in cbs and "rt" not in cbs, cbs
+    # Another user's account cannot be renewed by replay.
+    bot.handle(_bot_cb(8001, f"ren:a:{oid}", first_name="Tina"))
+    assert "otheracct2" not in api.last_text() and "Renew" in api.last_text(), api.last_text()
+    # Renew: account -> 30 days -> typed message -> review (sample layout).
+    bot.handle(_bot_cb(8001, f"ren:a:{aid}", first_name="Tina"))
+    assert "Renew tinaacct1" in api.last_text(), api.last_text()
+    assert _last_rows(api) == [["⏱️ 7 days", "⏱️ 30 days"], ["✏️ Type days", "❌ Cancel"],
+                               ["⬅️ Back", "🏠 Main Menu"]], _last_rows(api)
+    _assert_button_rules(api.markups()[-1], "renew days")
+    bot.handle(_bot_cb(8001, f"ren:d:{aid}:30", first_name="Tina"))
+    assert "Message for DEIZZEN (optional)" in api.last_text() and "30 days" in api.last_text(), api.last_text()
+    assert _last_rows(api) == [["⏭️ Skip", "❌ Cancel"], ["⬅️ Back", "🏠 Main Menu"]], _last_rows(api)
+    _assert_button_rules(api.markups()[-1], "renew message")
+    bot.handle(_bot_update(8001, "Please extend, I travel next week", first_name="Tina"))
+    text = api.last_text()
+    assert "<b>🗓️ Renewal request</b>" in text, text
+    assert "Account: <code>tinaacct1</code> (VLESS) · expires " in text, text
+    assert "Asking for: <code>30 days</code>" in text, text
+    assert 'Message: <code>"Please extend, I travel next week"</code>' in text, text
+    assert _last_rows(api) == [["📤 Send Request", "✏️ Edit"], ["❌ Cancel"]], _last_rows(api)
+    _assert_button_rules(api.markups()[-1], "renew review")
+    # Edit -> days prompt; pick 30, Skip clears the message.
+    bot.handle(_bot_cb(8001, "ren:edit", first_name="Tina"))
+    assert "Renew tinaacct1" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(8001, f"ren:d:{aid}:30", first_name="Tina"))
+    bot.handle(_bot_cb(8001, "ren:skip", first_name="Tina"))
+    assert "Message: <code>—</code>" in api.last_text(), api.last_text()
+    # Custom typed days: invalid refused kindly, then 30 accepted + message.
+    bot.handle(_bot_cb(8001, "ren:edit", first_name="Tina"))
+    bot.handle(_bot_cb(8001, f"ren:o:{aid}", first_name="Tina"))
+    assert "Type days for tinaacct1" in api.last_text(), api.last_text()
+    _assert_button_rules(api.markups()[-1], "renew type days")
+    bot.handle(_bot_update(8001, "0", first_name="Tina"))
+    assert "Oops" in api.last_text() and "whole number of days" in api.last_text(), api.last_text()
+    bot.handle(_bot_update(8001, "30", first_name="Tina"))
+    bot.handle(_bot_update(8001, "Please extend, I travel next week", first_name="Tina"))
+    bot.handle(_bot_cb(8001, "ren:send", first_name="Tina"))
+    assert "Renewal request sent" in api.last_text(), api.last_text()
     db = DB()
     try:
         pending = bs.list_pending_renewals(db)
         assert len(pending) == 1 and pending[0]["account_id"] == aid, pending
+        assert pending[0]["days"] == 30 and pending[0]["message"] == "Please extend, I travel next week", pending
         renewal_id = pending[0]["id"]
     finally:
         db.close()
-    bot.handle(_bot_cb(8001, f"rr:a:{renewal_id}", first_name="Tina"))
-    assert "DEIZZEN only" in api.last_text(), api.last_text()
-    # Another user's account id cannot be renewed by replay.
-    bot.handle(_bot_cb(8001, f"rt:r:{oid}", first_name="Tina"))
-    assert "otheracct2" not in api.last_text() and "Renew / Top Up" in api.last_text(), api.last_text()
-    # Top up an unlimited account: politely refused, nothing stored.
-    bot.handle(_bot_cb(8001, f"rt:t:{free_id}", first_name="Tina"))
+    # Second tap: already pending, still one row.
+    bot.handle(_bot_cb(8001, f"ren:a:{aid}", first_name="Tina"))
+    assert "Already requested" in api.last_text(), api.last_text()
+    # Top Up list: own accounts only, no Renew callbacks.
+    bot.handle(_bot_cb(8001, "top", first_name="Tina"))
+    text = api.last_text()
+    assert "<b>➕ Top Up</b>" in text and "tinaacct1" in text and "otheracct2" not in text, text
+    cbs = _last_callbacks(api)
+    assert f"top:a:{aid}" in cbs and f"top:a:{oid}" not in cbs and not any(c.startswith("ren:") for c in cbs), cbs
+    _assert_button_rules(api.markups()[-1], "topup list")
+    # Unlimited account: politely refused, nothing stored.
+    bot.handle(_bot_cb(8001, f"top:a:{free_id}", first_name="Tina"))
     assert "Unlimited data" in api.last_text() and "doesn't need a top-up" in api.last_text(), api.last_text()
     db = DB()
     try:
         assert bs.pending_topup(db, free_id) is None
     finally:
         db.close()
-    # Top up a limited account: invalid GB is handled kindly with example.
-    bot.handle(_bot_cb(8001, f"rt:t:{aid}", first_name="Tina"))
+    # Limited account: type GB -> invalid -> 5 -> optional message Skip -> review -> Send.
+    bot.handle(_bot_cb(8001, f"top:a:{aid}", first_name="Tina"))
     assert "Top Up data" in api.last_text() and "10" in api.last_text(), api.last_text()
-    _assert_button_rules(api.markups()[-1], "topup prompt")
+    _assert_button_rules(api.markups()[-1], "topup gb prompt")
     bot.handle(_bot_update(8001, "lots", first_name="Tina"))
-    assert "Oops — let's try that again" in api.last_text() and "for example: 10" in api.last_text(), api.last_text()
+    assert "Oops" in api.last_text() and "for example: 10" in api.last_text(), api.last_text()
     bot.handle(_bot_update(8001, "5", first_name="Tina"))
+    assert "Message for DEIZZEN (optional)" in api.last_text() and "5 GB" in api.last_text(), api.last_text()
+    _assert_button_rules(api.markups()[-1], "topup message")
+    bot.handle(_bot_cb(8001, "top:skip", first_name="Tina"))
+    text = api.last_text()
+    assert "<b>➕ Top-up request</b>" in text and "Asking for: <code>5 GB</code>" in text, text
+    assert "Message: <code>—</code>" in text, text
+    assert _last_rows(api) == [["📤 Send Request", "✏️ Edit"], ["❌ Cancel"]], _last_rows(api)
+    _assert_button_rules(api.markups()[-1], "topup review")
+    bot.handle(_bot_cb(8001, "top:send", first_name="Tina"))
     assert "Top-up requested" in api.last_text() and "5 GB" in api.last_text(), api.last_text()
     db = DB()
     try:
         topups = bs.list_pending_topups(db)
         assert len(topups) == 1 and topups[0]["account_id"] == aid and topups[0]["gb"] == 5, topups
+        assert topups[0]["message"] == "", topups
         topup_id = topups[0]["id"]
         quota_before = db.conn.execute("SELECT quota_bytes FROM accounts WHERE id=?", (aid,)).fetchone()[0]
     finally:
         db.close()
-    # Second top-up tap: already requested.
-    bot.handle(_bot_cb(8001, f"rt:t:{aid}", first_name="Tina"))
-    assert "already requested" in api.last_text(), api.last_text()
-    # Non-admin replaying top-up approval is refused.
-    bot.handle(_bot_cb(8001, f"tp:a:{topup_id}", first_name="Tina"))
+    # Second top-up tap: already pending.
+    bot.handle(_bot_cb(8001, f"top:a:{aid}", first_name="Tina"))
+    assert "already" in api.last_text().lower(), api.last_text()
+    # Non-admin replays are refused.
+    bot.handle(_bot_cb(8001, f"rr:a:{renewal_id}", first_name="Tina"))
     assert "DEIZZEN only" in api.last_text(), api.last_text()
-    # Owner review screen lists both requests and approves the top-up.
+    bot.handle(_bot_cb(8001, f"tp:v:{topup_id}", first_name="Tina"))
+    assert "DEIZZEN only" in api.last_text(), api.last_text()
+    # Owner panel has separate Renewals and Top Ups lists.
     bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
+    cbs = _last_callbacks(api)
+    assert "rn:0" in cbs and "tp:0" in cbs, cbs
     bot.handle(_bot_cb(42, "rn:0", first_name="Deizzen"))
     text = api.last_text()
-    assert "tinaacct1" in text and "renew +30 days" in text and "top up 5 GB" in text, text
+    assert "<b>🗓️ Renewal requests: 1</b>" in text and "tinaacct1" in text, text
+    assert "top-up" not in text.lower(), text
     cbs = _last_callbacks(api)
-    assert f"rr:a:{renewal_id}" in cbs and f"tp:a:{topup_id}" in cbs, cbs
-    _assert_button_rules(api.markups()[-1], "admin renew topup list")
+    assert f"rr:v:{renewal_id}" in cbs and not any(c.startswith("tp:") for c in cbs), cbs
+    _assert_button_rules(api.markups()[-1], "admin renewal list")
+    bot.handle(_bot_cb(42, "tp:0", first_name="Deizzen"))
+    text = api.last_text()
+    assert "<b>➕ Top-up requests: 1</b>" in text and "5 GB" in text, text
+    assert "renewal" not in text.lower(), text
+    cbs = _last_callbacks(api)
+    assert f"tp:v:{topup_id}" in cbs and not any(c.startswith("rr:") for c in cbs), cbs
+    _assert_button_rules(api.markups()[-1], "admin topup list")
+    # Renewal review shows user, account, current days/data, ask and message.
+    bot.handle(_bot_cb(42, f"rr:v:{renewal_id}", first_name="Deizzen"))
+    text = api.last_text()
+    for needle in ("<b>🗓️ Renewal request</b>", "👤 User: Tina", "8001", "tinaacct1", "VLESS",
+                   "Current:", "days left", "Data:", "10.0 GiB",
+                   "Asking for: <code>30 days</code>", "Please extend, I travel next week"):
+        assert needle in text, (needle, text)
+    assert _last_rows(api) == [["✅ Approve", "🎚️ Change Amount"], ["💬 Reply", "🚫 Decline"],
+                               ["⬅️ Back"]], _last_rows(api)
+    _assert_button_rules(api.markups()[-1], "admin renewal detail")
+    # Change Amount to 14 days; approve grants exactly 14 days.
+    bot.handle(_bot_cb(42, f"rr:c:{renewal_id}", first_name="Deizzen"))
+    assert "Change Amount" in api.last_text(), api.last_text()
+    bot.handle(_bot_update(42, "abc", first_name="Deizzen"))
+    assert "whole number" in api.last_text(), api.last_text()
+    bot.handle(_bot_update(42, "14", first_name="Deizzen"))
+    assert "Asking for: <code>14 days</code>" in api.last_text(), api.last_text()
+    assert "Amount changed to <code>14 days</code>" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(42, f"rr:a:{renewal_id}", first_name="Deizzen"))
+    db = DB()
+    try:
+        after = db.conn.execute("SELECT expires_at FROM accounts WHERE id=?", (aid,)).fetchone()[0]
+        def _dt(v):
+            return datetime.strptime(str(v)[:19], "%Y-%m-%dT%H:%M:%S")
+        assert (_dt(after) - _dt(before)).days == 14, (before, after)
+        assert bs.pending_renewal(db, aid) is None
+        notes = [n["text"] for n in bs.recent_notifications(db, 8001)]
+        assert any("14 day(s) added" in n and "approved" in n for n in notes), notes
+        bs.create_renewal(db, 8001, aid, 30, message="Second try")
+        pending2 = bs.pending_renewal(db, aid)
+    finally:
+        db.close()
+    # Reply sends a message and keeps the request open; Decline asks a reason.
+    bot.handle(_bot_cb(42, f"rr:v:{pending2['id']}", first_name="Deizzen"))
+    bot.handle(_bot_cb(42, f"rr:r:{pending2['id']}", first_name="Deizzen"))
+    assert "Reply to Tina" in api.last_text(), api.last_text()
+    _assert_button_rules(api.markups()[-1], "admin reply prompt")
+    bot.handle(_bot_update(42, "Please wait a day", first_name="Deizzen"))
+    assert "Reply sent" in api.last_text() and "still open" in api.last_text(), api.last_text()
+    assert any(str(c) == "8001" and "Message from DEIZZEN" in t and "Please wait a day" in t
+               and "still open" in t for c, t, _m in api.sent), api.sent
+    db = DB()
+    try:
+        assert bs.pending_renewal(db, aid) is not None
+    finally:
+        db.close()
+    bot.handle(_bot_cb(42, f"rr:d:{pending2['id']}", first_name="Deizzen"))
+    assert "Decline request" in api.last_text() and "Skip" in api.last_text(), api.last_text()
+    bot.handle(_bot_update(42, "Payment not received", first_name="Deizzen"))
+    assert "Done" in api.last_text(), api.last_text()
+    db = DB()
+    try:
+        assert bs.pending_renewal(db, aid) is None
+        assert db.conn.execute("SELECT expires_at FROM accounts WHERE id=?", (aid,)).fetchone()[0] == after
+        notes = [n["text"] for n in bs.recent_notifications(db, 8001)]
+        assert any("declined" in n and "Payment not received" in n for n in notes), notes
+    finally:
+        db.close()
+    # Top-up review: change amount to 3 GB, approve adds exactly 3 GB.
+    bot.handle(_bot_cb(42, f"tp:v:{topup_id}", first_name="Deizzen"))
+    text = api.last_text()
+    for needle in ("<b>➕ Top-up request</b>", "tinaacct1", "Current:", "Data:",
+                   "Asking for: <code>5 GB</code>"):
+        assert needle in text, (needle, text)
+    _assert_button_rules(api.markups()[-1], "admin topup detail")
+    bot.handle(_bot_cb(42, f"tp:c:{topup_id}", first_name="Deizzen"))
+    assert "Change Amount" in api.last_text(), api.last_text()
+    bot.handle(_bot_update(42, "3", first_name="Deizzen"))
+    assert "Asking for: <code>3 GB</code>" in api.last_text(), api.last_text()
     bot.handle(_bot_cb(42, f"tp:a:{topup_id}", first_name="Deizzen"))
     db = DB()
     try:
         quota_after = db.conn.execute("SELECT quota_bytes FROM accounts WHERE id=?", (aid,)).fetchone()[0]
-        assert quota_after == quota_before + 5 * 1024 ** 3, (quota_before, quota_after)
+        assert quota_after == quota_before + 3 * 1024 ** 3, (quota_before, quota_after)
         assert bs.pending_topup(db, aid) is None
         notes = [n["text"] for n in bs.recent_notifications(db, 8001)]
-        assert any("top-up" in n.lower() and "approved" in n.lower() for n in notes), notes
-    finally:
-        db.close()
-    # Owner approves the renewal too.
-    bot.handle(_bot_cb(42, f"rr:a:{renewal_id}", first_name="Deizzen"))
-    db = DB()
-    try:
-        assert bs.pending_renewal(db, aid) is None
+        assert any("3 GB" in n and "top-up" in n.lower() and "approved" in n for n in notes), notes
         bs.create_topup(db, 8001, aid, 2)
-        pending2 = bs.pending_topup(db, aid)
-        quota_mid = db.conn.execute("SELECT quota_bytes FROM accounts WHERE id=?", (aid,)).fetchone()[0]
+        pending3 = bs.pending_topup(db, aid)
     finally:
         db.close()
-    bot.handle(_bot_cb(42, f"tp:d:{pending2['id']}", first_name="Deizzen"))
+    # Top-up decline asks optional reason; user is told why.
+    bot.handle(_bot_cb(42, f"tp:d:{pending3['id']}", first_name="Deizzen"))
+    assert "Decline request" in api.last_text(), api.last_text()
+    bot.handle(_bot_update(42, "Already enough data", first_name="Deizzen"))
     db = DB()
     try:
-        assert db.conn.execute("SELECT quota_bytes FROM accounts WHERE id=?", (aid,)).fetchone()[0] == quota_mid
+        assert db.conn.execute("SELECT quota_bytes FROM accounts WHERE id=?", (aid,)).fetchone()[0] == quota_after
+        assert bs.pending_topup(db, aid) is None
         notes = [n["text"] for n in bs.recent_notifications(db, 8001)]
-        assert any("top-up" in n.lower() and "declined" in n.lower() for n in notes), notes
+        assert any("declined" in n and "Already enough data" in n for n in notes), notes
         xa.delete_xray_account(db, "vless", "tinaacct1")
         xa.delete_xray_account(db, "vless", "tinafree1")
         xa.delete_xray_account(db, "vless", "otheracct2")
@@ -3627,9 +3774,9 @@ def test_bot_formatting_rules():
             "linux_username": "fmtuser", "device_limit": 2}
     html = tb._ssh_receipt_html(info, quota_bytes=5 * 1024 ** 3)
     assert html.startswith("<b>✅ SSH ACCOUNT CREATED</b>\n\n👤 Username: <code>fmtuser</code>\n🔑 Password: <code>fmtpass</code>\n\n"), html
-    assert "\n\n🌐 Host: <code>" in html and "\n🌐 IP Address: <code>" in html, html
-    assert "\n\n📅 Expires: <code>" in html and "\n📊 Data: <code>5 GB</code>" in html, html
-    assert "\n📱 Devices: <code>2</code>\n\n<b>📋 Payload (copy into HTTP Custom)</b>\nPayload 1 (Reverse Proxy): <code>" in html, html
+    assert "\n\n🌐 Host: <code>" in html and "\n📍 IP Address: <code>" in html, html
+    assert "\n\n⏳ Expires: <code>" in html and "\n📊 Data: <code>5 GB</code>" in html, html
+    assert "\n📱 Devices: <code>2</code>\n\n<b>🧩 Payload (copy into HTTP Custom)</b>\nPayload 1 (Reverse Proxy): <code>" in html, html
     assert "\nPayload 2 (WebSocket): <code>GET / HTTP/1.1" in html, html
     assert html.endswith("\n\n✅ [SUCCESS] Operation completed."), html
     assert html.count("\n\n") == 5, html
@@ -3646,9 +3793,9 @@ def test_bot_formatting_rules():
     assert "<b>" not in review, review
     block = review.split("\n\n", 1)[1]
     assert block == ("👤 Username: <code>fmtuser</code>\n🔑 Password: <code>fmtpass</code>\n"
-                     "📅 Duration: <code>7 days</code>\n📊 Data: <code>10 GB</code>\n"
+                     "⏱️ Duration: <code>7 days</code>\n📊 Data: <code>10 GB</code>\n"
                      "📱 Devices: <code>2</code>\n⚡ Speed: <code>20 Mbps</code>\n"
-                     "🔐 Account type: <code>SSH</code>"), block
+                     "🏷️ Account type: <code>SSH</code>"), block
 
     data = tb._data_lines(5 * 1024 ** 3, 10 * 1024 ** 3)
     assert data[0].startswith("📊 Data: <code>") and "<b>" not in data[0], data
@@ -3674,22 +3821,22 @@ def test_bot_formatting_rules():
     bot.handle(_bot_cb(8801, "pf", first_name="Fay"))
     text = api.last_text()
     assert text.count("<b>") == 1 and "<b>👤 My Profile</b>" in text, text
-    assert "🙂 Name: <code>Fay</code>\n🆔 ID: <code>8801</code>\n💬 Username: <code>" in text, text
-    assert "</code>\n📅 Joined: " in text, text
+    assert "Name: <code>Fay</code>\n🆔 ID: <code>8801</code>\n👤 Username: <code>" in text, text
+    assert "</code>\n🌱 Joined: " in text and "🕰️ Time Zone: <code>UTC</code>" in text, text
     assert "<b>Name" not in text and "<b>ID" not in text and "<b>Username" not in text, text
     # Account detail: plain labels, one field per line, no blank lines between fields.
     bot.handle(_bot_cb(8801, f"ac:{aid}", first_name="Fay"))
     text = api.last_text()
     assert text.startswith("<b>🟢 fmtacct · SSH</b>\n\n"), text
     assert "Status: 🟢 Active\n📊 Used 2.0 GiB of 10.0 GiB · 8.0 GiB left\n" in text, text
-    assert re.search(r"\n⏳ \d+ days? left\n📅 \d{2} [A-Z][a-z]{2} \d{4}\n📱 Devices: 2", text), text
+    assert re.search(r"\n⏳ Expires: \d{2} [A-Z][a-z]{2} \d{4} \(\d+ days? left\)\n📱 Devices: 2", text), text
     assert ":</b>" not in text, text
     # My Data & Days: username is not bold; days and expiry are separate lines.
     bot.handle(_bot_cb(8801, "md", first_name="Fay"))
     text = api.last_text()
     assert text.count("<b>") == 1 and "<b>📊 My Data & Days</b>" in text, text
     assert "🟢 fmtacct · SSH\n📊 2.0 GiB of 10.0 GiB used 😊 8.0 GiB left\n" in text, text
-    assert re.search(r"\n📅 \d+ days? left\nexpires \d{2} [A-Z][a-z]{2} \d{4}$", text), text
+    assert re.search(r"\n⏳ \d+ days? left\nexpires \d{2} [A-Z][a-z]{2} \d{4}$", text), text
     # Monitor SSH: bold title and section headings only; fields plain, one per line.
     cfg = {"DOMAIN": "node.example.com", "PUBLIC_IP": "203.0.113.10", "TLS_PORT": "443"}
     with patch("stack.state.load", return_value=cfg), \
@@ -3699,16 +3846,16 @@ def test_bot_formatting_rules():
     for line in text.split("\n"):
         if "<b>" in line:
             assert re.fullmatch(r"<b>[^<]+</b>", line), line
-    assert "<b>🔐 LOGIN</b>\n👤 Username: <code>fmtacct</code>\n🔑 Password: <code>moon42</code>\n\n" in text, text
-    assert "\n\n<b>🌐 SERVER</b>\n🌐 IP Address: <code>" in text, text
-    assert "\n\n<b>📅 SUBSCRIPTION</b>\n📆 Created: <code>" in text, text
+    assert "<b>🚪 LOGIN</b>\n👤 Username: <code>fmtacct</code>\n🔑 Password: <code>moon42</code>\n\n" in text, text
+    assert "\n\n<b>🖥️ SERVER</b>\n📍 IP Address: <code>" in text, text
+    assert "\n\n<b>🧾 SUBSCRIPTION</b>\n🌱 Created: <code>" in text, text
     assert "\n📊 Data: <code>" in text and "\n📱 Devices: <code>" in text, text
     assert ":</b>" not in text, text
     # Usage History: fields stay in one block, no blank line between them.
     bot.handle(_bot_cb(8801, f"uh:{aid}", first_name="Fay"))
     text = api.last_text()
-    assert text.startswith("<b>📈 Usage History · fmtacct</b>\n\n"), text
-    assert re.search(r"📆 This month: <code>[^<]+</code>\n🕒 Recording began: <code>", text), text
+    assert text.startswith("<b>🕘 Usage History · fmtacct</b>\n\n"), text
+    assert re.search(r"📈 This month: <code>[^<]+</code>\n🕒 Recording began: <code>", text), text
     assert ":</b>" not in text, text
     # Admin users list: title bold, each count on its own line.
     bot.handle(_bot_cb(42, "us:0", first_name="Deizzen"))
@@ -3719,12 +3866,12 @@ def test_bot_formatting_rules():
     # Admin user detail: one field per line, plain values kept tappable.
     bot.handle(_bot_cb(42, "ud:8801", first_name="Deizzen"))
     text = api.last_text()
-    assert text.startswith("<b>👤 Fay · 🟢 Active</b>\n🆔 <code>8801</code>\n📅 Joined "), text
-    assert "\n📦 " in text and "\n🗂️ 1 accounts" in text, text
+    assert text.startswith("<b>👤 Fay · 🟢 Active</b>\n🆔 <code>8801</code>\n🌱 Joined "), text
+    assert "\n📦 " in text and "\n📂 1 accounts" in text, text
     # Admin accounts list: title bold, each count and filter on its own line.
     bot.handle(_bot_cb(42, "aa:0", first_name="Deizzen"))
     text = api.last_text()
-    assert text.startswith("<b>🗂️ Accounts: "), text
+    assert text.startswith("<b>📂 Accounts: "), text
     for needle in ("\n🔐 SSH ", "\n🔷 Trojan ", "\n🚀 VLESS ", "\n💎 VMess ",
                    "\n🟢 Active ", "\n🟡 Expiring ", "\n🔴 Expired ", "\n⏸️ Off ",
                    "\nFilter: "):
@@ -3762,6 +3909,29 @@ def test_bot_qr_encoder_matrix_and_png():
     png, modules = bot_qr.make_qr_png(link)
     assert modules == 53 and png.startswith(b"\x89PNG\r\n\x1a\n")
     assert b"IHDR" in png and b"IEND" in png
+    # Quiet zone on both left and right: decompressed PNG rows must each be
+    # exactly width + 1 bytes (filter byte + pixels) and start/end with white.
+    import struct, zlib
+    width, height = struct.unpack(">II", png[16:24])
+    pos, idat = 8, b""
+    while pos < len(png):
+        length = struct.unpack(">I", png[pos:pos + 4])[0]
+        tag = png[pos + 4:pos + 8]
+        if tag == b"IDAT":
+            idat += png[pos + 8:pos + 8 + length]
+        pos += 12 + length
+    raw_pixels = zlib.decompress(idat)
+    assert len(raw_pixels) == height * (width + 1), (len(raw_pixels), width, height)
+    scale, border = 6, 4
+    quiet = b"\xff" * (border * scale)
+    assert width == (len(matrix) + 2 * border) * scale and height == width
+    stride = width + 1
+    for y in range(height):
+        row = raw_pixels[y * stride:(y + 1) * stride]
+        assert row[0] == 0
+        assert row[1:1 + len(quiet)] == quiet, y
+        assert row[-len(quiet):] == quiet, y
+    assert raw_pixels[border * scale * stride + 1 + border * scale] == 0
     assert len(bot_qr.make_qr_matrix("HELLO")) == 21
     assert len(bot_qr.make_qr_matrix("x" * 600)) > 53
     try:
@@ -3807,12 +3977,18 @@ def test_telegram_bot_monitor_lists_screens_and_ownership():
            "SSH_WS_PORT": "80", "TLS_PORT": "443"}
     api = _FakeTelegram()
     bot = _make_bot(api)
-    # Monitor home.
+    # Monitor home: overview with own accounts, safe totals, refresh/back.
     bot.handle(_bot_cb(8101, "mon", first_name="John"))
-    assert api.last_text() == tb.monitor_home_text("John"), api.last_text()
-    assert "Hi John" in api.last_text() and "Which would you like to see?" in api.last_text()
-    assert _last_rows(api) == [["🔐 SSH", "⚡ Xray"], ["⬅️ Back"]], _last_rows(api)
-    assert _last_callbacks(api) == ["mon:ssh", "mon:xr", "mn"]
+    text = api.last_text()
+    assert text.startswith("<b>📡 John's Server Monitor</b>"), text
+    assert "📂 Active accounts: 3 of 3" in text, text
+    assert "👤 johnmon (SSH)" in text and "👤 johnvless (VLESS)" in text, text
+    assert "otherm" not in text and "otherv" not in text, text
+    assert "📅 Data today: 0 B" in text and "📈 This month: 0 B" in text, text
+    assert "🕒 Updated " in text, text
+    assert "203.0.113" not in text and "CPU" not in text and "XRAY_API" not in text, text
+    assert _last_rows(api) == [["🔐 SSH", "🧬 Xray"], ["🔄 Refresh", "⬅️ Back"]], _last_rows(api)
+    assert _last_callbacks(api) == ["mon:ssh", "mon:xr", "mon", "mn"]
     _assert_button_rules(api.markups()[-1], "monitor home")
     # SSH list: only own SSH accounts, with a status dot.
     bot.handle(_bot_cb(8101, "mon:ssh", first_name="John"))
@@ -3844,20 +4020,20 @@ def test_telegram_bot_monitor_lists_screens_and_ownership():
          patch("stack.online.snapshot", return_value=snake):
         bot.handle(_bot_cb(8101, f"mo:{ssh_id}", first_name="John"))
     text = api.last_text()
-    for needle in ("<b>👤 John's SSH Account · 🟢 Active</b>", "<b>🔐 LOGIN</b>",
+    for needle in ("<b>👤 John's SSH Account · 🟢 Active</b>", "<b>🚪 LOGIN</b>",
                    "👤 Username: <code>johnmon</code>",
                    "🔑 Password: <code>moon42</code>",
-                   "<b>🌐 SERVER</b>", "🌐 IP Address: <code>203.0.113.10</code>",
-                   "💻 Host: <code>node.example.com</code>",
-                   "📡 SSH-WS: <code>80</code>",
+                   "<b>🖥️ SERVER</b>", "📍 IP Address: <code>203.0.113.10</code>",
+                   "🌐 Host: <code>node.example.com</code>",
+                   "🔌 SSH-WS: <code>80</code>",
                    "<b>🔐 SSH FORMAT</b>",
                    "<code>node.example.com:80@johnmon:moon42</code>",
-                   "<b>📋 PAYLOAD 1 (REVERSE PROXY)</b>",
+                   "<b>🧩 PAYLOAD 1</b>",
                    "<code>CONNECT node.example.com:GET HTTP/1.1[crlf]Host: [host_port][crlf][crlf]</code>",
-                   "<b>📋 PAYLOAD 2 (WEBSOCKET)</b>",
+                   "<b>🧩 PAYLOAD 2</b>",
                    "<code>GET / HTTP/1.1[crlf]Host: node.example.com[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]</code>",
-                   "<b>📅 SUBSCRIPTION</b>", "📆 Created: <code>",
-                   "📅 Expires: <code>", "left ⏳)</code>",
+                   "<b>🧾 SUBSCRIPTION</b>", "🌱 Created: <code>",
+                   "⏳ Expires: <code>", "left)</code>",
                    "📊 Data: <code>▓▓▓▓░░░░░░</code>",
                    "Used 12.0 GiB · Left 18.0 GiB · Total 30.0 GiB",
                    "📱 Devices: <code>1 connected of 2 allowed</code>",
@@ -3885,20 +4061,20 @@ def test_telegram_bot_monitor_lists_screens_and_ownership():
          patch("stack.online.snapshot", return_value=_bot_snap(xray_emails=["johnvless@vless"])):
         bot.handle(_bot_cb(8101, f"mo:{vless_id}", first_name="John"))
     text = api.last_text()
-    for needle in ("<b>🚀 John's VLESS Account · 🟢 Active</b>", "<b>👤 LOGIN</b>",
+    for needle in ("<b>🚀 John's VLESS Account · 🟢 Active</b>", "<b>🚪 LOGIN</b>",
                    "👤 Username: <code>johnvless</code>",
                    f"🆔 ID: <code>{cred}</code>",
-                   "<b>🌐 SERVER</b>", "💻 Host: <code>node.example.com</code>",
+                   "<b>🖥️ SERVER</b>", "🌐 Host: <code>node.example.com</code>",
                    "🔌 Port: <code>443</code>",
-                   "📡 Network: <code>WebSocket (ws)</code>",
+                   "🛰️ Network: <code>WebSocket (ws)</code>",
                    "🔒 Security: <code>TLS</code>",
                    "🪪 SNI: <code>node.example.com</code>",
-                   "📂 Path: <code>/vless</code>",
+                   "🛣️ Path: <code>/vless</code>",
                    "<b>🔗 VLESS LINK</b>", "<code>vless://" + cred,
-                   "<b>📅 SUBSCRIPTION</b>",
+                   "<b>🧾 SUBSCRIPTION</b>", "⏳ Expires: <code>", "left)</code>",
                    "📊 Data: <code>▓▓░░░░░░░░</code>",
                    "Used 6.0 GiB · Left 24.0 GiB · Total 30.0 GiB",
-                   "📡 Status: <code>Online now 🟢</code>"):
+                   "🔎 Status: <code>Online now 🟢</code>"):
         assert needle in text, (needle, text)
     cbs = _last_callbacks(api)
     assert cbs == [f"mo:rst:{vless_id}", f"mo:off:{vless_id}", f"mo:cp:{vless_id}",
@@ -3908,11 +4084,11 @@ def test_telegram_bot_monitor_lists_screens_and_ownership():
     with patch("stack.state.load", return_value=cfg), \
          patch("stack.online.snapshot", return_value=_bot_snap(xray_emails=[])):
         bot.handle(_bot_cb(8101, f"mo:r:{vless_id}", first_name="John"))
-    assert "📡 Status: <code>Offline now ⚪</code>" in api.last_text(), api.last_text()
+    assert "🔎 Status: <code>Offline now 🔴</code>" in api.last_text(), api.last_text()
     with patch("stack.state.load", return_value=cfg), \
          patch("stack.online.snapshot", return_value=_bot_snap(xray_available=False)):
         bot.handle(_bot_cb(8101, f"mo:r:{vless_id}", first_name="John"))
-    assert "📡 Status:" not in api.last_text(), api.last_text()
+    assert "🔎 Status:" not in api.last_text(), api.last_text()
     # Trojan screen shows Password and Reset Password.
     with patch("stack.state.load", return_value=cfg), \
          patch("stack.online.snapshot", return_value=_bot_snap()):
@@ -3988,7 +4164,7 @@ def test_telegram_bot_monitor_locked_reasons():
             text = api.last_text()
             assert reason_line in text and "Let's get you back online 😊" in text, (reason_line, text)
             cbs = _last_callbacks(api)
-            assert "rt" in cbs and "up" not in cbs, cbs
+            assert "ren" in cbs and "up" not in cbs, cbs
             assert not any((cb or "").startswith(("mo:on", "mo:ony")) for cb in cbs), cbs
             assert f"mo:{aid}" not in cbs, cbs
             _assert_button_rules(api.markups()[-1], "locked account")
@@ -4222,13 +4398,17 @@ def test_telegram_bot_monitor_ssh_actions():
             assert bs.get_setting(db, f"user_off:{aid}", "") == ""
         finally:
             db.close()
-        # Disconnect All: confirm, Keep Current, success only when confirmed.
+        # End Sessions: exact confirm, Cancel changes nothing, End Sessions runs.
         bot.handle(_bot_cb(8301, f"mo:dis:{aid}", first_name="John"))
-        assert "Disconnect every connected device on <code>actssh</code>? 📵" in api.last_text(), api.last_text()
-        assert _last_callbacks(api) == [f"mo:disy:{aid}", f"mo:pwk:{aid}"]
-        _assert_button_rules(api.markups()[-1], "ssh disconnect confirm")
+        assert api.last_text() == tb.disconnect_confirm_text(), api.last_text()
+        assert "✂️ End all current connections?" in api.last_text(), api.last_text()
+        assert "Your own devices will reconnect if auto-reconnect is on 🔁" in api.last_text(), api.last_text()
+        assert "To keep someone else out, change your password 🔑" in api.last_text(), api.last_text()
+        assert _last_rows(api) == [["✅ End Sessions", "🔑 Change Password"], ["❌ Cancel"]], _last_rows(api)
+        assert _last_callbacks(api) == [f"mo:disy:{aid}", f"mo:pw:{aid}", f"mo:v:{aid}"]
+        _assert_button_rules(api.markups()[-1], "ssh end sessions confirm")
         with patch.object(al, "disconnect_ssh_sessions") as nope:
-            bot.handle(_bot_cb(8301, f"mo:pwk:{aid}", first_name="John"))
+            bot.handle(_bot_cb(8301, f"mo:v:{aid}", first_name="John"))
             assert not nope.called
         with patch.object(al, "disconnect_ssh_sessions", return_value={"disconnected": 2}), \
              patch("stack.online.snapshot", return_value=_bot_snap()):
@@ -4245,7 +4425,7 @@ def test_telegram_bot_monitor_ssh_actions():
         # Copy Details: one clean tap-to-copy message with both payloads.
         bot.handle(_bot_cb(8301, f"mo:cp:{aid}", first_name="John"))
         text = api.last_text()
-        assert text.startswith("<b>📋 Copy Details</b>"), text
+        assert text.startswith("<b>📄 Copy Details</b>"), text
         assert "<code>SSH ACCOUNT · actssh" in text, text
         assert f"Password: {changed[-1]}" in text and "Username: actssh" in text, text
         assert "Payload 1 (Reverse Proxy): CONNECT node.example.com:GET HTTP/1.1[crlf]Host: [host_port][crlf][crlf]" in text, text
@@ -4521,12 +4701,13 @@ def test_telegram_bot_cant_connect_checks():
             assert needle in text, (needle, text)
         assert "hcpass7" not in text and "CONNECT " not in text, text
         assert _last_callbacks(api) == [f"hc:dis:{aid}", f"hc:rep:{aid}", "hc"], _last_callbacks(api)
-        assert _last_rows(api) == [["🔌 Disconnect All", "📨 Report to DEIZZEN"], ["⬅️ Back"]], _last_rows(api)
+        assert _last_rows(api) == [["✂️ End Sessions", "📨 Report to DEIZZEN"], ["⬅️ Back"]], _last_rows(api)
         _assert_button_rules(api.markups()[-1], "cant connect ssh")
-        # Disconnect All: confirm first; Keep Current changes nothing.
+        # End Sessions: exact confirm first; Cancel changes nothing.
         bot.handle(_bot_cb(8501, f"hc:dis:{aid}", first_name="John"))
         assert api.last_text() == tb.disconnect_confirm_text("hcuser", "John"), api.last_text()
-        assert _last_callbacks(api) == [f"hc:dsy:{aid}", f"hc:{aid}"]
+        assert _last_rows(api) == [["✅ End Sessions", "🔑 Change Password"], ["❌ Cancel"]], _last_rows(api)
+        assert _last_callbacks(api) == [f"hc:dsy:{aid}", f"mo:pw:{aid}", f"hc:{aid}"], _last_callbacks(api)
         _assert_button_rules(api.markups()[-1], "cant connect disconnect confirm")
         with patch.object(al, "disconnect_ssh_sessions") as nope:
             bot.handle(_bot_cb(8501, f"hc:{aid}", first_name="John"))
@@ -4570,7 +4751,7 @@ def test_telegram_bot_cant_connect_checks():
         # Expired account: check reports it and the tip suggests renewal.
         bot.handle(_bot_cb(8501, f"hc:{exp_id}", first_name="John"))
         text = api.last_text()
-        assert "⚠️ Account has expired" in text and "Request a renewal" in text, text
+        assert "⚠️ Account has expired" in text and "Tap 🗓️ Renew" in text, text
     # Server offline is reported honestly; report still works and hides secrets.
     with patch("stack.health.checks", return_value=bad_health), \
          patch("stack.online.snapshot", return_value=_bot_snap(xray_emails=[])):
@@ -4645,10 +4826,10 @@ def test_telegram_bot_usage_history_recorded_only():
     # SSH account: today 1 GiB, week 1 GiB, month 1 GiB, began 40 days ago.
     bot.handle(_bot_cb(8601, f"uh:{aid}", first_name="John"))
     text = api.last_text()
-    assert "<b>📈 Usage History · uhssh</b>" in text, text
+    assert "<b>🕘 Usage History · uhssh</b>" in text, text
     assert "📅 Today: <code>1.0 GiB</code>" in text, text
-    assert "🗓️ This week: <code>1.0 GiB</code>" in text, text
-    assert "📆 This month: <code>1.0 GiB</code>" in text, text
+    assert "📆 This week: <code>1.0 GiB</code>" in text, text
+    assert "📈 This month: <code>1.0 GiB</code>" in text, text
     from stack import telegram_bot as tb
     assert f"🕒 Recording began: <code>{tb._fmt_local_datetime(old_ts, bot._tz_name())}</code>" in text, text
     assert "Only samples the server has recorded are shown" in text, text
@@ -4658,10 +4839,10 @@ def test_telegram_bot_usage_history_recorded_only():
     # Xray account: DB usage + protocol usage added together (2 GiB today).
     bot.handle(_bot_cb(8601, f"uh:{xid}", first_name="John"))
     text = api.last_text()
-    assert "<b>📈 Usage History · uhxray</b>" in text and "(VLESS)" in text, text
+    assert "<b>🕘 Usage History · uhxray</b>" in text and "(VLESS)" in text, text
     assert "📅 Today: <code>2.0 GiB</code>" in text, text
-    assert "🗓️ This week: <code>2.0 GiB</code>" in text, text
-    assert "📆 This month: <code>2.0 GiB</code>" in text, text
+    assert "📆 This week: <code>2.0 GiB</code>" in text, text
+    assert "📈 This month: <code>2.0 GiB</code>" in text, text
     # No samples yet: honest message, recording began "not yet".
     bot.handle(_bot_cb(8601, f"uh:{nosamples}", first_name="John"))
     text = api.last_text()
@@ -5029,7 +5210,7 @@ def test_telegram_bot_user_panel_menu_navigation():
     bot = _make_bot(api)
     bot.handle(_bot_cb(8901, "up", first_name="Mia"))
     assert "User Panel" in api.last_text() and "Mia" in api.last_text(), api.last_text()
-    assert _last_rows(api) == [["➕ Create Account", "📋 Menu"], ["⬅️ Back"]], _last_rows(api)
+    assert _last_rows(api) == [["🆕 Create Account", "📋 Menu"], ["⬅️ Back"]], _last_rows(api)
     assert _last_callbacks(api) == ["db", "mn", "m:main"], _last_callbacks(api)
     _assert_button_rules(api.markups()[-1], "slim user panel")
     # Create Account opens the type picker straight from the panel.
@@ -5040,15 +5221,16 @@ def test_telegram_bot_user_panel_menu_navigation():
     assert api.last_text() == tb.menu_text("Mia") == "<b>📋 Your Menu ✨</b>", api.last_text()
     expected_rows = [
         ["📂 My Accounts", "📡 Monitor"],
-        ["📊 My Data & Days", "🔄 Renew / Top Up"],
-        ["🩺 Can't Connect?", "📈 Usage History"],
-        ["📲 Setup Guide", "🌐 Server Status"],
-        ["💬 Support", "💡 Tips & FAQ"],
-        ["🔔 Notifications", "⚙️ Alert Settings"],
-        ["👤 My Profile", "⬅️ Back"],
+        ["📊 My Data & Days", "🗓️ Renew"],
+        ["➕ Top Up", "🩺 Can't Connect?"],
+        ["🕘 Usage History", "📲 Setup Guide"],
+        ["🖥️ Server Status", "💬 Support"],
+        ["💡 Tips & FAQ", "🔔 Notifications"],
+        ["⚙️ Alert Settings", "👤 My Profile"],
+        ["⬅️ Back", "🏠 Main Menu"],
     ]
-    expected_cbs = ["ma", "mon", "md", "rt", "hc", "uh", "sg", "ss", "sp", "tf",
-                    "nt", "as", "pf", "up"]
+    expected_cbs = ["ma", "mon", "md", "ren", "top", "hc", "uh", "sg", "ss", "sp",
+                    "tf", "nt", "as", "pf", "up", "m:main"]
     assert _last_rows(api) == expected_rows, _last_rows(api)
     assert _last_callbacks(api) == expected_cbs, _last_callbacks(api)
     _assert_button_rules(api.markups()[-1], "user menu")
@@ -5064,7 +5246,7 @@ def test_telegram_bot_user_panel_menu_navigation():
         assert _last_callbacks(api) == expected_cbs, (item, _last_callbacks(api))
     # Menu Back returns to the slim User Panel.
     bot.handle(_bot_cb(8901, "up", first_name="Mia"))
-    assert _last_rows(api) == [["➕ Create Account", "📋 Menu"], ["⬅️ Back"]], _last_rows(api)
+    assert _last_rows(api) == [["🆕 Create Account", "📋 Menu"], ["⬅️ Back"]], _last_rows(api)
     # Approval notice: no extra Get Started step, straight to User Panel.
     assert "Get Started" not in tb.approved_text("Mia") and "User Panel" in tb.approved_text("Mia")
     assert [b["callback_data"] for r in tb.status_markup("Mia", "approved")["inline_keyboard"] for b in r] == ["up"]
@@ -6267,6 +6449,273 @@ def test_phase1_domain_rollback_catches_systemexit():
     assert "except (Exception, SystemExit)" in text, "rollback must catch SystemExit"
 
 
+def test_bot_emoji_central_list_and_single_meaning():
+    # One central emoji list: no duplicate values, and each field icon has
+    # one meaning on any single screen.
+    from unittest.mock import patch
+    from datetime import datetime, timezone
+    from stack import telegram_bot as tb, bot_emoji
+    from stack.db import DB
+    from stack import xray_accounts as xa
+    values = list(bot_emoji.EMOJI.values())
+    assert len(values) == len(set(values)), "duplicate emoji in central list"
+    for key, icon in bot_emoji.EMOJI.items():
+        assert _EMOJI_RE.search(icon), (key, icon)
+    assert bot_emoji.EMOJI["monitor"] == "📡" and bot_emoji.EMOJI["xray"] == "🧬"
+    assert bot_emoji.EMOJI["ssh"] == "🔐" and bot_emoji.EMOJI["speed"] == "⚡"
+    assert bot_emoji.EMOJI["server"] == "🖥️" and bot_emoji.EMOJI["ip"] == "📍"
+    assert bot_emoji.EMOJI["host"] == "🌐" and bot_emoji.EMOJI["port"] == "🔌"
+    assert bot_emoji.EMOJI["subscription"] == "🧾" and bot_emoji.EMOJI["created"] == "🌱"
+    assert bot_emoji.EMOJI["expires"] == "⏳"
+    assert bot_emoji.EMOJI["password"] == "🔑"
+    assert bot_emoji.EMOJI["end_sessions"] == "✂️" and bot_emoji.EMOJI["refresh"] == "🔄"
+    assert bot_emoji.EMOJI["renew"] == "🗓️" and bot_emoji.EMOJI["top_up"] == "➕"
+    assert tb.EMOJI == bot_emoji.EMOJI
+
+    def field_meanings(text, label):
+        meanings = {}
+        for line in text.splitlines():
+            plain = line.replace("<b>", "").replace("</b>", "")
+            m = re.match(r"^(\S+) ([A-Za-z][A-Za-z0-9 /_-]*?)(?: \d+)?:", plain)
+            if not m:
+                continue
+            icon, name = m.group(1), m.group(2).strip().lower()
+            if icon not in values:
+                continue
+            name = re.sub(r" \d+$", "", name)
+            meanings.setdefault(icon, set()).add(name)
+        for icon, names in meanings.items():
+            assert len(names) == 1, (label, icon, names)
+        return meanings
+
+    info = {"username": "john", "password": "123", "expires_at": "2027-01-25T00:00:00Z",
+            "linux_username": "john", "device_limit": 2}
+    field_meanings(tb._ssh_receipt_html(info, quota_bytes=5 * 1024 ** 3), "ssh receipt")
+    cfg = {"DOMAIN": "example.com", "PUBLIC_IP": "203.0.113.9", "TLS_PORT": "443"}
+    with patch("stack.state.load", return_value=cfg), \
+         patch.object(xa, "share_link", return_value="vless://demo"):
+        xhtml = tb._xray_receipt_html("vless", {"username": "bob", "credential": "c1",
+                                                "expires_at": "2027-01-25T00:00:00Z",
+                                                "email": "bob@vless"}, quota_bytes=20 * 1024 ** 3)
+    field_meanings(xhtml, "xray receipt")
+    field_meanings(tb.monitor_home_text("John", {
+        "active": 1, "total": 1, "online": "SSH 1", "data_today": "1.0 GiB",
+        "data_month": "2.0 GiB", "updated": "14:05",
+        "accounts": [{"username": "john", "proto": "SSH", "dot": "🟢", "state": "online"}],
+    }), "monitor overview")
+    field_meanings(tb.wiz_review_text(
+        "ssh", {"username": "u", "password": "p", "days": 7, "quota_gb": 5, "device_limit": 2},
+        {"speed_mbps": 20}, "John"), "wizard review")
+    _bot_clean_slate()
+    _approve_user(9301, "Emo", "emo")
+    db = DB()
+    try:
+        aid = _db_ssh_account(db, "emoacct", 9301, days=20, password="moon42", quota_gb=5)
+        now_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        db.conn.execute(
+            "INSERT INTO usage_samples(ts, account_id, protocol, email, uplink_bytes, downlink_bytes) "
+            "VALUES (?, ?, 'ssh', 'emoacct', 0, ?)", (now_ts, aid, 1024 ** 3))
+        db.conn.commit()
+    finally:
+        db.close()
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    bot.handle(_bot_cb(9301, "pf", first_name="Emo"))
+    field_meanings(api.last_text(), "profile")
+    bot.handle(_bot_cb(9301, "md", first_name="Emo"))
+    field_meanings(api.last_text(), "my data days")
+    with patch("stack.state.load", return_value=cfg), \
+         patch("stack.online.snapshot", return_value=_bot_snap({"emoacct": 1})):
+        bot.handle(_bot_cb(9301, f"mo:{aid}", first_name="Emo"))
+    field_meanings(api.last_text(), "monitor ssh")
+    bot.handle(_bot_cb(9301, f"uh:{aid}", first_name="Emo"))
+    field_meanings(api.last_text(), "usage history")
+    db = DB()
+    try:
+        db.conn.execute("DELETE FROM usage_samples WHERE account_id=?", (aid,))
+        for table in ("ssh_account_map", "ssh_password_vault", "bot_ownership"):
+            db.conn.execute(f"DELETE FROM {table} WHERE account_id=?", (aid,))
+        db.conn.execute("DELETE FROM accounts WHERE id=?", (aid,))
+        db.conn.commit()
+    finally:
+        db.close()
+
+
+def test_telegram_bot_timezone_defaults_and_user_zone():
+    # Default zone is Africa/Nairobi everywhere; each user picks a zone
+    # (common list or typed IANA name, validated); dates and totals use it;
+    # the stored expiry timestamp itself never changes.
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+    from stack import telegram_bot as tb, bot_store as bs
+    from stack.db import DB
+    assert tb.DEFAULT_TIMEZONE == "Africa/Nairobi"
+    env = TEST_DIR / "bot-tz-default.env"
+    env.write_text("BOT_TOKEN=123:fake\nADMIN_ID=42\n")
+    assert tb.load_bot_config(str(env))["BOT_TIMEZONE"] == "Africa/Nairobi"
+    env2 = TEST_DIR / "bot-tz-save.env"
+    if env2.exists():
+        env2.unlink()
+    merged = tb.save_bot_config({"BOT_TOKEN": "123:fake", "ADMIN_ID": "42"}, path=str(env2))
+    assert merged["BOT_TIMEZONE"] == "Africa/Nairobi"
+    assert tb.Bot(_FakeTelegram(), "42", config={})._tz_name() == "Africa/Nairobi"
+    assert tb.valid_timezone("Europe/London") and not tb.valid_timezone("Not/AZone")
+    _bot_clean_slate()
+    _approve_user(9101, "Zed", "zed")
+    db = DB()
+    try:
+        aid = _db_ssh_account(db, "tzacct", 9101, days=20, quota_gb=5)
+        db.conn.execute("UPDATE accounts SET expires_at=? WHERE id=?",
+                        ("2027-01-25T23:30:00Z", aid))
+        db.conn.commit()
+    finally:
+        db.close()
+    api = _FakeTelegram()
+    bot = tb.Bot(api, "42", config={})
+    bot.handle(_bot_cb(9101, "pf", first_name="Zed"))
+    text = api.last_text()
+    assert "🕰️ Time Zone: <code>Africa/Nairobi</code>" in text, text
+    assert "tz" in _last_callbacks(api), _last_callbacks(api)
+    _assert_button_rules(api.markups()[-1], "profile timezone")
+    bot.handle(_bot_cb(9101, "tz", first_name="Zed"))
+    text = api.last_text()
+    assert "<b>🕰️ Time Zone</b>" in text and "Africa/Nairobi" in text, text
+    cbs = _last_callbacks(api)
+    idx_london = tb.COMMON_TIMEZONES.index("Europe/London")
+    idx_nairobi = tb.COMMON_TIMEZONES.index("Africa/Nairobi")
+    assert "tz:t" in cbs and f"tz:i:{idx_london}" in cbs and "mn" not in cbs, cbs
+    _assert_button_rules(api.markups()[-1], "timezone choices")
+    # Typed zone: invalid refused and kept; valid saved.
+    bot.handle(_bot_cb(9101, "tz:t", first_name="Zed"))
+    assert "Type a Time Zone" in api.last_text(), api.last_text()
+    _assert_button_rules(api.markups()[-1], "timezone typed prompt")
+    bot.handle(_bot_update(9101, "Not/AZone", first_name="Zed"))
+    assert "not found" in api.last_text() or "not a valid time zone" in api.last_text(), api.last_text()
+    db = DB()
+    try:
+        assert bs.get_user_timezone(db, 9101) in ("", None), bs.get_user_timezone(db, 9101)
+    finally:
+        db.close()
+    bot.handle(_bot_update(9101, "Europe/London", first_name="Zed"))
+    assert "Time Zone saved" in api.last_text() and "Europe/London" in api.last_text(), api.last_text()
+    db = DB()
+    try:
+        assert bs.get_user_timezone(db, 9101) == "Europe/London"
+    finally:
+        db.close()
+    # Receipt date is shown in the user's zone; stored expiry is unchanged.
+    bot.handle(_bot_cb(9101, f"sd:{aid}", first_name="Zed"))
+    assert "Expires: <code>25 Jan 2027</code>" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(9101, "tz", first_name="Zed"))
+    rows = _last_rows(api)
+    assert any("✅ Europe/London" in row for row in rows), rows
+    bot.handle(_bot_cb(9101, f"tz:i:{idx_nairobi}", first_name="Zed"))
+    bot.handle(_bot_cb(9101, f"sd:{aid}", first_name="Zed"))
+    assert "Expires: <code>26 Jan 2027</code>" in api.last_text(), api.last_text()
+    db = DB()
+    try:
+        assert bs.get_user_timezone(db, 9101) == "Africa/Nairobi"
+        assert db.conn.execute("SELECT expires_at FROM accounts WHERE id=?", (aid,)).fetchone()[0] == "2027-01-25T23:30:00Z"
+    finally:
+        db.close()
+    # Usage Today bounds follow the chosen zone.
+    bounds = bot._usage_bounds("Africa/Nairobi")
+    now_local = datetime.now(ZoneInfo("Africa/Nairobi"))
+    midnight = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+    assert bounds["today"] == midnight.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), bounds
+    db = DB()
+    try:
+        for table in ("ssh_account_map", "ssh_password_vault", "bot_ownership"):
+            db.conn.execute(f"DELETE FROM {table} WHERE account_id=?", (aid,))
+        db.conn.execute("DELETE FROM accounts WHERE id=?", (aid,))
+        db.conn.commit()
+    finally:
+        db.close()
+
+
+def test_telegram_bot_monitor_overview_safe_and_hides_unmeasurable():
+    # Opening Monitor shows the user's own overview: active count, measured
+    # online/data lines, own account lines and update time. Other users'
+    # data and server internals never appear; unmeasurable lines are hidden.
+    from datetime import datetime, timezone
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import xray_accounts as xa, bot_store as bs
+    _bot_clean_slate()
+    _approve_user(9201, "John", "john")
+    _approve_user(9202, "Other", "other")
+    db = DB()
+    try:
+        ssh_id = _db_ssh_account(db, "ovssh", 9201, days=20, quota_gb=10)
+        xa.create_xray_account(db, "vless", "ovvless", days=20)
+        xa.create_xray_account(db, "vless", "ovother", days=20)
+        vid = db.conn.execute("SELECT id FROM accounts WHERE username='ovvless'").fetchone()[0]
+        oid = db.conn.execute("SELECT id FROM accounts WHERE username='ovother'").fetchone()[0]
+        bs.set_owner(db, vid, 9201)
+        bs.set_owner(db, oid, 9202)
+        db.conn.execute("UPDATE accounts SET quota_bytes=? WHERE id=?", (10 * 1024 ** 3, vid))
+        now_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        gib = 1024 ** 3
+        for account_id, protocol, email, total in (
+                (ssh_id, "ssh", "ovssh", 1 * gib),
+                (vid, "vless", "ovvless@vless", 2 * gib),
+                (oid, "vless", "ovother@vless", 50 * gib)):
+            db.conn.execute(
+                "INSERT INTO usage_samples(ts, account_id, protocol, email, uplink_bytes, downlink_bytes) "
+                "VALUES (?, ?, ?, ?, 0, ?)", (now_ts, account_id, protocol, email, total))
+        db.conn.commit()
+    finally:
+        db.close()
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    snap = _bot_snap({"ovssh": 1}, xray_emails=["ovvless@vless"])
+    with patch("stack.online.snapshot", return_value=snap):
+        bot.handle(_bot_cb(9201, "mon", first_name="John"))
+    text = api.last_text()
+    assert text.startswith("<b>📡 John's Server Monitor</b>"), text
+    assert "📂 Active accounts: 2 of 2" in text, text
+    assert "🟢 Online now: SSH 1 · Xray 1" in text, text
+    assert "📅 Data today: 3.0 GiB" in text and "📈 This month: 3.0 GiB" in text, text
+    assert "👤 ovssh (SSH) 🟢 online" in text and "👤 ovvless (VLESS) 🟢 online" in text, text
+    assert "🕒 Updated " in text, text
+    assert "ovother" not in text and "50.0 GiB" not in text and "53.0 GiB" not in text, text
+    assert "CPU" not in text and "RAM" not in text and "XRAY_API" not in text and "203.0.113" not in text, text
+    assert _last_rows(api) == [["🔐 SSH", "🧬 Xray"], ["🔄 Refresh", "⬅️ Back"]], _last_rows(api)
+    assert _last_callbacks(api) == ["mon:ssh", "mon:xr", "mon", "mn"], _last_callbacks(api)
+    _assert_button_rules(api.markups()[-1], "monitor overview")
+    # Other user sees only their own account and totals.
+    with patch("stack.online.snapshot", return_value=_bot_snap({}, xray_emails=["ovother@vless"])):
+        bot.handle(_bot_cb(9202, "mon", first_name="Other"))
+    text = api.last_text()
+    assert "👤 ovother (VLESS) 🟢 online" in text and "ovssh" not in text and "ovvless" not in text, text
+    assert "📅 Data today: 50.0 GiB" in text and "3.0 GiB" not in text, text
+    # Presence unavailable: online line and online statuses are hidden.
+    with patch("stack.online.snapshot", return_value=None):
+        bot.handle(_bot_cb(9201, "mon", first_name="John"))
+    text = api.last_text()
+    assert "Online now" not in text and "online" not in text.lower(), text
+    assert "📅 Data today: 3.0 GiB" in text and "📂 Active accounts: 2 of 2" in text, text
+    # No accounts: usage lines are hidden too.
+    _approve_user(9203, "Empty", "empty")
+    with patch("stack.online.snapshot", return_value=None):
+        bot.handle(_bot_cb(9203, "mon", first_name="Empty"))
+    text = api.last_text()
+    assert "<b>📡 Empty's Server Monitor</b>" in text and "📂 Active accounts: 0 of 0" in text, text
+    assert "Data today" not in text and "Online now" not in text, text
+    db = DB()
+    try:
+        db.conn.execute("DELETE FROM usage_samples WHERE account_id IN (?, ?, ?)", (ssh_id, vid, oid))
+        for aid_ in (ssh_id, vid, oid):
+            for table in ("ssh_account_map", "ssh_password_vault"):
+                db.conn.execute(f"DELETE FROM {table} WHERE account_id=?", (aid_,))
+            db.conn.execute("DELETE FROM bot_ownership WHERE account_id=?", (aid_,))
+            db.conn.execute("DELETE FROM protocol_credentials WHERE account_id=?", (aid_,))
+        db.conn.execute("DELETE FROM accounts WHERE id IN (?, ?, ?)", (ssh_id, vid, oid))
+        db.conn.commit()
+    finally:
+        db.close()
+
+
 def main():
     print(f"Test dir: {TEST_DIR}")
     print()
@@ -6368,6 +6817,9 @@ def main():
     run("telegram_bot_usage_history", test_telegram_bot_usage_history_recorded_only)
     run("telegram_bot_alert_settings", test_telegram_bot_alert_settings_and_reminders)
     run("telegram_bot_topup_reenable_rules", test_telegram_bot_topup_and_renewal_reenable_rules)
+    run("bot_emoji_central_list", test_bot_emoji_central_list_and_single_meaning)
+    run("telegram_bot_timezone_defaults", test_telegram_bot_timezone_defaults_and_user_zone)
+    run("telegram_bot_monitor_overview", test_telegram_bot_monitor_overview_safe_and_hides_unmeasurable)
     run("data_off_marker_quota_vs_terminal", test_data_off_marker_quota_vs_terminal)
     run("updater_restarts_bot", test_updater_restarts_bot_after_update)
     run("limits_module", test_limits_module)
