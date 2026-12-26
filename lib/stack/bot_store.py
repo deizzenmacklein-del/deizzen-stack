@@ -221,6 +221,65 @@ def decide_renewal(db, renewal_id, approved):
     return dict(row) if row else None
 
 
+# ------------------------------------------------------------------ top-ups
+
+def ensure_topup_table(db):
+    """Create the bot_topups table on first use (no core DB migration needed)."""
+    db.conn.execute(
+        "CREATE TABLE IF NOT EXISTS bot_topups ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "tg_id INTEGER NOT NULL, "
+        "account_id INTEGER NOT NULL, "
+        "gb REAL NOT NULL DEFAULT 0, "
+        "status TEXT NOT NULL DEFAULT 'pending', "
+        "created_at TEXT NOT NULL, "
+        "decided_at TEXT, "
+        "FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE)")
+    db.conn.commit()
+
+
+def create_topup(db, tg_id, account_id, gb):
+    """One pending top-up per account; returns the row dict."""
+    ensure_topup_table(db)
+    existing = db.conn.execute(
+        "SELECT * FROM bot_topups WHERE account_id=? AND status='pending'",
+        (int(account_id),)).fetchone()
+    if existing:
+        return dict(existing)
+    db.conn.execute(
+        "INSERT INTO bot_topups(tg_id,account_id,gb,status,created_at) VALUES(?,?,?,'pending',?)",
+        (int(tg_id), int(account_id), float(gb), _now()))
+    db.conn.commit()
+    row = db.conn.execute("SELECT * FROM bot_topups WHERE id=?",
+                          (db.conn.execute("SELECT last_insert_rowid()").fetchone()[0],)).fetchone()
+    return dict(row) if row else None
+
+
+def pending_topup(db, account_id):
+    ensure_topup_table(db)
+    row = db.conn.execute(
+        "SELECT * FROM bot_topups WHERE account_id=? AND status='pending' ORDER BY id DESC",
+        (int(account_id),)).fetchone()
+    return dict(row) if row else None
+
+
+def list_pending_topups(db):
+    ensure_topup_table(db)
+    return [dict(r) for r in db.conn.execute(
+        "SELECT t.*, a.username, a.protocol FROM bot_topups t "
+        "JOIN accounts a ON a.id=t.account_id WHERE t.status='pending' ORDER BY t.id")]
+
+
+def decide_topup(db, topup_id, approved):
+    ensure_topup_table(db)
+    db.conn.execute(
+        "UPDATE bot_topups SET status=?, decided_at=? WHERE id=?",
+        ("approved" if approved else "declined", _now(), int(topup_id)))
+    db.conn.commit()
+    row = db.conn.execute("SELECT * FROM bot_topups WHERE id=?", (int(topup_id),)).fetchone()
+    return dict(row) if row else None
+
+
 def user_accounts(db, tg_id):
     """The user's own live accounts (ownership rows only), newest first."""
     return [dict(r) for r in db.conn.execute(
