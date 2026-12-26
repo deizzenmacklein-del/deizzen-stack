@@ -143,7 +143,9 @@ def user_counts(db):
     for row in db.conn.execute("SELECT status, COUNT(*) c FROM bot_users GROUP BY status"):
         counts[row["status"]] = row["c"]
         counts["total"] += row["c"]
-    counts["inactive"] = counts["total"] - counts["active"] - counts["suspended"] - counts["blocked"] - counts["pending"]
+    # The sample shows four groups (active, suspended, blocked, inactive).
+    # Pending/new/rejected users are counted as inactive so the groups add up.
+    counts["inactive"] = counts["total"] - counts["active"] - counts["suspended"] - counts["blocked"]
     return counts
 
 
@@ -234,6 +236,21 @@ def notify(db, tg_id, kind, text):
         "INSERT INTO bot_notifications(tg_id,kind,text,created_at,seen) VALUES(?,?,?,?,0)",
         (int(tg_id), kind, text, _now()))
     db.conn.commit()
+
+
+def has_notification(db, tg_id, kind):
+    row = db.conn.execute(
+        "SELECT 1 FROM bot_notifications WHERE tg_id=? AND kind=? LIMIT 1",
+        (int(tg_id), str(kind))).fetchone()
+    return row is not None
+
+
+def notify_once(db, tg_id, kind, text):
+    """Store a notification at most once for each (user, kind) pair."""
+    if has_notification(db, tg_id, kind):
+        return False
+    notify(db, tg_id, kind, text)
+    return True
 
 
 def recent_notifications(db, tg_id, limit=20):

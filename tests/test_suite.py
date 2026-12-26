@@ -1667,7 +1667,7 @@ def test_telegram_bot_request_flow_approve_reject():
     assert "admin code" in api.last_text().lower(), api.last_text()
     bot.handle(_bot_update(42, "s3cret-code", message_id=4242))
     assert (42, 4242) in api.deleted, api.deleted  # code message deleted
-    assert any("Pending requests: 1" in t for t in api.texts()), api.texts()
+    assert "Welcome back, Admin" in api.last_text(), api.last_text()
     bot.handle(_bot_cb(42, "rq:0", first_name="Deizzen"))
     assert "Pending requests: 1" in api.last_text(), api.last_text()
     bot.handle(_bot_cb(42, "rqa", first_name="Deizzen"))
@@ -1680,9 +1680,9 @@ def test_telegram_bot_request_flow_approve_reject():
         assert bs.recent_notifications(db, 2001)
     finally:
         db.close()
-    # Approved user goes straight to their panel on /start.
+    # Approved user gets the full welcome with User Panel on /start.
     bot.handle(_bot_update(2001, "/start", first_name="John", username="john"))
-    assert "Main Menu" in api.last_text() and "up" in api.all_callbacks()
+    assert "Welcome to DEIZZEN STACK" in api.last_text() and "up" in api.all_callbacks(), api.last_text()
     # Reject path: second user, single request.
     bot.handle(_bot_update(2002, "/start", first_name="Peter", username="peter"))
     bot.handle(_bot_cb(2002, "ra", first_name="Peter", username="peter"))
@@ -2295,7 +2295,7 @@ def test_telegram_bot_phase3_my_accounts_profile_notifications():
     assert "niaacct1" not in api.last_text(), api.last_text()
     bot.handle(_bot_cb(4101, f"ac:{mia_id}", first_name="Mia"))
     assert "miaacct1" in api.last_text() and "Active" in api.last_text(), api.last_text()
-    assert "Data used" in api.last_text() and "day(s) left" in api.last_text(), api.last_text()
+    assert "Used " in api.last_text() and "days left" in api.last_text(), api.last_text()
     # Show Details: full titled receipt with the live share link.
     bot.handle(_bot_cb(4101, f"sd:{mia_id}", first_name="Mia"))
     assert "✅ VLESS ACCOUNT CREATED" in api.last_text(), api.last_text()
@@ -2555,8 +2555,16 @@ def test_telegram_bot_phase4_accounts():
         assert st == "active", st
     finally:
         db.close()
-    # Delete via admin, then cleanup terminal account.
+    # Delete via admin needs confirmation; first tap keeps the account.
     bot.handle(_bot_cb(42, f"ad:del:{aid}", first_name="Deizzen"))
+    assert "Delete this account" in api.last_text(), api.last_text()
+    db = DB()
+    try:
+        st = db.conn.execute("SELECT status FROM accounts WHERE id=?", (aid,)).fetchone()
+        assert st is not None and st[0] != "deleted", st
+    finally:
+        db.close()
+    bot.handle(_bot_cb(42, f"ad:dely:{aid}", first_name="Deizzen"))
     db = DB()
     try:
         st = db.conn.execute("SELECT status FROM accounts WHERE id=?", (aid,)).fetchone()
@@ -2782,6 +2790,275 @@ def test_telegram_bot_phase5_maintenance():
         bs.set_user_status(db, 6309, "rejected")
     finally:
         db.close()
+
+
+def test_telegram_bot_design_start_buttons_and_menu_setup():
+    # Brief C/D: real /start welcome for owner, approved and new users;
+    # startup registers commands, command menu button and description;
+    # main actions use one full-width button per row.
+    from stack.telegram_bot import setup_bot_api, BOT_DESCRIPTION, OWNER_LINK
+    _bot_clean_slate()
+
+    class SetupAPI:
+        def __init__(self):
+            self.commands = None
+            self.menu = None
+            self.description = None
+        def set_my_commands(self, commands=None):
+            self.commands = list(commands or [])
+        def set_chat_menu_button(self):
+            self.menu = {"type": "commands"}
+        def set_my_description(self, description=None):
+            self.description = description
+
+    sapi = SetupAPI()
+    results = setup_bot_api(sapi)
+    assert all(ok for _n, ok in results), results
+    assert sapi.commands == [{"command": "start", "description": "🚀 Start"}], sapi.commands
+    assert sapi.menu == {"type": "commands"}
+    assert sapi.description == BOT_DESCRIPTION
+    assert "Tap START to begin." in BOT_DESCRIPTION and "(@deizzen)" in BOT_DESCRIPTION
+
+    def _welcome_check(api):
+        text = api.last_text()
+        assert "Welcome to DEIZZEN STACK" in text, text
+        assert "<blockquote>" in text and "MEET THE CREATOR" in text, text
+        rows = api.markups()[-1]["inline_keyboard"]
+        assert all(len(r) == 1 for r in rows), rows
+        cbs = [b.get("callback_data") for r in rows for b in r if b.get("callback_data")]
+        urls = [b.get("url") for r in rows for b in r if b.get("url")]
+        return rows, cbs, urls
+
+    # Owner: full welcome, User Panel / Admin Panel / How It Works.
+    api = _FakeTelegram(); bot = _make_bot(api)
+    bot.handle(_bot_update(42, "/start", first_name="Deizzen"))
+    _rows, cbs, _urls = _welcome_check(api)
+    assert cbs == ["up", "ap", "h"], cbs
+
+    # Approved user: full welcome, User Panel / How It Works / Contact.
+    _approve_user(7101, "Amy", "amy")
+    api = _FakeTelegram(); bot = _make_bot(api)
+    bot.handle(_bot_update(7101, "/start", first_name="Amy", username="amy"))
+    _rows, cbs, urls = _welcome_check(api)
+    assert cbs == ["up", "h"] and urls == [OWNER_LINK], (cbs, urls)
+    # Back from How It Works returns to the approved welcome, not the new one.
+    bot.handle(_bot_cb(7101, "h", first_name="Amy"))
+    assert all(len(r) == 1 for r in api.markups()[-1]["inline_keyboard"])
+    bot.handle(_bot_cb(7101, "w", first_name="Amy"))
+    assert "Welcome to DEIZZEN STACK" in api.last_text()
+    assert "ap" not in api.all_callbacks()
+
+    # New user: full welcome, Request Access / How It Works / Contact.
+    api = _FakeTelegram(); bot = _make_bot(api)
+    bot.handle(_bot_update(7102, "/start", first_name="Ned"))
+    _rows, cbs, urls = _welcome_check(api)
+    assert cbs == ["ra", "h"] and urls == [OWNER_LINK], (cbs, urls)
+
+    # Dashboard: the four account types each get a full-width row.
+    bot.handle(_bot_cb(7101, "db", first_name="Amy"))
+    rows = api.markups()[-1]["inline_keyboard"]
+    assert [r[0].get("callback_data") for r in rows] == ["c:ssh", "c:trojan", "c:vmess", "c:vless", "mn"], rows
+    assert all(len(r) == 1 for r in rows)
+
+
+def test_telegram_bot_wizard_back_keeps_step():
+    _bot_clean_slate()
+    _approve_user(7501, "Bea", "bea")
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    # SSH: username -> password -> Expiry -> Devices -> Review; Back each step.
+    bot.handle(_bot_cb(7501, "c:ssh", first_name="Bea"))
+    bot.handle(_bot_update(7501, "backuser1", first_name="Bea"))
+    assert "pick a password" in api.last_text().lower(), api.last_text()
+    bot.handle(_bot_cb(7501, "cb", first_name="Bea"))
+    assert "Type the username" in api.last_text(), api.last_text()
+    bot.handle(_bot_update(7501, "backuser2", first_name="Bea"))
+    bot.handle(_bot_update(7501, "123", first_name="Bea"))
+    assert "How long" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(7501, "cb", first_name="Bea"))
+    assert "backuser2" in api.last_text() and "pick a password" in api.last_text().lower(), api.last_text()
+    bot.handle(_bot_update(7501, "123", first_name="Bea"))
+    bot.handle(_bot_cb(7501, "ce:30", first_name="Bea"))
+    bot.handle(_bot_cb(7501, "cd:2", first_name="Bea"))
+    bot.handle(_bot_cb(7501, "cb", first_name="Bea"))
+    assert "How many devices" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(7501, "cb", first_name="Bea"))
+    assert "How long" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(7501, "ce:30", first_name="Bea"))
+    bot.handle(_bot_cb(7501, "cd:2", first_name="Bea"))
+    assert "backuser2" in api.last_text() and "123" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(7501, "cb", first_name="Bea"))
+    assert "How many devices" in api.last_text(), api.last_text()
+    # Xray: username -> Expiry -> Review; Back each step.
+    bot.handle(_bot_cb(7501, "c:vless", first_name="Bea"))
+    bot.handle(_bot_update(7501, "backvless1", first_name="Bea"))
+    assert "How long" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(7501, "cb", first_name="Bea"))
+    assert "Type the username" in api.last_text(), api.last_text()
+    bot.handle(_bot_update(7501, "backvless2", first_name="Bea"))
+    bot.handle(_bot_cb(7501, "ce:7", first_name="Bea"))
+    assert "Almost there" in api.last_text() and "backvless2" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(7501, "cb", first_name="Bea"))
+    assert "How long" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(7501, "cb", first_name="Bea"))
+    assert "Type the username" in api.last_text(), api.last_text()
+
+
+def test_telegram_bot_ask_question_flow():
+    _bot_clean_slate()
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    bot.handle(_bot_update(7201, "/start", first_name="Quinn", username="quinn"))
+    bot.handle(_bot_cb(7201, "ra", first_name="Quinn", username="quinn"))
+    bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
+    bot.handle(_bot_update(42, "s3cret-code", message_id=7200))
+    bot.handle(_bot_cb(42, "rq:0", first_name="Deizzen"))
+    bot.handle(_bot_cb(42, "aq:7201", first_name="Deizzen"))
+    assert "Ask a Question" in api.last_text()
+    bot.handle(_bot_update(42, "Which app do you use?", first_name="Deizzen"))
+    assert any("Question from DEIZZEN" in t and "Which app do you use?" in t for t in api.texts()), api.texts()
+    bot.handle(_bot_update(7201, "HTTP Custom", first_name="Quinn", username="quinn"))
+    assert any("Reply from Quinn (@quinn)" in t and "HTTP Custom" in t for t in api.texts()), api.texts()
+    assert "sent to DEIZZEN" in api.last_text(), api.last_text()
+
+
+def test_telegram_bot_admin_plan_edit_and_account_filters():
+    from stack.db import DB
+    from stack import bot_store as bs
+    from stack import xray_accounts as xa
+    _bot_clean_slate()
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
+    bot.handle(_bot_update(42, "s3cret-code", message_id=7300))
+    db = DB()
+    try:
+        trial = bs.get_plan(db, name="Trial")
+        xa.create_xray_account(db, "vless", "filteracct1", days=30)
+        aid = db.conn.execute("SELECT id FROM accounts WHERE username='filteracct1'").fetchone()[0]
+    finally:
+        db.close()
+    # Plans: list -> detail -> edit -> type value -> saved.
+    bot.handle(_bot_cb(42, "pl", first_name="Deizzen"))
+    assert "Trial" in api.last_text() and "Standard" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(42, f"pl:v:{trial['id']}", first_name="Deizzen"))
+    assert "Trial plan" in api.last_text() and "1 day" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(42, f"pl:e:{trial['id']}", first_name="Deizzen"))
+    bot.handle(_bot_cb(42, f"pl:f:days:{trial['id']}", first_name="Deizzen"))
+    bot.handle(_bot_update(42, "7"))
+    db = DB()
+    try:
+        assert bs.get_plan(db, plan_id=trial["id"])["max_days"] == 7
+    finally:
+        db.close()
+    # Reject invalid plan value politely.
+    bot.handle(_bot_cb(42, f"pl:f:days:{trial['id']}", first_name="Deizzen"))
+    bot.handle(_bot_update(42, "0"))
+    assert "at least 1" in api.last_text(), api.last_text()
+    db = DB()
+    try:
+        bs.update_plan(db, trial["id"], max_days=1)
+    finally:
+        db.close()
+    # Accounts: counts, filters and detail.
+    bot.handle(_bot_cb(42, "aa:0", first_name="Deizzen"))
+    assert "Accounts:" in api.last_text() and "filteracct1" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(42, "af:expired:0", first_name="Deizzen"))
+    assert "Filter: 🔴 Expired" in api.last_text() and "filteracct1" not in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(42, "af:vless:0", first_name="Deizzen"))
+    assert "filteracct1" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(42, f"ad:{aid}", first_name="Deizzen"))
+    assert "filteracct1" in api.last_text() and "+7 days" in str(api.markups()[-1]), api.last_text()
+    db = DB()
+    try:
+        xa.delete_xray_account(db, "vless", "filteracct1")
+    finally:
+        db.close()
+
+
+def test_telegram_bot_reminders_sent_once():
+    from stack.db import DB
+    from stack import bot_store as bs
+    from stack import xray_accounts as xa
+    _bot_clean_slate()
+    _approve_user(7401, "Remy", "remy")
+    db = DB()
+    try:
+        xa.create_xray_account(db, "vless", "remindacct1", days=3)
+        aid = db.conn.execute("SELECT id FROM accounts WHERE username='remindacct1'").fetchone()[0]
+        bs.set_owner(db, aid, 7401)
+        db.conn.execute("UPDATE accounts SET quota_bytes=?, used_bytes=? WHERE id=?",
+                        (100 * 1024 ** 3, 85 * 1024 ** 3, aid))
+        db.conn.commit()
+    finally:
+        db.close()
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    bot._tick_reminders()
+    db = DB()
+    try:
+        notes = bs.recent_notifications(db, 7401, limit=20)
+        kinds = {n["kind"] for n in notes}
+        assert any(k.startswith("expiry_3d:") for k in kinds), kinds
+        assert any(k.startswith("data80:") for k in kinds), kinds
+        assert any("expires in 3 days" in n["text"] for n in notes), notes
+        assert any("80% of your data" in n["text"] for n in notes), notes
+    finally:
+        db.close()
+    sent_before = len(api.sent)
+    bot._tick_reminders()
+    assert len(api.sent) == sent_before, "reminders must be sent only once"
+    db = DB()
+    try:
+        xa.delete_xray_account(db, "vless", "remindacct1")
+    finally:
+        db.close()
+
+
+def test_telegram_bot_owner_sees_terminal_accounts():
+    from stack.db import DB
+    from stack import xray_accounts as xa
+    _bot_clean_slate()
+    db = DB()
+    try:
+        xa.create_xray_account(db, "vless", "termbot1", days=10)
+        aid = db.conn.execute("SELECT id FROM accounts WHERE username='termbot1'").fetchone()[0]
+    finally:
+        db.close()
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    bot.handle(_bot_cb(42, "ma", first_name="Deizzen"))
+    assert "termbot1" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(42, f"ac:{aid}", first_name="Deizzen"))
+    assert "termbot1" in api.last_text() and "Active" in api.last_text(), api.last_text()
+    db = DB()
+    try:
+        xa.delete_xray_account(db, "vless", "termbot1")
+    finally:
+        db.close()
+
+
+def test_updater_restarts_bot_after_update():
+    from unittest.mock import patch
+    from stack import updater
+    tmp = TEST_DIR / "bot-opt"
+    (tmp / "lib" / "stack").mkdir(parents=True, exist_ok=True)
+    (tmp / "lib" / "stack" / "telegram_bot.py").write_text('BOT_BUILD = "test"\n')
+    calls = []
+    def fake_run(cmd, timeout=60):
+        calls.append(list(cmd))
+        if "is-active" in cmd:
+            return 0, "active", ""
+        return 0, "", ""
+    with patch.object(updater, "_run", side_effect=fake_run):
+        ok, detail = updater.restart_bot_service(opt=tmp)
+    assert ok and "active" in detail, detail
+    assert ["systemctl", "restart", "deizzen-stack-bot.service"] in calls, calls
+    assert any("is-active" in c and "deizzen-stack-bot.service" in c for c in calls), calls
+    # A failed restart is reported, never silently treated as success.
+    with patch.object(updater, "_run", return_value=(1, "", "unit failed")):
+        ok2, detail2 = updater.restart_bot_service(opt=tmp)
+    assert not ok2 and "unit failed" in detail2, (ok2, detail2)
 
 
 def test_more_menu_extended():
@@ -3842,6 +4119,13 @@ def main():
     run("telegram_bot_admin_replay_gate", test_telegram_bot_admin_replay_and_code_gate)
     run("telegram_bot_blocked_suspended", test_telegram_bot_blocked_suspended_no_access)
     run("telegram_bot_back_navigation", test_telegram_bot_back_navigation)
+    run("telegram_bot_design_start_buttons", test_telegram_bot_design_start_buttons_and_menu_setup)
+    run("telegram_bot_wizard_back", test_telegram_bot_wizard_back_keeps_step)
+    run("telegram_bot_ask_question", test_telegram_bot_ask_question_flow)
+    run("telegram_bot_admin_plan_edit_filters", test_telegram_bot_admin_plan_edit_and_account_filters)
+    run("telegram_bot_reminders_once", test_telegram_bot_reminders_sent_once)
+    run("telegram_bot_owner_terminal_accounts", test_telegram_bot_owner_sees_terminal_accounts)
+    run("updater_restarts_bot", test_updater_restarts_bot_after_update)
     run("limits_module", test_limits_module)
     run("more_menu_extended", test_more_menu_extended)
     run("rate_limit_column", test_rate_limit_column)

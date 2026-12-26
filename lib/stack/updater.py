@@ -74,6 +74,33 @@ def _run(cmd, timeout=60):
         return 1, "", str(e)
 
 
+def restart_bot_service(opt=OPT):
+    """Restart the bot after an update and verify it runs the new build.
+
+    `systemctl enable --now` is a no-op for an already-running unit, so an
+    explicit restart is required. Returns (ok, detail).
+    """
+    unit = "deizzen-stack-bot.service"
+    rc, _out, err = _run(["systemctl", "restart", unit], timeout=30)
+    if rc != 0:
+        return False, f"could not restart {unit}: {err or 'systemctl failed'}"
+    rc, out, _ = _run(["systemctl", "is-active", unit], timeout=15)
+    if out.strip() != "active":
+        return False, f"{unit} is not active after restart: {out.strip() or 'unknown'}"
+    try:
+        installed = (Path(opt) / "lib" / "stack" / "telegram_bot.py").read_text(errors="ignore")
+    except OSError as exc:
+        return False, f"{unit} restarted but installed bot code is unreadable: {exc}"
+    if "BOT_BUILD =" not in installed:
+        return False, f"{unit} restarted but installed bot code has no build marker"
+    try:
+        from .telegram_bot import BOT_BUILD
+        build = BOT_BUILD
+    except Exception:
+        build = "new"
+    return True, f"telegram bot restarted on new code ({build}) and active"
+
+
 def install_systemd_units(src, opt=OPT):
     """Install/refresh systemd units from the release (item 10).
 
@@ -119,7 +146,10 @@ def install_systemd_units(src, opt=OPT):
             configured = False
         if configured:
             _run(["systemctl", "enable", "--now", "deizzen-stack-bot.service"], timeout=30)
-            details.append("telegram bot configured: deizzen-stack-bot.service enabled")
+            # enable --now does not restart a running bot: restart explicitly
+            # so updated code is loaded and verify the service is active.
+            ok, detail = restart_bot_service(opt=opt)
+            details.append(detail if ok else f"telegram bot restart failed: {detail}")
         else:
             details.append("telegram bot not configured (no /etc/deizzen-stack/bot.env); unit installed but not started")
     return details
