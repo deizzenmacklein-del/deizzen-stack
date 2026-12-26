@@ -62,7 +62,7 @@ def test_db_migrations():
     from stack.db import DB
     db = DB()
     versions = {r[0] for r in db.conn.execute("SELECT version FROM schema_migrations")}
-    assert {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}.issubset(versions), f"missing: {versions}"
+    assert {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}.issubset(versions), f"missing: {versions}"
     assert db.conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ssh_socket_samples'").fetchone()
     assert db.conn.execute(
@@ -72,7 +72,7 @@ def test_db_migrations():
     db.close()
     db = DB()
     count = db.conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
-    assert count == 11, f"expected 11 migrations, got {count}"
+    assert count == 12, f"expected 12 migrations, got {count}"
     db.close()
 
 def test_config_validation():
@@ -2259,6 +2259,148 @@ def test_telegram_bot_back_navigation():
     assert "Main Menu" in api.last_text()
 
 
+def test_telegram_bot_phase3_my_accounts_profile_notifications():
+    # Phase 3: only own accounts listed, detail shows status/usage,
+    # Show Details gives the titled receipt, another user's account
+    # is invisible, profile shows plan/limits, notifications mark seen.
+    from stack.db import DB
+    from stack import xray_accounts as xa
+    from stack import bot_store as bs
+    _bot_clean_slate()
+    _approve_user(4101, "Mia", "mia")
+    _approve_user(4102, "Nia", "nia")
+    db = DB()
+    try:
+        xa.create_xray_account(db, "vless", "miaacct1", days=30)
+        xa.create_xray_account(db, "vless", "niaacct1", days=30)
+        mia_id = db.conn.execute("SELECT id FROM accounts WHERE username='miaacct1'").fetchone()[0]
+        nia_id = db.conn.execute("SELECT id FROM accounts WHERE username='niaacct1'").fetchone()[0]
+        bs.set_owner(db, mia_id, 4101)
+        bs.set_owner(db, nia_id, 4102)
+        db.conn.execute("UPDATE accounts SET used_bytes=? WHERE id=?", (1024 * 1024, mia_id))
+        db.conn.commit()
+        bs.notify(db, 4101, "test", "Hello Mia 🔔")
+    finally:
+        db.close()
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    bot.handle(_bot_cb(4101, "ma", first_name="Mia"))
+    assert "miaacct1" in api.last_text(), api.last_text()
+    assert "niaacct1" not in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(4101, f"ac:{mia_id}", first_name="Mia"))
+    assert "miaacct1" in api.last_text() and "Active" in api.last_text(), api.last_text()
+    assert "Data used" in api.last_text() and "day(s) left" in api.last_text(), api.last_text()
+    # Show Details: full titled receipt with the live share link.
+    bot.handle(_bot_cb(4101, f"sd:{mia_id}", first_name="Mia"))
+    assert "✅ VLESS ACCOUNT CREATED" in api.last_text(), api.last_text()
+    assert "vless://" in api.last_text(), api.last_text()
+    # Mia cannot open Nia's account even by replaying its id.
+    bot.handle(_bot_cb(4101, f"ac:{nia_id}", first_name="Mia"))
+    assert "niaacct1" not in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(4101, f"sd:{nia_id}", first_name="Mia"))
+    assert "vless://" not in api.last_text(), api.last_text()
+    # Profile: name, id, plan, limits.
+    bot.handle(_bot_cb(4101, "pf", first_name="Mia"))
+    assert "My Profile" in api.last_text() and "4101" in api.last_text(), api.last_text()
+    assert "Standard" in api.last_text() and "50 GB" in api.last_text(), api.last_text()
+    # Notifications: listed once, then marked seen (unread badge clears).
+    bot.handle(_bot_cb(4101, "nt", first_name="Mia"))
+    assert "Hello Mia" in api.last_text(), api.last_text()
+    db = DB()
+    try:
+        assert bs.unread_count(db, 4101) == 0
+        xa.delete_xray_account(db, "vless", "miaacct1")
+        xa.delete_xray_account(db, "vless", "niaacct1")
+    finally:
+        db.close()
+
+
+def test_telegram_bot_phase3_renewal_flow():
+    # Renewal: user requests -> owner notified -> owner approves ->
+    # days added + user notified; decline path too; non-admin replay
+    # of the decision buttons is refused.
+    from stack.db import DB
+    from stack import xray_accounts as xa
+    from stack import bot_store as bs
+    from datetime import datetime, timezone, timedelta
+    _bot_clean_slate()
+    _approve_user(4201, "Ren", "ren")
+    db = DB()
+    try:
+        xa.create_xray_account(db, "trojan", "renacct1", days=30)
+        rid = db.conn.execute("SELECT id FROM accounts WHERE username='renacct1'").fetchone()[0]
+        bs.set_owner(db, rid, 4201)
+        before = db.conn.execute("SELECT expires_at FROM accounts WHERE id=?", (rid,)).fetchone()[0]
+    finally:
+        db.close()
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    bot.handle(_bot_cb(4201, f"rr:{rid}", first_name="Ren"))
+    assert "Renewal requested" in api.last_text(), api.last_text()
+    assert any("Renewal request" in t for _c, t, _m in api.sent), api.sent
+    # Second tap: already requested, still one pending row.
+    bot.handle(_bot_cb(4201, f"rr:{rid}", first_name="Ren"))
+    assert "already requested" in api.last_text(), api.last_text()
+    db = DB()
+    try:
+        pending = bs.list_pending_renewals(db)
+        assert len(pending) == 1 and pending[0]["days"] == 30, pending
+        renewal_id = pending[0]["id"]
+    finally:
+        db.close()
+    # Non-admin replaying the approve button: refused, nothing changes.
+    bot.handle(_bot_cb(4201, f"rr:a:{renewal_id}", first_name="Ren"))
+    db = DB()
+    try:
+        assert bs.pending_renewal(db, rid) is not None
+        assert db.conn.execute("SELECT expires_at FROM accounts WHERE id=?", (rid,)).fetchone()[0] == before
+    finally:
+        db.close()
+    # Owner approves through the real admin gate.
+    bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
+    bot.handle(_bot_update(42, "s3cret-code"))
+    bot.handle(_bot_cb(42, "rn:0", first_name="Deizzen"))
+    assert "renacct1" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(42, f"rr:a:{renewal_id}", first_name="Deizzen"))
+    db = DB()
+    try:
+        after = db.conn.execute("SELECT expires_at FROM accounts WHERE id=?", (rid,)).fetchone()[0]
+        assert after > before, (before, after)
+        assert bs.pending_renewal(db, rid) is None
+        notes = [n["text"] for n in bs.recent_notifications(db, 4201)]
+        assert any("renewal" in n.lower() and "approved" in n.lower() for n in notes), notes
+        # Decline path: new request, owner declines, expiry unchanged.
+        bs.create_renewal(db, 4201, rid, 30)
+        pending2 = bs.pending_renewal(db, rid)
+    finally:
+        db.close()
+    bot.handle(_bot_cb(42, f"rr:d:{pending2['id']}", first_name="Deizzen"))
+    db = DB()
+    try:
+        assert db.conn.execute("SELECT expires_at FROM accounts WHERE id=?", (rid,)).fetchone()[0] == after
+        notes = [n["text"] for n in bs.recent_notifications(db, 4201)]
+        assert any("declined" in n.lower() for n in notes), notes
+        xa.delete_xray_account(db, "trojan", "renacct1")
+    finally:
+        db.close()
+
+
+def test_telegram_bot_phase3_help_and_menu():
+    _bot_clean_slate()
+    _approve_user(4301, "Hal", "hal")
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    bot.handle(_bot_cb(4301, "mn", first_name="Hal"))
+    cbs = api.all_callbacks()
+    assert "ma" in cbs and "nt" in cbs and "pf" in cbs and "hl" in cbs, cbs
+    bot.handle(_bot_cb(4301, "hl", first_name="Hal"))
+    assert "HTTP Custom" in api.last_text() and "@deizzen" in api.last_text(), api.last_text()
+    # Unapproved user cannot reach Phase 3 screens.
+    bot.handle(_bot_update(4309, "/start", first_name="New"))
+    bot.handle(_bot_cb(4309, "ma", first_name="New"))
+    assert "My Accounts" not in api.last_text() or "Request Access" in api.last_text(), api.last_text()
+
+
 def test_more_menu_extended():
     from stack import ui
     keys = [m[3] for m in ui.MORE_MENU]
@@ -3299,6 +3441,9 @@ def main():
     run("telegram_bot_ssh_flow", test_telegram_bot_ssh_flow_uses_menu_creation)
     run("telegram_bot_all_protocols", test_telegram_bot_all_protocols_create)
     run("telegram_bot_phase2_limits", test_telegram_bot_phase2_limits_and_access)
+    run("telegram_bot_phase3_accounts", test_telegram_bot_phase3_my_accounts_profile_notifications)
+    run("telegram_bot_phase3_renewal", test_telegram_bot_phase3_renewal_flow)
+    run("telegram_bot_phase3_help_menu", test_telegram_bot_phase3_help_and_menu)
     run("telegram_bot_unit_config", test_telegram_bot_unit_and_config)
     run("telegram_bot_setup_once", test_telegram_bot_setup_saved_once)
     run("telegram_bot_service_startup", test_telegram_bot_service_style_startup_flow)

@@ -352,3 +352,21 @@ def _m011(conn):
             updated_at TEXT NOT NULL
         );
     """)
+
+
+@_migration(12, "Telegram bot renewal requests")
+def _m012(conn):
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS bot_renewals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tg_id INTEGER NOT NULL,
+            account_id INTEGER NOT NULL,
+            days INTEGER NOT NULL DEFAULT 30,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL,
+            decided_at TEXT,
+            FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_bot_renewals_tg ON bot_renewals(tg_id);
+        CREATE INDEX IF NOT EXISTS idx_bot_renewals_status ON bot_renewals(status);
+    """)

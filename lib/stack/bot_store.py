@@ -180,6 +180,53 @@ def count_user_accounts(db, tg_id):
     return row[0] if row else 0
 
 
+# ------------------------------------------------------------------ renewals
+
+def create_renewal(db, tg_id, account_id, days=30):
+    """One pending renewal per account; returns the row dict."""
+    existing = db.conn.execute(
+        "SELECT * FROM bot_renewals WHERE account_id=? AND status='pending'",
+        (int(account_id),)).fetchone()
+    if existing:
+        return dict(existing)
+    db.conn.execute(
+        "INSERT INTO bot_renewals(tg_id,account_id,days,status,created_at) VALUES(?,?,?,'pending',?)",
+        (int(tg_id), int(account_id), int(days), _now()))
+    db.conn.commit()
+    row = db.conn.execute("SELECT * FROM bot_renewals WHERE id=?",
+                          (db.conn.execute("SELECT last_insert_rowid()").fetchone()[0],)).fetchone()
+    return dict(row) if row else None
+
+
+def pending_renewal(db, account_id):
+    row = db.conn.execute(
+        "SELECT * FROM bot_renewals WHERE account_id=? AND status='pending' ORDER BY id DESC",
+        (int(account_id),)).fetchone()
+    return dict(row) if row else None
+
+
+def list_pending_renewals(db):
+    return [dict(r) for r in db.conn.execute(
+        "SELECT r.*, a.username, a.protocol FROM bot_renewals r "
+        "JOIN accounts a ON a.id=r.account_id WHERE r.status='pending' ORDER BY r.id")]
+
+
+def decide_renewal(db, renewal_id, approved):
+    db.conn.execute(
+        "UPDATE bot_renewals SET status=?, decided_at=? WHERE id=?",
+        ("approved" if approved else "declined", _now(), int(renewal_id)))
+    db.conn.commit()
+    row = db.conn.execute("SELECT * FROM bot_renewals WHERE id=?", (int(renewal_id),)).fetchone()
+    return dict(row) if row else None
+
+
+def user_accounts(db, tg_id):
+    """The user's own live accounts (ownership rows only), newest first."""
+    return [dict(r) for r in db.conn.execute(
+        "SELECT a.* FROM bot_ownership o JOIN accounts a ON a.id=o.account_id "
+        "WHERE o.tg_id=? AND a.status!='deleted' ORDER BY a.id DESC", (int(tg_id),))]
+
+
 # ------------------------------------------------------------------ notifications
 
 def notify(db, tg_id, kind, text):
@@ -193,6 +240,12 @@ def recent_notifications(db, tg_id, limit=20):
     return [dict(r) for r in db.conn.execute(
         "SELECT * FROM bot_notifications WHERE tg_id=? ORDER BY id DESC LIMIT ?",
         (int(tg_id), int(limit)))]
+
+
+def unread_count(db, tg_id):
+    row = db.conn.execute(
+        "SELECT COUNT(*) FROM bot_notifications WHERE tg_id=? AND seen=0", (int(tg_id),)).fetchone()
+    return row[0] if row else 0
 
 
 def mark_notifications_seen(db, tg_id):

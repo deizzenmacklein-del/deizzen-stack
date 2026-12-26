@@ -268,6 +268,31 @@ def _fmt_gb(quota_gb):
     return f"{value:g} GB"
 
 
+def _fmt_bytes(value):
+    try:
+        n = float(value or 0)
+    except (TypeError, ValueError):
+        return "0 B"
+    if n <= 0:
+        return "0 B"
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TiB"
+
+
+def _days_left(expires_at):
+    if not expires_at:
+        return "—", 0
+    try:
+        dt = datetime.strptime(str(expires_at)[:10], "%Y-%m-%d")
+    except ValueError:
+        return "—", 0
+    left = (dt.date() - datetime.now().date()).days
+    return dt.date().isoformat(), max(0, left)
+
+
 def _plan_for(db, user):
     from . import bot_store as bs
     if user and user.get("plan_id"):
@@ -551,11 +576,34 @@ def menu_text():
     return "☰ Your menu"
 
 
-def menu_markup():
+def menu_markup(unread=0):
+    notif = f"🔔 Notifications ({unread})" if unread else "🔔 Notifications"
     return inline([
-        [_btn("📂 My Accounts", "soon"), _btn("🔔 Notifications", "soon")],
-        [_btn("👤 My Profile", "soon"), _btn("❓ Help", "h")],
+        [_btn("📂 My Accounts", "ma"), _btn(notif, "nt")],
+        [_btn("👤 My Profile", "pf"), _btn("❓ Help", "hl")],
         [_btn("⬅️ Back to Dashboard", "db")],
+    ])
+
+
+def help_text():
+    return (
+        "❓ Help — getting connected\n\n"
+        "1️⃣ Pick SSH, Trojan, VMess or VLESS on your dashboard\n"
+        "2️⃣ Choose a username, expiry and devices\n"
+        "3️⃣ Tap 📋 Copy All, then paste the details into your\n"
+        "   VPN app (HTTP Custom, HTTP Injector, NetMod —\n"
+        "   or v2rayNG for VMess, VLESS and Trojan)\n"
+        "4️⃣ Connect and enjoy 🎉\n\n"
+        f"🤝 Need help? Message DEIZZEN: {OWNER_USERNAME}\n"
+        f"🔗 {OWNER_LINK}"
+    )
+
+
+def help_markup():
+    return inline([
+        [_contact_btn("💬 Contact Owner")],
+        [_btn("💡 How It Works", "h")],
+        [_btn("⬅️ Back", "mn"), _btn("🏠 Main Menu", "m:main")],
     ])
 
 
@@ -693,11 +741,12 @@ def user_panel_text(user):
     )
 
 
-def user_panel_markup():
+def user_panel_markup(unread=0):
+    notif = f"🔔 Notifications ({unread})" if unread else "🔔 Notifications"
     return inline([
         [_btn("🚀 Get Started", "db"), _btn("☰ Menu", "mn")],
-        [_btn("📂 My Accounts", "soon"), _btn("🔔 Notifications", "soon")],
-        [_btn("👤 My Profile", "soon"), _btn("❓ Help", "h")],
+        [_btn("📂 My Accounts", "ma"), _btn(notif, "nt")],
+        [_btn("👤 My Profile", "pf"), _btn("❓ Help", "hl")],
         [_btn("⬅️ Back", "m:main"), _btn("🏠 Main Menu", "m:main")],
     ])
 
@@ -715,14 +764,15 @@ def admin_panel_text(pending_count):
     )
 
 
-def admin_panel_markup(pending_count):
+def admin_panel_markup(pending_count, renewal_count=0):
     return inline([
-        [_btn(f"📨 Requests ({pending_count})", "rq:0"), _btn("👥 Users", "soon:admin")],
-        [_btn("🗂️ Accounts", "soon:admin"), _btn("📦 Plans", "soon:admin")],
-        [_btn("📊 Server", "soon:admin"), _btn("📢 Broadcast", "soon:admin")],
-        [_btn("🔔 Alerts", "soon:admin"), _btn("🧾 Activity Log", "soon:admin")],
-        [_btn("💾 Backup", "soon:admin"), _btn("⏸️ Maintenance", "soon:admin")],
-        [_btn("🚪 Log out", "al"), _btn("🏠 Main Menu", "m:main")],
+        [_btn(f"📨 Requests ({pending_count})", "rq:0"), _btn(f"🔄 Renewals ({renewal_count})", "rn:0")],
+        [_btn("👥 Users", "soon:admin"), _btn("🗂️ Accounts", "soon:admin")],
+        [_btn("📦 Plans", "soon:admin"), _btn("📊 Server", "soon:admin")],
+        [_btn("📢 Broadcast", "soon:admin"), _btn("🔔 Alerts", "soon:admin")],
+        [_btn("🧾 Activity Log", "soon:admin"), _btn("💾 Backup", "soon:admin")],
+        [_btn("⏸️ Maintenance", "soon:admin"), _btn("🚪 Log out", "al")],
+        [_btn("🏠 Main Menu", "m:main")],
     ])
 
 
@@ -1063,7 +1113,8 @@ class Bot:
             status = user.get("status") or "new"
 
             # Admin surfaces: ADMIN_ID + live session, checked EVERY time.
-            if data.startswith(("rq", "rs", "rc")) or data in ("ap", "al"):
+            _is_admin_decision = data.startswith(("rq", "rs", "rc", "rn")) or data.startswith(("rr:a:", "rr:d:")) or data in ("ap", "al")
+            if _is_admin_decision:
                 if not is_owner or not bs.admin_session(db, user_id, ADMIN_IDLE_SECONDS):
                     self.api.answer_callback(cb.get("id", ""), "Please enter your admin code first.", show_alert=True)
                     if is_owner:
@@ -1088,7 +1139,7 @@ class Bot:
                     self._route_home(db, chat_id, message_id, user, is_owner)
             elif data == "up":
                 if is_owner or status == "approved":
-                    self._show(chat_id, message_id, user_panel_text(user), markup=user_panel_markup())
+                    self._show(chat_id, message_id, user_panel_text(user), markup=user_panel_markup(bs.unread_count(db, user["tg_id"])))
                 else:
                     self._route_home(db, chat_id, message_id, user, is_owner)
             elif data == "ap":
@@ -1105,9 +1156,23 @@ class Bot:
                     self._route_home(db, chat_id, message_id, user, is_owner)
             elif data == "mn":
                 if is_owner or status == "approved":
-                    self._show(chat_id, message_id, menu_text(), markup=menu_markup())
+                    self._show(chat_id, message_id, menu_text(), markup=menu_markup(bs.unread_count(db, user["tg_id"])))
                 else:
                     self._route_home(db, chat_id, message_id, user, is_owner)
+            elif data in ("ma", "nt", "pf", "hl"):
+                if is_owner or status == "approved":
+                    if data == "ma":
+                        self._show_my_accounts(db, chat_id, message_id, user)
+                    elif data == "nt":
+                        self._show_notifications(db, chat_id, message_id, user)
+                    elif data == "pf":
+                        self._show_profile(db, chat_id, message_id, user)
+                    else:
+                        self._show(chat_id, message_id, help_text(), markup=help_markup())
+                else:
+                    self._route_home(db, chat_id, message_id, user, is_owner)
+            elif data.startswith(("ac:", "sd:", "rn:", "rr:")):
+                self._handle_account_callback(db, chat_id, message_id, user, is_owner, data)
             elif data.startswith("c:"):
                 self._start_create(db, chat_id, message_id, user, is_owner, data.split(":", 1)[1])
             elif data in ("ca", "cb", "cc", "cx") or data.startswith(("ce:", "cd:", "cp:", "lk:")):
@@ -1225,8 +1290,9 @@ class Bot:
     def _show_admin_panel(self, db, chat_id, message_id):
         from . import bot_store as bs
         pending = bs.pending_users(db)
+        renewals = bs.list_pending_renewals(db)
         self._show(chat_id, message_id, admin_panel_text(len(pending)),
-                   markup=admin_panel_markup(len(pending)))
+                   markup=admin_panel_markup(len(pending), len(renewals)))
 
     def _show_requests(self, db, chat_id, message_id, admin_tg_id, page):
         from . import bot_store as bs
@@ -1557,6 +1623,257 @@ class Bot:
         self._show(chat_id, message_id,
                    f"{done_text(protocol)}\n\n{receipt_message(receipt)}",
                    markup=done_markup(protocol))
+
+    # -- My Accounts / notifications / profile (Phase 3) -------------------
+    def _acct_status_dot(self, row):
+        status = (row.get("status") or "active").lower()
+        if status == "suspended":
+            return "⏸️"
+        if status == "expired":
+            return "🔴"
+        _days, left = _days_left(row.get("expires_at"))
+        return "🟡" if left <= 3 else "🟢"
+
+    def _show_my_accounts(self, db, chat_id, message_id, user):
+        from . import bot_store as bs
+        accts = bs.user_accounts(db, user["tg_id"])
+        if not accts:
+            self._show(chat_id, message_id,
+                       "📂 My Accounts\n\nYou have no accounts yet — tap 🚀 Get Started on your dashboard to create your first one!",
+                       markup=inline([[_btn("🚀 Get Started", "db")],
+                                      [_btn("⬅️ Back", "mn"), _btn("🏠 Main Menu", "m:main")]]))
+            return
+        lines = ["📂 My Accounts", ""]
+        rows = []
+        for a in accts:
+            dot = self._acct_status_dot(a)
+            lines.append(f"{dot} {esc(PROTO_EMOJI.get(a['protocol'], '🔐'))} {esc(a['username'])} ({esc(a['protocol'].upper())})")
+            rows.append([_btn(f"{dot} {a['username']}", f"ac:{a['id']}")])
+        rows.append([_btn("➕ Create New", "db"), _btn("⬅️ Back", "mn")])
+        rows.append([_btn("🏠 Main Menu", "m:main")])
+        self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
+
+    def _owned_account(self, db, user, account_id):
+        from . import bot_store as bs
+        try:
+            account_id = int(account_id)
+        except (TypeError, ValueError):
+            return None
+        if account_id not in bs.user_account_ids(db, user["tg_id"]):
+            return None
+        row = db.conn.execute(
+            "SELECT * FROM accounts WHERE id=? AND status!='deleted'", (account_id,)).fetchone()
+        return dict(row) if row else None
+
+    def _show_account_detail(self, db, chat_id, message_id, user, account_id):
+        from . import bot_store as bs
+        row = self._owned_account(db, user, account_id)
+        if not row:
+            self._show_my_accounts(db, chat_id, message_id, user)
+            return
+        plan = _plan_for(db, user)
+        quota = row.get("quota_bytes") or 0
+        used = row.get("used_bytes") or 0
+        left_bytes = max(0, quota - used) if quota else 0
+        _exp, days_left = _days_left(row.get("expires_at"))
+        exp_date = str(row.get("expires_at") or "—")[:10]
+        status_word = {"active": "🟢 Active", "suspended": "⏸️ Off (turned off)",
+                       "expired": "🔴 Expired"}.get((row.get("status") or "").lower(), esc(row.get("status") or "—"))
+        lines = [
+            f"{PROTO_EMOJI.get(row['protocol'], '🔐')} {esc(row['username'])} — {esc(row['protocol'].upper())}",
+            "",
+            f"Status: {status_word}",
+            f"📊 Data used: {_fmt_bytes(used)}" + (f" of {_fmt_bytes(quota)}" if quota else " (unlimited)"),
+        ]
+        if quota:
+            lines.append(f"📊 Data left: {_fmt_bytes(left_bytes)}")
+        lines.append(f"📅 Expires: {esc(exp_date)} ({days_left} day(s) left)")
+        if row["protocol"] == "ssh":
+            lines.append(f"📱 Devices: {row.get('device_limit') or 'Unlimited'}")
+        pending = bs.pending_renewal(db, row["id"])
+        rows = [[_btn("📋 Show Details", f"sd:{row['id']}")]]
+        if pending:
+            rows.append([_btn("🔄 Renewal requested ⏳", "rn:0")])
+        else:
+            rows.append([_btn("🔄 Request Renewal", f"rr:{row['id']}")])
+        rows.append([_btn("⬅️ Back", "ma"), _btn("🏠 Main Menu", "m:main")])
+        self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
+
+    def _receipt_for_account(self, db, row):
+        from . import ssh_accounts as ssh
+        from . import xray_accounts as xray
+        protocol = row["protocol"]
+        username = row["username"]
+        if protocol == "ssh":
+            info = ssh.account_info(db, username) or dict(row)
+            info["password"] = ssh.get_ssh_password(db, username) or "—"
+            info["username"] = username
+            return ssh_receipt_text(info, quota_bytes=row.get("quota_bytes") or 0)
+        info = xray.account_info(db, protocol, username) or dict(row)
+        credential = info.get("credential") or "—"
+        try:
+            link = xray.share_link(protocol, username, credential)
+        except Exception:
+            link = "—"
+        exp_date = str(row.get("expires_at") or "—")[:10]
+        lines = [
+            f"✅ {PROTO_TITLE[protocol]} ACCOUNT CREATED",
+            f"Username : {username}",
+            f"Credential : {credential}",
+            f"Xray ID : {info.get('email') or username + '@' + protocol}",
+            f"Expires : {exp_date}",
+            f"Bandwidth quota : {_fmt_bytes(row.get('quota_bytes') or 0)}",
+            "",
+            "📋 Share link :",
+            link,
+            "",
+            "✅ [SUCCESS] Operation completed.",
+        ]
+        return "\n".join(lines)
+
+    def _show_account_receipt(self, db, chat_id, message_id, user, account_id):
+        row = self._owned_account(db, user, account_id)
+        if not row:
+            self._show_my_accounts(db, chat_id, message_id, user)
+            return
+        try:
+            receipt = self._receipt_for_account(db, row)
+        except Exception as exc:
+            self._show(chat_id, message_id, f"💙 {esc(str(exc))}\n\nPlease try again in a moment.",
+                       markup=inline([[_btn("⬅️ Back", "ma"), _btn("🏠 Main Menu", "m:main")]]))
+            return
+        body = f"{done_text(row['protocol'])}\n\n{receipt_message(receipt)}"
+        self._show(chat_id, message_id, body, markup=inline([
+            [_btn("⬅️ Back", f"ac:{row['id']}"), _btn("📂 My Accounts", "ma")],
+            [_btn("🏠 Main Menu", "m:main")],
+        ]))
+
+    def _handle_account_callback(self, db, chat_id, message_id, user, is_owner, data):
+        from . import bot_store as bs
+        if data.startswith("rn:"):
+            # Owner renewal list (admin gate already checked above).
+            renewals = bs.list_pending_renewals(db)
+            if not renewals:
+                self._show(chat_id, message_id,
+                           "🔄 Renewals\n\n🎉 No renewal requests waiting.",
+                           markup=inline([[_btn("⬅️ Back", "ap"), _btn("🏠 Main Menu", "m:main")]]))
+                return
+            lines = [f"🔄 Renewal requests: {len(renewals)}", ""]
+            rows = []
+            for r in renewals:
+                lines.append(f"• {esc(r['username'])} ({esc(r['protocol'].upper())}) +{r['days']}d — user {r['tg_id']}")
+                rows.append([_btn(f"✅ {r['username']}", f"rr:a:{r['id']}"), _btn("❌ Decline", f"rr:d:{r['id']}")])
+            rows.append([_btn("⬅️ Back", "ap")])
+            self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
+            return
+        if data.startswith("rr:a:") or data.startswith("rr:d:"):
+            approved = data.startswith("rr:a:")
+            try:
+                rid = int(data.split(":", 2)[2])
+            except (ValueError, IndexError):
+                return
+            renewal = bs.decide_renewal(db, rid, approved)
+            if not renewal:
+                self._show_admin_panel(db, chat_id, message_id)
+                return
+            acct = db.conn.execute("SELECT * FROM accounts WHERE id=?", (renewal["account_id"],)).fetchone()
+            if acct:
+                acct = dict(acct)
+                if approved:
+                    try:
+                        from . import account_limits as al
+                        al.adjust_expiry(db, acct["protocol"], acct["username"], renewal["days"])
+                    except Exception as exc:
+                        print(f"telegram renewal apply error: {exc!r}", file=sys.stderr, flush=True)
+                msg = (f"🎉 Your renewal for '{acct['username']}' was approved! "
+                       f"✅ {renewal['days']} day(s) added."
+                       if approved else
+                       f"💙 Your renewal request for '{acct['username']}' was declined this time. "
+                       f"Message DEIZZEN at {OWNER_USERNAME} if you'd like to talk it over.")
+                bs.notify(db, renewal["tg_id"], "renewal_approved" if approved else "renewal_declined", msg)
+                try:
+                    self._send(renewal["tg_id"], msg, markup=inline([[_btn("📂 My Accounts", "ma")]]))
+                except Exception:
+                    pass
+                bs.log_activity(db, f"tg:{user['tg_id']}", "bot.renewal_approve" if approved else "bot.renewal_decline",
+                                str(acct["username"]))
+            renewals = bs.list_pending_renewals(db)
+            self._show(chat_id, message_id,
+                       f"✅ Done — {len(renewals)} renewal(s) still waiting.",
+                       markup=inline([[_btn(f"🔄 Renewals ({len(renewals)})", "rn:0"), _btn("🛡️ Admin Panel", "ap")]]))
+            return
+        # User-side: ac:<id> detail, rr:<id> request renewal.
+        if not (is_owner or (user.get("status") == "approved")):
+            self._route_home(db, chat_id, message_id, user, is_owner)
+            return
+        raw = data.split(":", 1)[1] if ":" in data else ""
+        if data.startswith("ac:"):
+            self._show_account_detail(db, chat_id, message_id, user, raw)
+            return
+        if data.startswith("sd:"):
+            self._show_account_receipt(db, chat_id, message_id, user, raw)
+            return
+        if data.startswith("rr:"):
+            row = self._owned_account(db, user, raw)
+            if not row:
+                self._show_my_accounts(db, chat_id, message_id, user)
+                return
+            from . import bot_store as _bs
+            if _bs.pending_renewal(db, row["id"]):
+                self._show(chat_id, message_id,
+                           "🔄 Renewal already requested — DEIZZEN will review it soon. We'll message you the result.",
+                           markup=inline([[_btn("⬅️ Back", f"ac:{row['id']}"), _btn("🏠 Main Menu", "m:main")]]))
+                return
+            plan = _plan_for(db, user)
+            days = int((plan or {}).get("max_days") or 30)
+            _bs.create_renewal(db, user["tg_id"], row["id"], days)
+            _bs.log_activity(db, f"tg:{user['tg_id']}", "bot.renewal_request", str(row["username"]))
+            self._notify_admin(
+                f"🔄 Renewal request\n👤 {esc(_user_label(user))}\n"
+                f"📂 {esc(row['username'])} ({esc(row['protocol'].upper())}) +{days} day(s)")
+            self._show(chat_id, message_id,
+                       f"🔄 Renewal requested!\n\nDEIZZEN will review your {esc(row['protocol'].upper())} account "
+                       f"'{esc(row['username'])}' (+{days} day(s)) and message you the result.",
+                       markup=inline([[_btn("⬅️ Back", f"ac:{row['id']}"), _btn("🏠 Main Menu", "m:main")]]))
+            return
+
+    def _show_notifications(self, db, chat_id, message_id, user):
+        from . import bot_store as bs
+        items = bs.recent_notifications(db, user["tg_id"], limit=20)
+        if not items:
+            text = "🔔 Notifications\n\nNothing here yet — we'll let you know about renewals, expiry and data alerts right here."
+        else:
+            lines = ["🔔 Notifications", ""]
+            for n in items:
+                when = _fmt_time(n.get("created_at"), self._tz_name())
+                lines.append(f"{esc(when)} — {esc(n.get('text') or '')}")
+            text = "\n".join(lines)
+        bs.mark_notifications_seen(db, user["tg_id"])
+        self._show(chat_id, message_id, text,
+                   markup=inline([[_btn("⬅️ Back", "mn"), _btn("🏠 Main Menu", "m:main")]]))
+
+    def _show_profile(self, db, chat_id, message_id, user):
+        from . import bot_store as bs
+        plan = _plan_for(db, user)
+        count = bs.count_user_accounts(db, user["tg_id"])
+        uname = f"@{user['username']}" if user.get("username") else "—"
+        joined = str(user.get("joined_at") or "—")[:10]
+        lines = [
+            "👤 My Profile",
+            "",
+            f"Name: {esc(user.get('first_name') or '—')}",
+            f"Username: {esc(uname)}",
+            f"🆔 Telegram ID: {user['tg_id']}",
+            f"📅 Joined: {esc(joined)}",
+            f"📦 Plan: {esc((plan or {}).get('name') or '—')}",
+            f"📂 Accounts: {count} of {(plan or {}).get('max_accounts') or '—'}",
+            f"📅 Max days: {(plan or {}).get('max_days') or '—'}",
+            f"📊 Data: {_fmt_gb((plan or {}).get('quota_gb'))}",
+            f"📱 Devices: {(plan or {}).get('max_devices') or 'Unlimited'}",
+            f"⚡ Speed: {((plan or {}).get('speed_mbps') or 'Unlimited')} Mbps" if (plan or {}).get("speed_mbps") else "⚡ Speed: Unlimited",
+        ]
+        self._show(chat_id, message_id, "\n".join(lines),
+                   markup=inline([[_btn("⬅️ Back", "mn"), _btn("🏠 Main Menu", "m:main")]]))
 
     # -- polling loop ---------------------------------------------------------
     def run(self, poll_timeout=30):
