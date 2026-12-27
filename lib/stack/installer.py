@@ -8,6 +8,8 @@ OPT = Path("/opt/deizzen-stack")
 ETC = Path("/etc/deizzen-stack")
 VAR = Path("/var/lib/deizzen-stack")
 LOG = Path("/var/log/deizzen-stack")
+SYSTEMD_DIR = Path("/etc/systemd/system")
+USERS_SYNC_BIN = Path("/usr/local/bin/deizzen-users-sync")
 XRAY_ETC = Path("/usr/local/etc/xray")
 XRAY_BIN = Path("/usr/local/bin/xray")
 XRAY_USER = "xray"
@@ -692,7 +694,7 @@ def copy_repo(source):
         return
     def ignore(d, files):
         return [f for f in files if f == "__pycache__" or f.endswith(".pyc") or f == ".git"]
-    for sub in ("lib", "bin", "tests", "docs"):
+    for sub in ("lib", "bin", "tests", "docs", "systemd"):
         sp = src / sub
         if sp.exists():
             dp = OPT / sub
@@ -807,14 +809,173 @@ def write_bandwidth_units():
     write_usage_units()
 
 
-def write_bot_unit():
+USERS_SYNC_SERVICE_FALLBACK = """[Unit]
+Description=Save/restore Deizzen bot users
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/deizzen-stack/bot.env
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/bin/python3 /usr/local/bin/deizzen-users-sync
+StandardOutput=journal
+StandardError=journal
+"""
+USERS_SYNC_TIMER_FALLBACK = """[Unit]
+Description=Sync Deizzen bot users every 2 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=2min
+Unit=deizzen-users-sync.service
+
+[Install]
+WantedBy=timers.target
+"""
+
+
+def _bot_is_configured(env_path=None):
+    """True only when bot.env has non-empty BOT_TOKEN and ADMIN_ID."""
+    try:
+        _lib = str(Path(__file__).resolve().parent.parent)
+        if _lib not in sys.path:
+            sys.path.insert(0, _lib)
+        from stack.telegram_bot import bot_configured
+        return bool(bot_configured(env_path or os.environ.get("DEIZZEN_BOT_ENV") or None))
+    except Exception:
+        return False
+
+
+def _scrub_sync_secret(text):
+    try:
+        _lib = str(Path(__file__).resolve().parent.parent)
+        if _lib not in sys.path:
+            sys.path.insert(0, _lib)
+        from stack.users_sync import scrub_secret
+        return scrub_secret(text)
+    except Exception:
+        return str(text or "")[-300:]
+
+
+def _find_users_sync_script(source=None):
+    candidates = []
+    if source:
+        candidates.append(Path(source) / "lib" / "stack" / "users_sync.py")
+    candidates.append(Path(__file__).resolve().parent / "users_sync.py")
+    candidates.append(OPT / "lib" / "stack" / "users_sync.py")
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def _systemd_text(name, fallback, source=None):
+    roots = []
+    if source:
+        roots.append(Path(source))
+    roots.extend((Path(__file__).resolve().parents[2], OPT))
+    for root in roots:
+        try:
+            return (root / "systemd" / name).read_text(encoding="utf-8")
+        except OSError:
+            continue
+    return fallback
+
+
+def _atomic_install(dest, text, mode):
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, dest)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def write_users_sync_units(source=None, systemd_dir=None, bin_path=None, env_path=None):
+    """Install the user-list sync script, service and timer.
+
+    The timer is enabled only when bot.env has BOT_TOKEN and ADMIN_ID. The
+    pinned backup restore runs synchronously before the bot may be started.
+    Returns a status dict; never raises on a normal sync failure.
+    """
+    dest_dir = Path(systemd_dir) if systemd_dir else SYSTEMD_DIR
+    dest_bin = Path(bin_path) if bin_path else USERS_SYNC_BIN
+    status = {"configured": False, "ready": False, "restored": False,
+              "sync_ok": False, "timer_enabled": False}
+    script = _find_users_sync_script(source)
+    if script is None:
+        warn("users sync script not found — user backup not installed")
+        return status
+    try:
+        _atomic_install(dest_bin, script.read_text(encoding="utf-8"), 0o700)
+        _atomic_install(dest_dir / "deizzen-users-sync.service",
+                        _systemd_text("deizzen-users-sync.service",
+                                      USERS_SYNC_SERVICE_FALLBACK, source), 0o644)
+        _atomic_install(dest_dir / "deizzen-users-sync.timer",
+                        _systemd_text("deizzen-users-sync.timer",
+                                      USERS_SYNC_TIMER_FALLBACK, source), 0o644)
+    except OSError as e:
+        warn(f"users sync files not installed: {e}")
+        return status
+    ok("users sync script, service and timer installed")
+    run(["systemctl", "daemon-reload"])
+    configured = _bot_is_configured(env_path)
+    status["configured"] = configured
+    if not configured:
+        run(["systemctl", "disable", "--now", "deizzen-users-sync.timer"])
+        info("users sync timer disabled (set BOT_TOKEN and ADMIN_ID in /etc/deizzen-stack/bot.env to enable)")
+        status["ready"] = True
+        return status
+    py = "/usr/bin/python3"
+    # 1) Restore first. On failure, do not enable the timer or start the bot;
+    # the sync script leaves the existing pinned backup untouched.
+    rc, out, err = run([py, str(dest_bin), "--restore-only"], timeout=120)
+    if rc != 0:
+        detail = _scrub_sync_secret((err or out or "").strip())[-300:]
+        fail("users sync restore failed — bot not started; existing pinned backup was left untouched"
+             + (f": {detail}" if detail else ""))
+        return status
+    status["restored"] = True
+    status["ready"] = True
+    # 2) Save current users (best effort; the timer retries a save failure).
+    rc, out, err = run([py, str(dest_bin)], timeout=180)
+    if rc == 0:
+        status["sync_ok"] = True
+        lines = (out or "").strip().splitlines()
+        ok("users sync ready" + (f" ({lines[-1]})" if lines else ""))
+    else:
+        detail = _scrub_sync_secret((err or out or "").strip())[-300:]
+        warn("users sync save failed; the timer will retry" + (f": {detail}" if detail else ""))
+    # 3) Enable the timer only after the restore gate passed.
+    rc, _out, err = run(["systemctl", "enable", "--now", "deizzen-users-sync.timer"])
+    if rc == 0:
+        _rc, active, _err = run(["systemctl", "is-active", "deizzen-users-sync.timer"])
+        status["timer_enabled"] = active.strip() == "active"
+        if status["timer_enabled"]:
+            ok("users sync timer active (every 2 minutes)")
+        else:
+            warn(f"users sync timer not active: {active.strip() or 'unknown'}")
+    else:
+        warn(f"users sync timer not enabled: {err or 'systemctl failed'}")
+    return status
+
+
+def write_bot_unit(users_sync_ready=True, systemd_dir=None, env_path=None):
     """Install the Telegram bot service (enabled only when bot.env exists).
 
-    The bot reads BOT_TOKEN/ADMIN_ID from /etc/deizzen-stack/bot.env
-    (mode 600, operator-entered, never committed). Without that file the
-    unit stays disabled so it cannot exit-loop on a fresh install.
+    The bot starts only after the pinned users restore has passed.
     """
-    svc = Path("/etc/systemd/system/deizzen-stack-bot.service")
+    svc = Path(systemd_dir or SYSTEMD_DIR) / "deizzen-stack-bot.service"
     try:
         svc.write_text("""[Unit]
 Description=Deizzen Stack Telegram bot (admin-only account creation)
@@ -825,6 +986,7 @@ Wants=network-online.target
 Type=simple
 User=root
 Environment=PYTHONPATH=/opt/deizzen-stack/lib
+ExecStartPre=/usr/bin/python3 /usr/local/bin/deizzen-users-sync --restore-only --ensure-timer
 ExecStart=/usr/bin/python3 -m stack.telegram_bot
 Restart=on-failure
 RestartSec=5s
@@ -838,18 +1000,12 @@ WantedBy=multi-user.target
         warn(f"telegram bot unit not written: {e}")
         return
     run(["systemctl", "daemon-reload"])
-    configured = False
-    try:
-        _lib = str(Path(__file__).resolve().parent.parent)
-        if _lib not in sys.path:
-            sys.path.insert(0, _lib)
-        from stack.telegram_bot import bot_configured
-        configured = bot_configured()
-    except Exception:
-        configured = False
-    if configured:
+    configured = _bot_is_configured(env_path)
+    if configured and users_sync_ready:
         run(["systemctl", "enable", "--now", "deizzen-stack-bot.service"])
         ok("telegram bot service active (deizzen-stack-bot)")
+    elif configured:
+        warn("telegram bot not started because the users restore did not finish")
     else:
         info("telegram bot unit installed but not started (set /etc/deizzen-stack/bot.env to enable)")
 
@@ -889,6 +1045,12 @@ def verify_deployment(args):
         _, active, err = run(["systemctl", "is-active", timer])
         passed = active.strip() == "active"
         (ok if passed else fail)(f"timer {timer} {'active' if passed else 'inactive'}{'' if passed else ' — ' + (err or active).strip()}")
+        all_ok = all_ok and passed
+    # Users sync timer is required only when bot.env has BOT_TOKEN and ADMIN_ID.
+    if _bot_is_configured():
+        _, sync_active, _ = run(["systemctl", "is-active", "deizzen-users-sync.timer"])
+        passed = sync_active.strip() == "active"
+        (ok if passed else fail)(f"timer deizzen-users-sync.timer {'active' if passed else 'inactive — users restore/save did not finish; see rows above'}")
         all_ok = all_ok and passed
     # Phase 2 item 10: the single 5s usage collector REPLACED the legacy
     # bandwidth/ssh-usage minute timers (which are deliberately disabled
@@ -1089,7 +1251,8 @@ def main():
     write_expiry_units()
     write_bandwidth_units()
     write_ssh_usage_units()
-    write_bot_unit()
+    users_sync = write_users_sync_units(args.source)
+    write_bot_unit(users_sync_ready=bool(users_sync.get("ready")))
     print()
     info("STEP 13: ufw")
     configure_ufw_safely()

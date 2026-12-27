@@ -24,6 +24,8 @@ from . import ui
 
 REPO = "deizzenmacklein-del/deizzen-stack"
 OPT = Path("/opt/deizzen-stack")
+SYSTEMD_DIR = Path("/etc/systemd/system")
+USERS_SYNC_BIN = Path("/usr/local/bin/deizzen-users-sync")
 # "systemd" must be copied too, otherwise /opt/deizzen-stack/systemd goes
 # stale and units added later (e.g. deizzen-stack-bot.service) only land
 # in /etc via the tarball fallback.
@@ -40,6 +42,8 @@ SYSTEMD_UNITS = (
     "deizzen-stack-expiry.service",
     "deizzen-stack-expiry.timer",
     "deizzen-stack-bot.service",
+    "deizzen-users-sync.service",
+    "deizzen-users-sync.timer",
 )
 LEGACY_USAGE_UNITS = (
     "deizzen-stack-bandwidth.timer",
@@ -72,6 +76,15 @@ def _run(cmd, timeout=60):
         return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
     except Exception as e:
         return 1, "", str(e)
+
+
+def _bot_is_configured():
+    """True only when bot.env has non-empty BOT_TOKEN and ADMIN_ID."""
+    try:
+        from .telegram_bot import bot_configured
+        return bool(bot_configured(os.environ.get("DEIZZEN_BOT_ENV") or None))
+    except Exception:
+        return False
 
 
 def restart_bot_service(opt=OPT):
@@ -112,7 +125,7 @@ def install_systemd_units(src, opt=OPT):
     src = Path(src)
     for unit in LEGACY_USAGE_UNITS:
         _run(["systemctl", "disable", "--now", unit], timeout=30)
-    dest_dir = Path("/etc/systemd/system")
+    dest_dir = SYSTEMD_DIR
     installed = []
     for name in SYSTEMD_UNITS:
         source = src / "systemd" / name
@@ -131,25 +144,66 @@ def install_systemd_units(src, opt=OPT):
             installed.append("deizzen-stack-usage.service")
     except OSError as e:
         details.append(f"deizzen-stack-usage.service: {e}")
+    # User-list sync script (invoked by the timer, bot ExecStartPre and manually).
+    script_src = src / "lib" / "stack" / "users_sync.py"
+    if not script_src.is_file():
+        script_src = Path(opt) / "lib" / "stack" / "users_sync.py"
+    script_ok = False
+    if script_src.is_file():
+        try:
+            USERS_SYNC_BIN.parent.mkdir(parents=True, exist_ok=True)
+            tmp = USERS_SYNC_BIN.with_name(f".{USERS_SYNC_BIN.name}.tmp.{os.getpid()}")
+            tmp.write_text(script_src.read_text(encoding="utf-8"))
+            os.chmod(tmp, 0o700)
+            os.replace(tmp, USERS_SYNC_BIN)
+            script_ok = True
+        except OSError as e:
+            details.append(f"users sync script: {e}")
+    else:
+        details.append("users sync script missing from release")
     _run(["systemctl", "daemon-reload"], timeout=30)
     if installed:
         _run(["systemctl", "enable", "--now", "deizzen-stack-usage.service"], timeout=30)
         details.append(f"systemd units refreshed ({len(installed)}), usage collector active")
+    # Users sync timer is enabled only when bot.env has BOT_TOKEN and ADMIN_ID.
+    configured = _bot_is_configured()
+    sync_ok = False
+    if configured:
+        if script_ok:
+            # Restore before the bot is allowed to start or restart.
+            rc, _out, err = _run(["/usr/bin/python3", str(USERS_SYNC_BIN), "--restore-only"], timeout=120)
+            if rc != 0:
+                details.append("users sync restore failed; bot not restarted and timer not enabled"
+                               + (f": {err[:200]}" if err else ""))
+            else:
+                sync_ok = True
+                rc2, out2, err2 = _run(["/usr/bin/python3", str(USERS_SYNC_BIN)], timeout=180)
+                if rc2 != 0:
+                    details.append("users sync save failed (timer will retry): "
+                                   + ((err2 or out2 or "").strip()[:200]))
+                trc, _tout, terr = _run(["systemctl", "enable", "--now", "deizzen-users-sync.timer"], timeout=30)
+                if trc == 0:
+                    details.append("users sync timer enabled (every 2 minutes)")
+                else:
+                    details.append(f"users sync timer enable failed: {terr or 'systemctl failed'}")
+        else:
+            details.append("users sync script unavailable; bot not restarted")
+    else:
+        _run(["systemctl", "disable", "--now", "deizzen-users-sync.timer"], timeout=30)
+        details.append("users sync timer not enabled (missing BOT_TOKEN/ADMIN_ID in /etc/deizzen-stack/bot.env)")
     # Telegram bot: unit is installed always, but only enabled/started when
-    # the operator has configured /etc/deizzen-stack/bot.env (token never
+    # bot.env is configured and the users restore gate passed (token never
     # logged). Without it the bot would just exit-loop.
     if "deizzen-stack-bot.service" in installed:
-        try:
-            from .telegram_bot import bot_configured
-            configured = bot_configured()
-        except Exception:
-            configured = False
         if configured:
-            _run(["systemctl", "enable", "--now", "deizzen-stack-bot.service"], timeout=30)
-            # enable --now does not restart a running bot: restart explicitly
-            # so updated code is loaded and verify the service is active.
-            ok, detail = restart_bot_service(opt=opt)
-            details.append(detail if ok else f"telegram bot restart failed: {detail}")
+            if sync_ok:
+                _run(["systemctl", "enable", "--now", "deizzen-stack-bot.service"], timeout=30)
+                # enable --now does not restart a running bot: restart explicitly
+                # so updated code is loaded and verify the service is active.
+                ok, detail = restart_bot_service(opt=opt)
+                details.append(detail if ok else f"telegram bot restart failed: {detail}")
+            else:
+                details.append("telegram bot not restarted because users sync did not complete")
         else:
             details.append("telegram bot not configured (no /etc/deizzen-stack/bot.env); unit installed but not started")
     return details

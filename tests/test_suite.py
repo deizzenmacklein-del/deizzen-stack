@@ -6075,7 +6075,8 @@ def test_installer_returns_nonzero_when_verification_fails():
               "start_xray_and_verify", "free_port_80_for_cert", "obtain_certificate",
               "write_nginx_conf", "start_nginx_and_verify", "write_ssh_http_unit",
               "start_ssh_http_and_verify", "write_renewal_hooks", "write_expiry_units",
-              "write_bandwidth_units", "write_ssh_usage_units", "configure_ufw_safely"]
+              "write_bandwidth_units", "write_ssh_usage_units", "configure_ufw_safely",
+              "write_users_sync_units", "write_bot_unit"]
     with patch.object(installer.sys, "argv", ["installer.py", "--domain", "vpn.example.com", "--email", "a@example.com", "--skip-packages", "--skip-xray", "--skip-cert"]), \
          patch.object(installer, "verify_deployment", return_value=False), \
          patch.object(installer, "generate_credentials", return_value={"vless":"v", "vmess":"m", "trojan":"t"}), \
@@ -6229,7 +6230,7 @@ def test_installer_self_signed_mode_without_email():
              "create_self_signed_certificate", "write_nginx_conf", "start_nginx_and_verify",
              "write_ssh_http_unit", "start_ssh_http_and_verify", "write_renewal_hooks",
              "write_expiry_units", "write_bandwidth_units", "write_ssh_usage_units",
-             "configure_ufw_safely"]
+             "write_users_sync_units", "write_bot_unit", "configure_ufw_safely"]
     with patch.object(installer.sys, "argv", ["installer.py", "--self-signed", "--skip-packages", "--skip-xray"]), \
          patch.object(installer, "detect_existing_setup", return_value=[]), \
          patch.object(installer, "preflight", side_effect=lambda a: (assert_selfsigned(a), "198.51.100.10")[1]), \
@@ -7437,6 +7438,624 @@ def test_ssh_speed_chain_collector_map_and_relay_e2e():
         ssh_http._SPEED_CACHE.update({"at": 0.0, "map": {}, "last_error": "", "last_error_at": 0.0})
 
 
+class _FakeTelegramServer:
+    """Local fake Telegram Bot API for users_sync tests (no real network)."""
+    TOKEN = "fake-token-for-tests-not-real"
+    ADMIN = "4242"
+
+    def __init__(self):
+        import http.server
+        import threading
+        import urllib.parse
+        api = self
+        self.calls = []
+        self.documents = []
+        self.deleted = []
+        self.pins = []
+        self.messages = {}
+        self.errors = {}
+        self.last_server_error = None
+        self.pinned_id = None
+        self.pinned_name = "bot-users.json"
+        self.file_payload = b"[]"
+        self.next_id = 700
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send_json(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _fail(self, key):
+                code = api.errors.get(key)
+                if code:
+                    self._send_json(int(code), {"ok": False, "description": f"forced {key} failure"})
+                    return True
+                return False
+
+            def _read(self):
+                return self.rfile.read(int(self.headers.get("Content-Length") or 0))
+
+            def _parse_multipart(self, ctype, body):
+                fields, doc, filename = {}, None, None
+                boundary = ctype.split("boundary=", 1)[1].strip().strip('"') if "boundary=" in ctype else ""
+                if not boundary:
+                    return fields, doc, filename
+                for part in body.split(("--" + boundary).encode()):
+                    if not part or part.startswith(b"--"):
+                        continue
+                    if part.startswith(b"\r\n"):
+                        part = part[2:]
+                    if part.endswith(b"\r\n"):
+                        part = part[:-2]
+                    head, sep, val = part.partition(b"\r\n\r\n")
+                    if not sep:
+                        continue
+                    m = re.search(rb'name="([^"]*)"', head)
+                    if not m:
+                        continue
+                    name = m.group(1).decode()
+                    fm = re.search(rb'filename="([^"]*)"', head)
+                    if fm:
+                        filename = fm.group(1).decode()
+                        doc = val
+                    else:
+                        fields[name] = val.decode("utf-8", "replace")
+                return fields, doc, filename
+
+            def do_GET(self):
+                try:
+                    path = urllib.parse.urlsplit(self.path).path
+                    prefix = f"/file/bot{api.token}/"
+                    if not path.startswith(prefix):
+                        self._send_json(401, {"ok": False, "description": "bad file path"})
+                        return
+                    api.calls.append(("file", {"path": path[len(prefix):]}))
+                    if self._fail("file"):
+                        return
+                    raw = api.file_payload
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except Exception as exc:
+                    api.last_server_error = repr(exc)
+                    try:
+                        self._send_json(500, {"ok": False, "description": "fake server error"})
+                    except Exception:
+                        pass
+
+            def do_POST(self):
+                try:
+                    path = urllib.parse.urlsplit(self.path).path
+                    prefix = f"/bot{api.token}/"
+                    if not path.startswith(prefix):
+                        self._send_json(401, {"ok": False, "description": "bad token"})
+                        return
+                    method = path[len(prefix):]
+                    body = self._read()
+                    ctype = self.headers.get("Content-Type", "")
+                    data = {}
+                    if method == "sendDocument":
+                        fields, doc, filename = self._parse_multipart(ctype, body)
+                        data = {"fields": fields, "filename": filename, "payload": doc}
+                    else:
+                        try:
+                            parsed = urllib.parse.parse_qs(body.decode("utf-8"))
+                            data = {k: v[-1] for k, v in parsed.items()}
+                        except Exception:
+                            data = {}
+                    api.calls.append((method, data))
+                    if self._fail(method):
+                        return
+                    if method == "getChat":
+                        chat_id = data.get("chat_id", api.ADMIN)
+                        result = {"id": int(chat_id) if str(chat_id).lstrip("-").isdigit() else chat_id}
+                        if api.pinned_id is not None:
+                            result["pinned_message"] = {
+                                "message_id": api.pinned_id,
+                                "document": {"file_id": "backup-file-1", "file_name": api.pinned_name},
+                            }
+                        self._send_json(200, {"ok": True, "result": result})
+                    elif method == "getFile":
+                        if not data.get("file_id"):
+                            self._send_json(400, {"ok": False, "description": "file_id missing"})
+                        else:
+                            self._send_json(200, {"ok": True, "result": {
+                                "file_id": data["file_id"], "file_path": "documents/bot-users.json"}})
+                    elif method == "sendDocument":
+                        if data.get("payload") is None or not data.get("filename"):
+                            self._send_json(400, {"ok": False, "description": "document missing"})
+                            return
+                        api.next_id += 1
+                        msg_id = api.next_id
+                        api.documents.append({
+                            "message_id": msg_id,
+                            "chat_id": data["fields"].get("chat_id"),
+                            "disable_notification": data["fields"].get("disable_notification"),
+                            "filename": data["filename"],
+                            "payload": data["payload"],
+                        })
+                        api.messages[msg_id] = {"message_id": msg_id}
+                        self._send_json(200, {"ok": True, "result": {"message_id": msg_id}})
+                    elif method == "pinChatMessage":
+                        msg_id = int(data.get("message_id") or 0)
+                        api.pins.append({"chat_id": data.get("chat_id"), "message_id": msg_id,
+                                         "disable_notification": data.get("disable_notification")})
+                        if msg_id not in api.messages:
+                            self._send_json(400, {"ok": False, "description": "message not found"})
+                            return
+                        api.pinned_id = msg_id
+                        self._send_json(200, {"ok": True, "result": True})
+                    elif method == "deleteMessage":
+                        msg_id = int(data.get("message_id") or 0)
+                        api.deleted.append({"chat_id": data.get("chat_id"), "message_id": msg_id})
+                        api.messages.pop(msg_id, None)
+                        if api.pinned_id == msg_id:
+                            api.pinned_id = None
+                        self._send_json(200, {"ok": True, "result": True})
+                    else:
+                        self._send_json(404, {"ok": False, "description": f"unknown method {method}"})
+                except Exception as exc:
+                    api.last_server_error = repr(exc)
+                    try:
+                        self._send_json(500, {"ok": False, "description": "fake server error"})
+                    except Exception:
+                        pass
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
+
+    @property
+    def token(self):
+        return self.TOKEN
+
+    def methods(self):
+        return [m for m, _d in self.calls]
+
+    def reset(self, pinned_id=None, file_payload=None):
+        self.calls.clear()
+        self.documents.clear()
+        self.deleted.clear()
+        self.pins.clear()
+        self.messages.clear()
+        self.errors = {}
+        self.last_server_error = None
+        if pinned_id is not None:
+            self.pinned_id = pinned_id
+        if file_payload is not None:
+            self.file_payload = file_payload
+
+    def close(self):
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+
+
+def test_users_sync_restore_and_backup_with_fake_telegram():
+    import stat
+    from unittest.mock import patch
+    from stack import users_sync
+    from stack.db import DB
+    api = _FakeTelegramServer()
+    try:
+        root = TEST_DIR / "users-sync-restore"
+        shutil.rmtree(root, ignore_errors=True)
+        root.mkdir(parents=True)
+        envp = root / "bot.env"
+        envp.write_text(f"BOT_TOKEN={api.token}\nADMIN_ID={api.ADMIN}\n")
+        dbp = root / "deizzen.db"
+        statep = root / "users-sync.json"
+        lockp = root / "sync.lock"
+        backup = [
+            {"tg_id": 7101, "first_name": "Amina", "username": "amina", "status": "pending",
+             "plan_id": 2, "joined_at": "2026-01-01T00:00:00Z",
+             "updated_at": "2026-01-02T00:00:00Z", "timezone": "Africa/Nairobi",
+             "trial_granted": 1, "trial_ended": 0, "future_unknown_col": "ignored"},
+            {"tg_id": 7102, "first_name": "Baraka", "username": "", "status": "new",
+             "plan_id": 2, "joined_at": "2026-01-03T00:00:00Z",
+             "updated_at": "2026-01-03T00:00:00Z", "timezone": "", "trial_granted": 0},
+        ]
+        api.reset(pinned_id=77, file_payload=json.dumps(backup).encode())
+        env = {"DEIZZEN_BOT_ENV": str(envp), "DEIZZEN_USERS_SYNC_DB": str(dbp),
+               "DEIZZEN_USERS_SYNC_STATE": str(statep), "DEIZZEN_USERS_SYNC_LOCK": str(lockp),
+               "DEIZZEN_USERS_SYNC_API": api.url}
+        with patch.dict(os.environ, env, clear=False):
+            # 1) Startup gate restores before any save, and keeps the existing pin.
+            result = users_sync.run_sync(restore_only=True)
+            assert result["restored"] and result["restored_count"] == 2, result
+            assert api.last_server_error is None, api.last_server_error
+            assert api.pinned_id == 77
+            assert not api.documents and not api.pins and not api.deleted, api.methods()
+            db = DB(path=str(dbp))
+            row = dict(db.conn.execute("SELECT * FROM bot_users WHERE tg_id=7101").fetchone())
+            assert row["first_name"] == "Amina" and row["trial_granted"] == 1, row
+            assert row["timezone"] == "Africa/Nairobi", row
+            assert "future_unknown_col" not in row
+            assert db.conn.execute("SELECT COUNT(*) FROM bot_users").fetchone()[0] == 2
+            db.close()
+            state = json.loads(statep.read_text())
+            assert state["ready"] is True and state["msg"] == 77, state
+            assert state["hash"] == users_sync.digest(backup), state
+            assert stat.S_IMODE(statep.stat().st_mode) == 0o600, oct(statep.stat().st_mode)
+            state_raw = statep.read_text()
+            assert api.token not in state_raw and "Amina" not in state_raw and "7101" not in state_raw, state_raw
+            # Already ready: restore-only is a fast local check with no API calls.
+            api.calls.clear()
+            assert users_sync.run_sync(restore_only=True)["restored"] is False
+            assert api.calls == [], api.calls
+            # Full sync sees matching data: no upload, old pin stays.
+            result = users_sync.run_sync()
+            assert result["saved"] is False and api.pinned_id == 77 and not api.documents, result
+            # Change a user: upload, pin the replacement, then delete the old one.
+            db = DB(path=str(dbp))
+            db.conn.execute("UPDATE bot_users SET status='approved' WHERE tg_id=7101")
+            db.conn.commit()
+            db.close()
+            result = users_sync.run_sync()
+            assert result["saved"] and "Saved 2 users" in result["message"], result
+            assert api.methods()[-3:] == ["sendDocument", "pinChatMessage", "deleteMessage"], api.methods()
+            first = api.documents[-1]
+            assert first["filename"] == "bot-users.json" and first["chat_id"] == api.ADMIN, first
+            assert first["disable_notification"] == "true"
+            saved_rows = json.loads(first["payload"].decode("utf-8"))
+            assert len(saved_rows) == 2 and saved_rows[0]["status"] == "approved", saved_rows
+            assert api.pins[-1]["message_id"] == first["message_id"]
+            assert api.deleted[-1]["message_id"] == 77
+            assert api.pinned_id == first["message_id"]
+            state = json.loads(statep.read_text())
+            assert state["msg"] == first["message_id"] and state["hash"] == users_sync.digest(saved_rows)
+            # Another change rotates the backup again; only the newest stays pinned.
+            db = DB(path=str(dbp))
+            db.conn.execute("INSERT INTO bot_users(tg_id,first_name,username,status,plan_id,joined_at,updated_at) "
+                            "VALUES(7103,'Chui','chui','approved',2,'2026-01-04T00:00:00Z','2026-01-04T00:00:00Z')")
+            db.conn.commit()
+            db.close()
+            result = users_sync.run_sync()
+            assert result["saved"] and "Saved 3 users" in result["message"], result
+            second = api.documents[-1]
+            assert second["message_id"] != first["message_id"]
+            assert len(json.loads(second["payload"].decode("utf-8"))) == 3
+            assert api.deleted[-1]["message_id"] == first["message_id"]
+            assert api.pinned_id == second["message_id"]
+            users_sync.run_sync()
+            assert len(api.documents) == 2, "unchanged data must not upload again"
+    finally:
+        api.close()
+
+
+def test_users_sync_failed_restore_never_touches_pinned_backup():
+    import sqlite3
+    import subprocess as sp
+    from unittest.mock import patch
+    from stack import users_sync
+    from stack.db import DB
+    api = _FakeTelegramServer()
+    valid = [
+        {"tg_id": 8101, "first_name": "Safe", "username": "safe", "status": "approved",
+         "plan_id": 2, "joined_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"},
+        {"tg_id": 8102, "first_name": "Roll", "username": "roll", "status": "new",
+         "plan_id": 2, "joined_at": "2026-01-02T00:00:00Z", "updated_at": "2026-01-02T00:00:00Z"},
+    ]
+    valid_raw = json.dumps(valid).encode()
+    try:
+        def make_env(name):
+            root = TEST_DIR / f"users-sync-fail-{name}"
+            shutil.rmtree(root, ignore_errors=True)
+            root.mkdir(parents=True)
+            envp = root / "bot.env"
+            envp.write_text(f"BOT_TOKEN={api.token}\nADMIN_ID={api.ADMIN}\n")
+            return root, {"DEIZZEN_BOT_ENV": str(envp),
+                          "DEIZZEN_USERS_SYNC_DB": str(root / "deizzen.db"),
+                          "DEIZZEN_USERS_SYNC_STATE": str(root / "users-sync.json"),
+                          "DEIZZEN_USERS_SYNC_LOCK": str(root / "sync.lock"),
+                          "DEIZZEN_USERS_SYNC_API": api.url}
+
+        def assert_untouched(root, before_state):
+            assert api.last_server_error is None, api.last_server_error
+            assert api.pinned_id == 501, f"pinned backup changed: {api.pinned_id}"
+            touched = [m for m in api.methods() if m in ("sendDocument", "pinChatMessage", "deleteMessage")]
+            assert not touched, f"failed restore touched the backup: {api.methods()}"
+            statep = root / "users-sync.json"
+            if before_state is None:
+                assert not statep.exists(), "state must not become ready after failed restore"
+            else:
+                assert statep.read_text() == before_state, "existing state changed after failed restore"
+            dbp = root / "deizzen.db"
+            if dbp.exists():
+                conn = sqlite3.connect(str(dbp))
+                try:
+                    assert conn.execute("SELECT COUNT(*) FROM bot_users").fetchone()[0] == 0
+                finally:
+                    conn.close()
+
+        cases = [
+            ("bad-json", b"{not valid json", {}, None, False, True),
+            ("getfile-http", valid_raw, {"getFile": 500}, None, False, False),
+            ("download-http", valid_raw, {"file": 500}, None, False, True),
+            ("missing-tgid", json.dumps([{"first_name": "NoId"}]).encode(), {}, None, False, False),
+            ("duplicate-tgid", json.dumps([valid[0], dict(valid[0])]).encode(), {}, None, False, False),
+            ("not-a-list", json.dumps({"tg_id": 1}).encode(), {}, None, False, False),
+            ("db-rollback", valid_raw, {}, None, True, False),
+            ("stale-state", b"{broken", {}, '{"ready": true, "msg": 501, "hash": "oldhash"}', False, True),
+        ]
+        for name, payload, errors, state_text, trigger, full in cases:
+            root, env = make_env(name)
+            if trigger:
+                db = DB(path=env["DEIZZEN_USERS_SYNC_DB"])
+                db.conn.execute("CREATE TRIGGER block_bad BEFORE INSERT ON bot_users "
+                                "WHEN NEW.tg_id=8102 BEGIN SELECT RAISE(ABORT, 'forced insert failure'); END")
+                db.conn.commit()
+                db.close()
+            statep = root / "users-sync.json"
+            if state_text is not None:
+                statep.write_text(state_text)
+            api.reset(pinned_id=501, file_payload=payload)
+            api.errors = dict(errors)
+            before_state = statep.read_text() if statep.exists() else None
+            with patch.dict(os.environ, env, clear=False):
+                try:
+                    users_sync.run_sync() if full else users_sync.run_sync(restore_only=True)
+                    raise AssertionError(f"{name}: restore should have failed")
+                except AssertionError:
+                    raise
+                except Exception as exc:
+                    assert api.token not in str(exc), "token leaked in error"
+            assert_untouched(root, before_state)
+            # Once the API gives a valid backup, the same DB restores cleanly
+            # and keeps the old pinned message (fresh VPS needs no new pin).
+            if name == "bad-json":
+                api.reset(pinned_id=501, file_payload=valid_raw)
+                with patch.dict(os.environ, env, clear=False):
+                    recovered = users_sync.run_sync()
+                assert recovered["restored"] and recovered["restored_count"] == 2, recovered
+                assert api.pinned_id == 501 and not api.documents, api.methods()
+                db = DB(path=env["DEIZZEN_USERS_SYNC_DB"])
+                assert db.conn.execute("SELECT COUNT(*) FROM bot_users").fetchone()[0] == 2
+                db.close()
+
+        # CLI failure: exit 1, token scrubbed, pinned backup untouched.
+        root, env = make_env("cli")
+        api.reset(pinned_id=501, file_payload=b"{broken")
+        with patch.dict(os.environ, env, clear=False):
+            proc = sp.run([sys.executable, str(REPO / "lib" / "stack" / "users_sync.py")],
+                          env=dict(os.environ), capture_output=True, text=True, timeout=30)
+        assert proc.returncode == 1 and "sync failed" in proc.stderr, (proc.returncode, proc.stderr)
+        assert api.token not in proc.stderr, proc.stderr
+        assert_untouched(root, None)
+    finally:
+        api.close()
+
+
+def test_users_sync_timer_requires_bot_env_and_installer_rerun_is_safe():
+    import contextlib
+    import io
+    import stat
+    from unittest.mock import patch
+    import installer
+    root = TEST_DIR / "users-sync-installer"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True)
+    sysd, binp, envp = root / "systemd", root / "bin" / "deizzen-users-sync", root / "bot.env"
+    calls = []
+    flags = {"fail_restore": False}
+
+    def fake_run(cmd, check=False, timeout=60, env=None):
+        calls.append(list(cmd))
+        if cmd[:2] == ["/usr/bin/python3", str(binp)]:
+            if "--restore-only" in cmd:
+                if flags["fail_restore"]:
+                    return 1, "", "forced restore failure"
+                return 0, "Restored 2 users", ""
+            return 0, "Saved 2 users", ""
+        if cmd == ["systemctl", "is-active", "deizzen-users-sync.timer"]:
+            return 0, "active", ""
+        return 0, "", ""
+
+    def run_install():
+        with patch.object(installer, "run", side_effect=fake_run), \
+             contextlib.redirect_stdout(io.StringIO()):
+            return installer.write_users_sync_units(source=str(REPO), systemd_dir=sysd,
+                                                    bin_path=binp, env_path=envp)
+
+    # No bot.env: units and script are installed, timer is never enabled.
+    status = run_install()
+    assert status["configured"] is False and status["timer_enabled"] is False, status
+    assert binp.is_file() and stat.S_IMODE(binp.stat().st_mode) == 0o700
+    assert binp.read_text() == (REPO / "lib" / "stack" / "users_sync.py").read_text()
+    for unit in ("deizzen-users-sync.service", "deizzen-users-sync.timer"):
+        dest = sysd / unit
+        assert dest.is_file() and stat.S_IMODE(dest.stat().st_mode) == 0o644
+        assert dest.read_text() == (REPO / "systemd" / unit).read_text()
+    assert ["systemctl", "enable", "--now", "deizzen-users-sync.timer"] not in calls, calls
+    assert ["systemctl", "disable", "--now", "deizzen-users-sync.timer"] in calls, calls
+    assert not any(c[0] == "/usr/bin/python3" for c in calls), calls
+    # Incomplete bot.env (only one of the two keys) also keeps the timer off.
+    envp.write_text("BOT_TOKEN=fake-token-for-tests-not-real\nADMIN_ID=\n")
+    calls.clear()
+    status = run_install()
+    assert status["configured"] is False and status["timer_enabled"] is False, status
+    assert not any(c[0] == "/usr/bin/python3" for c in calls), calls
+    assert ["systemctl", "enable", "--now", "deizzen-users-sync.timer"] not in calls, calls
+    # Add a complete bot.env after installation: re-running enables the timer,
+    # restores before saving, and enables the timer only after the restore gate.
+    envp.write_text("# operator config\nBOT_TOKEN = 'fake-token-for-tests-not-real'\nADMIN_ID='4242'\n")
+    calls.clear()
+    status = run_install()
+    assert status["configured"] and status["ready"] and status["restored"], status
+    assert status["sync_ok"] and status["timer_enabled"], status
+    i_restore = calls.index(["/usr/bin/python3", str(binp), "--restore-only"])
+    i_full = calls.index(["/usr/bin/python3", str(binp)])
+    i_timer = calls.index(["systemctl", "enable", "--now", "deizzen-users-sync.timer"])
+    assert i_restore < i_full < i_timer, calls
+    # Re-running the installer is safe and idempotent.
+    calls.clear()
+    status = run_install()
+    assert status["ready"] and status["timer_enabled"], status
+    assert binp.read_text() == (REPO / "lib" / "stack" / "users_sync.py").read_text()
+    assert calls.count(["systemctl", "enable", "--now", "deizzen-users-sync.timer"]) == 1, calls
+    # Restore failure: no save upload, no timer, no bot start.
+    flags["fail_restore"] = True
+    calls.clear()
+    with patch.object(installer, "run", side_effect=fake_run), \
+         contextlib.redirect_stdout(io.StringIO()):
+        failed = installer.write_users_sync_units(source=str(REPO), systemd_dir=sysd,
+                                                  bin_path=binp, env_path=envp)
+    assert failed["ready"] is False and failed["timer_enabled"] is False, failed
+    assert calls.count(["/usr/bin/python3", str(binp)]) == 0, calls
+    assert ["systemctl", "enable", "--now", "deizzen-users-sync.timer"] not in calls, calls
+    assert calls.count(["/usr/bin/python3", str(binp), "--restore-only"]) == 1, calls
+    # Bot unit: starts only when users_sync_ready=True and config is valid.
+    def bot_calls(ready):
+        calls.clear()
+        with patch.object(installer, "run", side_effect=fake_run), \
+             contextlib.redirect_stdout(io.StringIO()):
+            installer.write_bot_unit(users_sync_ready=ready, systemd_dir=sysd, env_path=envp)
+        return list(calls)
+    failed_bot = bot_calls(False)
+    assert ["systemctl", "enable", "--now", "deizzen-stack-bot.service"] not in failed_bot, failed_bot
+    assert "ExecStartPre=/usr/bin/python3 /usr/local/bin/deizzen-users-sync --restore-only --ensure-timer" in \
+        (sysd / "deizzen-stack-bot.service").read_text()
+    started_bot = bot_calls(True)
+    assert ["systemctl", "enable", "--now", "deizzen-stack-bot.service"] in started_bot, started_bot
+    # Installer main calls sync first, then starts the bot with that result.
+    inst_src = (REPO / "lib" / "stack" / "installer.py").read_text()
+    assert "users_sync = write_users_sync_units(args.source)" in inst_src
+    assert 'write_bot_unit(users_sync_ready=bool(users_sync.get("ready")))' in inst_src
+    assert inst_src.index("users_sync = write_users_sync_units(args.source)") < \
+        inst_src.index('write_bot_unit(users_sync_ready=bool(users_sync.get("ready")))')
+
+
+def test_users_sync_startup_gate_updater_and_menu_after_install():
+    import contextlib
+    import io
+    import stat
+    from unittest.mock import patch
+    from stack import updater, users_sync
+
+    # Repo contract: script, service, timer, and bot startup restore gate.
+    service = (REPO / "systemd" / "deizzen-users-sync.service").read_text()
+    timer = (REPO / "systemd" / "deizzen-users-sync.timer").read_text()
+    bot_unit = (REPO / "systemd" / "deizzen-stack-bot.service").read_text()
+    assert "ExecStart=/usr/bin/python3 /usr/local/bin/deizzen-users-sync" in service
+    assert "OnBootSec=1min" in timer and "OnUnitActiveSec=2min" in timer
+    assert "WantedBy=timers.target" in timer
+    assert "ExecStartPre=/usr/bin/python3 /usr/local/bin/deizzen-users-sync --restore-only --ensure-timer" in bot_unit
+    assert "ExecStartPre" in bot_unit and bot_unit.index("ExecStartPre") < bot_unit.index("ExecStart=/usr/bin/python3 -m stack.telegram_bot")
+    assert "deizzen-users-sync.service" in updater.SYSTEMD_UNITS and "deizzen-users-sync.timer" in updater.SYSTEMD_UNITS
+
+    # Menu setup restores before enabling the bot and enables the timer when
+    # bot.env is added after installation.
+    menu_src = (REPO / "bin" / "menu").read_text()
+    assert "users_sync.run_sync(restore_only=True)" in menu_src
+    assert "deizzen-users-sync.timer" in menu_src
+    setup_start = menu_src.index('elif cmd == "bot":')
+    setup_start = menu_src.index('if sub == "setup":', setup_start)
+    setup_block = menu_src[setup_start:menu_src.index('if sub == "status":', setup_start)]
+    assert setup_block.index("run_sync(restore_only=True)") < \
+        setup_block.index('["systemctl", "enable", "--now", unit]'), "menu must restore before starting the bot"
+    assert '["systemctl", "enable", "--now", "deizzen-users-sync.timer"]' in menu_src
+
+    # Bot startup with valid config enables the timer (including when bot.env
+    # was added after install); missing config never enables it.
+    root = TEST_DIR / "users-sync-startup"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True)
+    envp = root / "bot.env"
+    statep = root / "users-sync.json"
+    env = {"DEIZZEN_BOT_ENV": str(envp), "DEIZZEN_USERS_SYNC_DB": str(root / "deizzen.db"),
+           "DEIZZEN_USERS_SYNC_STATE": str(statep), "DEIZZEN_USERS_SYNC_LOCK": str(root / "sync.lock"),
+           "DEIZZEN_USERS_SYNC_API": "http://127.0.0.1:1"}
+    statep.write_text(json.dumps({"ready": True, "msg": 77, "hash": users_sync.digest([])}))
+    envp.write_text("BOT_TOKEN=fake-token-for-tests-not-real\nADMIN_ID=4242\n")
+    with patch.dict(os.environ, env, clear=False), \
+         patch.object(users_sync, "enable_timer_systemd", return_value=(True, "")) as enable_timer, \
+         contextlib.redirect_stdout(io.StringIO()):
+        rc = users_sync.main(["--restore-only", "--ensure-timer"])
+        assert rc == 0 and enable_timer.call_count == 1, (rc, enable_timer.call_count)
+        env["DEIZZEN_BOT_ENV"] = str(root / "missing-bot.env")
+        with patch.dict(os.environ, env, clear=False):
+            rc2 = users_sync.main(["--restore-only", "--ensure-timer"])
+        assert rc2 == 0 and enable_timer.call_count == 1, "missing bot.env must not enable the timer"
+
+    # Updater installs units + script, restores before restarting the bot,
+    # enables the timer only when configured, and skips bot restart on failure.
+    up_root = TEST_DIR / "users-sync-updater"
+    shutil.rmtree(up_root, ignore_errors=True)
+    up_root.mkdir(parents=True)
+    sysd, binp, opt = up_root / "systemd", up_root / "bin" / "deizzen-users-sync", up_root / "opt"
+    (opt / "lib" / "stack").mkdir(parents=True)
+    calls = []
+    restarted = []
+    flags = {"configured": True, "restore_rc": 0}
+
+    def fake_run(cmd, timeout=60):
+        calls.append(list(cmd))
+        if cmd[:2] == ["/usr/bin/python3", str(binp)]:
+            if "--restore-only" in cmd:
+                return (flags["restore_rc"], "", "" if flags["restore_rc"] == 0 else "restore failed")
+            return 0, "Saved 2 users", ""
+        return 0, "", ""
+
+    def fake_restart(opt=updater.OPT):
+        restarted.append(opt)
+        calls.append(["restart_bot"])
+        return True, "telegram bot restarted and active"
+
+    with patch.object(updater, "SYSTEMD_DIR", sysd), \
+         patch.object(updater, "USERS_SYNC_BIN", binp), \
+         patch.object(updater, "_bot_is_configured", side_effect=lambda: flags["configured"]), \
+         patch.object(updater, "_run", side_effect=fake_run), \
+         patch.object(updater, "restart_bot_service", side_effect=fake_restart):
+        sysd.mkdir(parents=True, exist_ok=True)
+        details = updater.install_systemd_units(src=REPO, opt=opt)
+        assert binp.is_file() and stat.S_IMODE(binp.stat().st_mode) == 0o700
+        assert binp.read_text() == (REPO / "lib" / "stack" / "users_sync.py").read_text()
+        for unit in ("deizzen-users-sync.service", "deizzen-users-sync.timer", "deizzen-stack-bot.service"):
+            assert (sysd / unit).is_file(), unit
+        assert "users sync timer enabled" in " ".join(details), details
+        i_restore = calls.index(["/usr/bin/python3", str(binp), "--restore-only"])
+        i_full = calls.index(["/usr/bin/python3", str(binp)])
+        i_timer = calls.index(["systemctl", "enable", "--now", "deizzen-users-sync.timer"])
+        i_bot = calls.index(["systemctl", "enable", "--now", "deizzen-stack-bot.service"])
+        i_restart = calls.index(["restart_bot"])
+        assert i_restore < i_full < i_timer < i_bot < i_restart, calls
+        assert len(restarted) == 1
+        # Re-running refresh is safe.
+        calls.clear(); restarted.clear()
+        details2 = updater.install_systemd_units(src=REPO, opt=opt)
+        assert "users sync timer enabled" in " ".join(details2), details2
+        assert len(restarted) == 1
+        # Restore failure: no save, no timer enable, no bot enable/restart.
+        calls.clear(); restarted.clear()
+        flags["restore_rc"] = 1
+        details_fail = updater.install_systemd_units(src=REPO, opt=opt)
+        assert any("restore failed" in d for d in details_fail), details_fail
+        assert calls.count(["/usr/bin/python3", str(binp)]) == 0, calls
+        assert ["systemctl", "enable", "--now", "deizzen-users-sync.timer"] not in calls, calls
+        assert ["systemctl", "enable", "--now", "deizzen-stack-bot.service"] not in calls, calls
+        assert not restarted, restarted
+        # No complete bot.env: timer disabled and bot not restarted.
+        calls.clear(); restarted.clear()
+        flags["restore_rc"] = 0
+        flags["configured"] = False
+        details_off = updater.install_systemd_units(src=REPO, opt=opt)
+        assert any("timer not enabled" in d for d in details_off), details_off
+        assert not any(c[0] == "/usr/bin/python3" for c in calls), calls
+        assert ["systemctl", "disable", "--now", "deizzen-users-sync.timer"] in calls, calls
+        assert ["systemctl", "enable", "--now", "deizzen-users-sync.timer"] not in calls, calls
+        assert not restarted, restarted
+
+
 def main():
     print(f"Test dir: {TEST_DIR}")
     print()
@@ -7606,6 +8225,10 @@ def main():
     run("admin_add_delete_monitor_accounts", test_admin_add_delete_monitor_accounts_all_protocols)
     run("plan_speed_per_account_profile", test_plan_speed_per_account_and_profile_xray_hiding)
     run("ssh_speed_chain_relay_e2e", test_ssh_speed_chain_collector_map_and_relay_e2e)
+    run("users_sync_restore_backup_fake_telegram", test_users_sync_restore_and_backup_with_fake_telegram)
+    run("users_sync_failed_restore_keeps_backup", test_users_sync_failed_restore_never_touches_pinned_backup)
+    run("users_sync_timer_conditions_installer_rerun", test_users_sync_timer_requires_bot_env_and_installer_rerun_is_safe)
+    run("users_sync_startup_updater_menu", test_users_sync_startup_gate_updater_and_menu_after_install)
     print()
     print(f"Result: {PASS} passed, {FAIL} failed")
     if FAILED:

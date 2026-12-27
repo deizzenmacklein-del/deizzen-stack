@@ -261,10 +261,30 @@ def main():
                 updates["BOT_TIMEZONE"] = "UTC"
             save_bot_config(updates)
             if bot_configured():
-                sp.run(["systemctl", "daemon-reload"], capture_output=True, text=True)
-                r = sp.run(["systemctl", "enable", "--now", unit], capture_output=True, text=True)
-                print(f"✅ Bot saved and service {'started' if r.returncode == 0 else 'enable failed — run: sudo menu bot restart'}")
+                from stack import users_sync
+                restore_ok = False
+                try:
+                    # Mandatory gate: restore the pinned backup before the bot starts.
+                    users_sync.run_sync(restore_only=True)
+                    restore_ok = True
+                except Exception as exc:
+                    print(f"❌ Could not restore bot users ({users_sync.scrub_secret(str(exc))}).")
+                    print("   Bot was not started; the existing pinned backup is unchanged.")
+                if restore_ok:
+                    try:
+                        users_sync.run_sync()  # save current users now (best effort)
+                    except Exception as exc:
+                        print(f"⚠️ Users backup save failed (timer will retry): {users_sync.scrub_secret(str(exc))}")
+                    sp.run(["systemctl", "daemon-reload"], capture_output=True, text=True)
+                    tr = sp.run(["systemctl", "enable", "--now", "deizzen-users-sync.timer"],
+                                capture_output=True, text=True)
+                    r = sp.run(["systemctl", "enable", "--now", unit], capture_output=True, text=True)
+                    print(f"✅ Bot saved and service {'started' if r.returncode == 0 else 'enable failed — run: sudo menu bot restart'}")
+                    print("✅ Users sync timer enabled (every 2 minutes)" if tr.returncode == 0 else
+                          "⚠️ Users sync timer not enabled — run: sudo systemctl enable --now deizzen-users-sync.timer")
             else:
+                sp.run(["systemctl", "disable", "--now", "deizzen-users-sync.timer"],
+                       capture_output=True, text=True)
                 print("⚠️ Still missing BOT_TOKEN or ADMIN_ID — nothing started. Run: sudo menu bot setup")
             return 0
         if sub == "status":
@@ -273,6 +293,9 @@ def main():
             for action in ("is-active", "is-enabled"):
                 r = sp.run(["systemctl", action, unit], capture_output=True, text=True)
                 print(f"  {unit} {action}: {r.stdout.strip() or 'unknown'}")
+            for action in ("is-active", "is-enabled"):
+                r = sp.run(["systemctl", action, "deizzen-users-sync.timer"], capture_output=True, text=True)
+                print(f"  deizzen-users-sync.timer {action}: {r.stdout.strip() or 'unknown'}")
             print(f"  bot.env configured: {'yes' if configured else 'no — run once: sudo menu bot setup'}")
             return 0
         if sub in ("start", "stop", "restart", "enable", "disable"):

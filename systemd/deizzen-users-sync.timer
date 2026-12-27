@@ -1,0 +1,10 @@
+[Unit]
+Description=Sync Deizzen bot users every 2 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=2min
+Unit=deizzen-users-sync.service
+
+[Install]
+WantedBy=timers.target

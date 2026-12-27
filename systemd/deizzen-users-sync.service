@@ -1,0 +1,12 @@
+[Unit]
+Description=Save/restore Deizzen bot users
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/deizzen-stack/bot.env
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/bin/python3 /usr/local/bin/deizzen-users-sync
+StandardOutput=journal
+StandardError=journal
