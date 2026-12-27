@@ -188,5 +188,57 @@ def ssh_receipt_lines(info, cfg=None, quota_bytes=None, width=None):
 
 
 def plain_receipt_text(lines):
-    """Strip ANSI codes from boxed receipt lines so P/C copy plain text."""
-    return "\n".join(_strip_ansi(line).rstrip() for line in lines)
+    """Strip ANSI codes and box borders so copied receipts are plain text."""
+    out = []
+    for line in lines:
+        clean = _strip_ansi(line).rstrip()
+        stripped = clean.strip()
+        if not stripped:
+            continue
+        if all(ch in "┏━┓┗┛┣┫┃ " for ch in stripped):
+            continue
+        if stripped.startswith("┃") and stripped.endswith("┃"):
+            inner = stripped[1:-1]
+            if inner.startswith(" "):
+                inner = inner[1:]
+            if inner.endswith(" "):
+                inner = inner[:-1]
+            clean = inner.rstrip()
+        clean = clean.replace("┃", "|").replace("━", "-").rstrip()
+        out.append(clean)
+    return "\n".join(out)
+
+
+def xray_receipt_fields(protocol, name, info):
+    """Endpoint + credential fields shared by boxed and plain Xray receipts."""
+    from . import state
+    exp, left = expiry_details(info["expires_at"])
+    cfg = state.load()
+    host = cfg.get("DOMAIN") or cfg.get("PUBLIC_IP") or "—"
+    port = cfg.get("TLS_PORT", "443")
+    path = "/trojan-ws" if protocol == "trojan" else f"/{protocol}"
+    return [
+        ("Username", name),
+        ("Protocol", protocol),
+        ("Credential/UUID/password", info.get("credential") or "—"),
+        ("Xray ID", f"{name}@{protocol}"),
+        ("Expires", f"{exp} ({left} days)"),
+        ("Server", host),
+        ("Port", port),
+        ("Path", path),
+        ("Transport", "ws"),
+        ("TLS", "tls"),
+    ]
+
+
+def xray_receipt_plain_text(protocol, name, info, link, created=True):
+    """Borderless plain-text Xray receipt with the link on its own line."""
+    lines = [f"🚀 DEIZZEN STACK - {protocol.upper()} ACCOUNT RECEIPT"]
+    if created:
+        lines.append(f"✅ {protocol.upper()} ACCOUNT CREATED")
+    for key, value in xray_receipt_fields(protocol, name, info):
+        lines.append(f"{key}: {value}")
+    lines.append("")
+    lines.append("Share link:")
+    lines.append(str(link) if link else "—")
+    return "\n".join(lines)

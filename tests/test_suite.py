@@ -8056,6 +8056,345 @@ def test_users_sync_startup_gate_updater_and_menu_after_install():
         assert not restarted, restarted
 
 
+def test_server_message_colour_conversion_multiline_and_warnings():
+    import base64
+    from unittest.mock import patch
+    from stack import banner, state
+    from stack.xray_accounts import share_link
+    old = state.load()
+    try:
+        raw = (
+            '<span style="color:#FF0000; font-weight:bold">RED</span>\n'
+            "[color=#00ff00]GREEN[/color]  \n"
+            "   ██████╗  ██╗  ██╗  \n"
+            "   ╚═════╝  ╚═╝  ╚═╝  \n"
+            "<span style='color: rgb(0, 0, 255)'>BLUE</span> 😀\n"
+            '<span style="color:#010101">DARK</span>'
+            '<span style="color:#FEFEFE">LIGHT</span>'
+        )
+        seen = []
+        def fake_apply(rendered):
+            seen.append(rendered)
+            return {"banner_file": "x", "validated": True, "reloaded": True}
+        with patch.object(banner, "_apply_ssh", side_effect=fake_apply):
+            r = banner.set_message(raw)
+        assert r["saved"] is True and r["bytes"] == len(r["rendered"].encode("utf-8"))
+        assert len(seen) == 1 and seen[0] == r["rendered"]
+        assert state.load()["SERVER_MESSAGE"] == raw, repr(state.load().get("SERVER_MESSAGE"))
+        assert banner.get_message() == raw
+        rendered = r["rendered"]
+        for needle in ('<font color="#FF0000">RED</font>',
+                       '<font color="#00FF00">GREEN</font>',
+                       '<font color="#0000FF">BLUE</font>'):
+            assert needle in rendered, rendered
+        assert "   ██████╗  ██╗  ██╗  \n   ╚═════╝  ╚═╝  ╚═╝  \n" in rendered, rendered
+        assert "😀" in rendered and rendered.count("\n") == raw.count("\n")
+        joined = "\n".join(r["warnings"])
+        assert "#010101" in joined and "dark mode" in joined, joined
+        assert "#FEFEFE" in joined and "light mode" in joined, joined
+        assert '<font color="#010101">DARK</font>' in rendered, rendered
+        assert '<font color="#FEFEFE">LIGHT</font>' in rendered, rendered
+        preview = banner.preview()
+        assert preview["rendered"] == rendered and preview["warnings"] == r["warnings"]
+        name = banner.config_name()
+        assert name.startswith("RED GREEN") and "\n" not in name, name
+        assert "<font" not in name and "[color" not in name and len(name) <= banner.CONFIG_NAME_MAX
+        for proto, cred in (("vless", "11111111-1111-1111-1111-111111111111"),
+                            ("trojan", "secret-pass"),
+                            ("vmess", "22222222-2222-2222-2222-222222222222")):
+            link = share_link(proto, "alice", cred)
+            assert "\n" not in link and "<font" not in link and "[color" not in link, link
+            if proto == "vmess":
+                payload = json.loads(base64.b64decode(link.split("://", 1)[1]))
+                assert payload["ps"].startswith("RED GREEN") and "\n" not in payload["ps"]
+                assert payload["add"] == "test.example.com" and payload["id"] == cred
+                assert payload["path"] == "/vmess"
+            elif proto == "vless":
+                assert "test.example.com" in link, link
+                assert link.startswith(f"vless://{cred}@test.example.com:443?"), link
+                assert "type=ws" in link and "path=%2Fvless" in link, link
+            else:
+                assert "test.example.com" in link, link
+                assert link.startswith(f"trojan://{cred}@test.example.com:443?"), link
+                assert "path=%2Ftrojan-ws" in link, link
+        long_msg = "A" * 2000 + "\n" + "B" * 2000
+        with patch.object(banner, "_apply_ssh", return_value={"banner_file": "x"}):
+            lr = banner.set_message(long_msg)
+        assert lr["message"] == long_msg and lr["rendered"] == long_msg
+        assert len(lr["message"]) == 4001
+        too_big = "X" * (banner.SSH_BANNER_MAX_BYTES + 1)
+        try:
+            banner.set_message(too_big)
+            raise AssertionError("expected clear size limit error")
+        except ValueError as exc:
+            assert "262144" in str(exc) and "truncated" in str(exc), exc
+        assert banner.get_message() == long_msg
+    finally:
+        with patch.object(banner, "_apply_ssh", return_value={"banner_file": "x"}):
+            banner.clear_message()
+        state.save(old)
+
+
+def test_server_message_file_paste_validation_restore_and_menu():
+    import contextlib
+    from unittest.mock import patch
+    from stack import banner, cli_banner, state, ui
+    old = state.load()
+    try:
+        msg_file = TEST_DIR / "server-message-art.txt"
+        file_content = "  ╔══╗  \n  ║HI║  \n  ╚══╝  \n[color=orange]Warm[/color]  \n"
+        msg_file.write_text(file_content, encoding="utf-8")
+        assert banner.load_message_file(str(msg_file)) == file_content
+        pasted = ["  ╔══╗  ", "  ║HI║  ", "", "  ╚══╝  ", "END", "NEVER"]
+        with patch("builtins.input", side_effect=pasted):
+            text = cli_banner._read_message_input()
+        assert text == "  ╔══╗  \n  ║HI║  \n\n  ╚══╝  "
+        with patch("builtins.input", side_effect=[f"@{msg_file}"]):
+            assert cli_banner._read_message_input() == file_content
+        with patch("builtins.input", side_effect=[str(msg_file)]):
+            assert cli_banner._read_message_input() == file_content
+        tmpdir = TEST_DIR / "banner-ssh"
+        tmpdir.mkdir(parents=True, exist_ok=True)
+        banner_path = tmpdir / "banner.txt"
+        dropin = tmpdir / "99-deizzen-banner.conf"
+        banner_path.write_text("OLD BANNER\n")
+        dropin.write_text("Banner /old/banner\n")
+        calls = []
+        def bad_run(cmd, timeout=5):
+            calls.append(list(cmd))
+            if cmd[:2] == ["sshd", "-t"]:
+                return 1, "", "bad configuration"
+            if cmd[:2] == ["systemctl", "is-active"]:
+                return 0, "active", ""
+            if cmd[:2] == ["systemctl", "reload"]:
+                return 0, "", ""
+            return 1, "", "unexpected"
+        with patch.object(banner, "BANNER_FILE", banner_path), \
+             patch.object(banner, "SSHD_DROPIN", dropin), \
+             patch.object(banner, "_ssh_writable", return_value=True), \
+             patch.object(banner, "_run", side_effect=bad_run):
+            r = banner.set_message('<span style="color:red">NEW</span>\nline2')
+            assert r["saved"] is False and r["ssh"]["validated"] is False, r
+            assert r["ssh"]["restored"] is True and r["ssh"]["reloaded"] is False, r
+            assert banner_path.read_text() == "OLD BANNER\n"
+            assert dropin.read_text() == "Banner /old/banner\n"
+            assert state.load().get("SERVER_MESSAGE") == old.get("SERVER_MESSAGE")
+            assert ["systemctl", "reload", "ssh"] not in calls
+            assert ["systemctl", "reload", "sshd"] not in calls
+        calls.clear()
+        def ok_run(cmd, timeout=5):
+            calls.append(list(cmd))
+            if cmd[:2] == ["sshd", "-t"]:
+                return 0, "", ""
+            if cmd[:2] == ["systemctl", "is-active"]:
+                return 0, "active", ""
+            if cmd[:2] == ["systemctl", "reload"]:
+                return 0, "", ""
+            return 1, "", "unexpected"
+        with patch.object(banner, "BANNER_FILE", banner_path), \
+             patch.object(banner, "SSHD_DROPIN", dropin), \
+             patch.object(banner, "_ssh_writable", return_value=True), \
+             patch.object(banner, "_run", side_effect=ok_run):
+            r2 = banner.set_message('<span style="color:#ff0000">HI</span>\n  art')
+            assert r2["saved"] is True and r2["ssh"]["validated"] is True, r2
+            assert r2["ssh"]["reloaded"] is True
+            assert banner_path.read_text() == '<font color="#FF0000">HI</font>\n  art\n'
+            assert dropin.read_text() == f"Banner {banner_path}\n"
+            assert ["sshd", "-t"] in calls
+            assert ["systemctl", "reload", "ssh"] in calls
+        items = {it[3]: it for it in ui.MAIN_MENU}
+        assert "server_message" in items and "SERVER MESSAGE" in items["server_message"][1]
+        assert items["exit"][0] == "13"
+        menu_src = (REPO / "bin" / "menu").read_text()
+        assert "server_message" in menu_src and "interactive_banner" in menu_src
+        buf = io.StringIO()
+        with patch.object(banner, "_ssh_writable", return_value=False), \
+             patch("builtins.input", side_effect=["1", "  line1  ", "  line2", "END", "", "5"]), \
+             contextlib.redirect_stdout(buf):
+            cli_banner.interactive_banner()
+        out = buf.getvalue()
+        for label in ("Enter new", "Edit", "Preview", "Clear"):
+            assert label in out, (label, out)
+        assert banner.get_message() == "  line1  \n  line2"
+    finally:
+        with patch.object(banner, "_apply_ssh", return_value={"banner_file": "x"}):
+            banner.clear_message()
+        state.save(old)
+
+
+def test_xray_receipt_link_only_copy_and_plain_receipt():
+    import base64
+    import contextlib
+    from unittest.mock import patch
+    from stack import account_ux, clipboard
+    from stack import state
+    old = state.load()
+    try:
+        link = ("vless://00000000-0000-0000-0000-000000000000@test.example.com:443"
+                "?encryption=none&security=tls&type=ws&path=%2Fvless#alice-vless")
+        info = {"username": "alice",
+                "credential": "00000000-0000-0000-0000-000000000000",
+                "expires_at": "2027-01-01T00:00:00Z"}
+        receipt = account_ux.xray_receipt_plain_text("vless", "alice", info, link)
+        assert receipt.splitlines()[0] == "🚀 DEIZZEN STACK - VLESS ACCOUNT RECEIPT"
+        assert link in receipt.splitlines()
+        for border in ("┏", "┃", "┗", "┣", "┫", "┓", "┛"):
+            assert border not in receipt
+        assert "\x1b[" not in receipt
+        class InputTTY(io.StringIO):
+            def isatty(self): return True
+        class OutputTTY(io.StringIO):
+            def isatty(self): return True
+        # C copies ONLY the exact link (OSC52 payload + fallback file).
+        output = OutputTTY()
+        with patch.object(clipboard.sys, "stdin", InputTTY()), \
+             patch.object(clipboard, "_read_key", return_value="c"), \
+             patch.object(clipboard.sys, "stdout", output):
+            assert clipboard.prompt_link_receipt(link, receipt, "test receipt") == "copied"
+        expected = "\033]52;c;" + base64.b64encode(link.encode("utf-8")).decode() + "\007"
+        assert expected in output.getvalue()
+        saved_link = clipboard.FALLBACK.read_text(encoding="utf-8")
+        assert saved_link == link and saved_link.count("\n") == 0 and "┏" not in saved_link
+        assert saved_link.strip() == saved_link
+        # R copies the full receipt as borderless plain text.
+        output_r = OutputTTY()
+        with patch.object(clipboard.sys, "stdin", InputTTY()), \
+             patch.object(clipboard, "_read_key", return_value="r"), \
+             patch.object(clipboard.sys, "stdout", output_r):
+            assert clipboard.prompt_link_receipt(link, receipt, "test receipt") == "copied_receipt"
+        expected_r = "\033]52;c;" + base64.b64encode(receipt.encode("utf-8")).decode() + "\007"
+        assert expected_r in output_r.getvalue()
+        saved_receipt = clipboard.FALLBACK.read_text(encoding="utf-8")
+        assert saved_receipt == receipt and "┏" not in saved_receipt and "┃" not in saved_receipt
+        assert "<b>" not in saved_receipt and "<code>" not in saved_receipt
+        # Direct call arguments: C gets exactly link, R gets exactly receipt.
+        with patch.object(clipboard, "copy_text", return_value=True) as copy_spy, \
+             patch.object(clipboard.sys, "stdin", InputTTY()), \
+             patch.object(clipboard, "_read_key", return_value="c"), \
+             patch.object(clipboard.sys, "stdout", io.StringIO()):
+            clipboard.prompt_link_receipt(link, receipt)
+        copy_spy.assert_called_once_with(link)
+        with patch.object(clipboard, "copy_text", return_value=True) as copy_spy_r, \
+             patch.object(clipboard.sys, "stdin", InputTTY()), \
+             patch.object(clipboard, "_read_key", return_value="r"), \
+             patch.object(clipboard.sys, "stdout", io.StringIO()):
+            clipboard.prompt_link_receipt(link, receipt)
+        copy_spy_r.assert_called_once_with(receipt)
+        before = clipboard.FALLBACK.read_text(encoding="utf-8")
+        with patch.object(clipboard.sys, "stdin", InputTTY()), \
+             patch.object(clipboard, "_read_key", return_value=""), \
+             patch.object(clipboard.sys, "stdout", io.StringIO()):
+            assert clipboard.prompt_link_receipt(link, receipt) == "skipped"
+        assert clipboard.FALLBACK.read_text(encoding="utf-8") == before
+        # Old helper now strips box borders too.
+        boxed = account_ux.boxed_receipt("🚀 DEIZZEN STACK  ┃ VLESS ACCOUNT RECEIPT",
+            account_ux.xray_receipt_fields("vless", "alice", info), link=link)
+        plain = account_ux.plain_receipt_text(boxed)
+        for border in ("┏", "┃", "┗", "┣", "┫", "┓", "┛"):
+            assert border not in plain, plain
+        assert "Username" in plain and "alice" in plain
+    finally:
+        state.save(old)
+
+
+def test_xray_cli_and_submenu_receipts_print_link_and_copy():
+    import contextlib
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from stack import cli_xray, clipboard, submenu_xray, state
+    from stack import xray_accounts as xa
+    old = state.load()
+    try:
+        base_info = {"username": "alice", "credential": "cred-123",
+                     "email": "alice@vless", "expires_at": "2027-01-01T00:00:00Z",
+                     "status": "active"}
+        for proto in ("vless", "vmess", "trojan"):
+            long_link = (f"{proto}://cred-123@test.example.com:443"
+                         "?security=tls&type=ws&path=%2Fvless&host=test.example.com"
+                         "#alice-" + proto + "-long-config-name-for-unbroken-check")
+            info = dict(base_info, email=f"alice@{proto}")
+            # CLI create: box, raw link line below it, and copy prompt args.
+            prompts = []
+            def fake_prompt(link_arg, receipt_arg, label=None):
+                prompts.append((link_arg, receipt_arg, label))
+                return "skipped"
+            buf = io.StringIO()
+            with patch.object(cli_xray, "prompt_link_receipt", side_effect=fake_prompt), \
+                 patch.object(cli_xray.xray, "create_xray_account", return_value=info), \
+                 patch("stack.account_limits.set_creation_limits", return_value={"quota_bytes": 0}), \
+                 patch.object(cli_xray.xray, "share_link", return_value=long_link), \
+                 contextlib.redirect_stdout(buf):
+                rc = cli_xray._do_create(proto, SimpleNamespace(
+                    username="alice", days=30, notes="", quota_gb=0, copy=False))
+            out = buf.getvalue()
+            assert rc == 0, out
+            lines = out.splitlines()
+            assert long_link in lines, out
+            assert lines.index(long_link) > max(i for i, ln in enumerate(lines) if "┗" in ln)
+            assert len(prompts) == 1
+            plink, plain, label = prompts[0]
+            assert plink == long_link and label == "📋 DEIZZEN account receipt"
+            assert long_link in plain.splitlines(), plain
+            for border in ("┏", "┃", "┗", "┣", "┫", "┓", "┛"):
+                assert border not in plain, plain
+            assert "\x1b[" not in plain
+            # CLI info (view existing): same printed link and copy prompt.
+            prompts.clear()
+            buf = io.StringIO()
+            with patch.object(cli_xray, "prompt_link_receipt", side_effect=fake_prompt), \
+                 patch.object(cli_xray.xray, "account_info", return_value=info), \
+                 patch.object(cli_xray.xray, "share_link", return_value=long_link), \
+                 contextlib.redirect_stdout(buf):
+                rc = cli_xray._do_info(proto, SimpleNamespace(username="alice", copy=False))
+            out = buf.getvalue()
+            lines = out.splitlines()
+            assert rc == 0 and long_link in lines, out
+            assert lines.index(long_link) > max(i for i, ln in enumerate(lines) if "┗" in ln)
+            assert prompts and prompts[0][0] == long_link and long_link in prompts[0][1].splitlines()
+            # CLI --copy copies ONLY the exact link, not the receipt.
+            buf = io.StringIO()
+            with patch.object(cli_xray, "prompt_link_receipt") as prompt_fn, \
+                 patch.object(cli_xray.xray, "account_info", return_value=info), \
+                 patch.object(cli_xray.xray, "share_link", return_value=long_link), \
+                 patch.object(clipboard, "copy_text", return_value=True) as copy_spy, \
+                 contextlib.redirect_stdout(buf):
+                assert cli_xray._do_info(proto, SimpleNamespace(username="alice", copy=True)) == 0
+            copy_spy.assert_called_once_with(long_link)
+            prompt_fn.assert_not_called()
+            # Interactive submenu create and info (vless checked once).
+            if proto == "vless":
+                prompts.clear()
+                buf = io.StringIO()
+                with patch.object(submenu_xray, "prompt_link_receipt", side_effect=fake_prompt), \
+                     patch.object(submenu_xray.xray, "create_xray_account", return_value=info), \
+                     patch.object(submenu_xray.xray, "share_link", return_value=long_link), \
+                     patch("builtins.input", side_effect=["alice", "", "", ""]), \
+                     contextlib.redirect_stdout(buf):
+                    submenu_xray._create(proto)
+                out = buf.getvalue()
+                slines = out.splitlines()
+                assert long_link in slines, out
+                assert slines.index(long_link) > max(i for i, ln in enumerate(slines) if "┗" in ln)
+                assert prompts and prompts[0][0] == long_link
+                assert long_link in prompts[0][1].splitlines() and "┏" not in prompts[0][1]
+                prompts.clear()
+                buf = io.StringIO()
+                with patch.object(submenu_xray, "prompt_link_receipt", side_effect=fake_prompt), \
+                     patch.object(submenu_xray.xray, "account_info", return_value=info), \
+                     patch.object(submenu_xray.xray, "share_link", return_value=long_link), \
+                     patch("builtins.input", side_effect=["alice", ""]), \
+                     contextlib.redirect_stdout(buf):
+                    submenu_xray._info(proto)
+                out = buf.getvalue()
+                ilines = out.splitlines()
+                assert long_link in ilines, out
+                assert ilines.index(long_link) > max(i for i, ln in enumerate(ilines) if "┗" in ln)
+                assert prompts and prompts[0][0] == long_link
+                assert long_link in prompts[0][1].splitlines() and "┏" not in prompts[0][1]
+    finally:
+        state.save(old)
+
+
 def main():
     print(f"Test dir: {TEST_DIR}")
     print()
@@ -8095,6 +8434,10 @@ def main():
     run("health_score", test_health_score)
     run("banner_roundtrip", test_banner_roundtrip)
     run("fast_sshd_dropin_content", test_fast_sshd_dropin_content)
+    run("server_message_colour_conversion_multiline", test_server_message_colour_conversion_multiline_and_warnings)
+    run("server_message_file_paste_validation_restore", test_server_message_file_paste_validation_restore_and_menu)
+    run("xray_receipt_link_only_copy_plain", test_xray_receipt_link_only_copy_and_plain_receipt)
+    run("xray_cli_submenu_receipts", test_xray_cli_and_submenu_receipts_print_link_and_copy)
     run("domain_show", test_domain_show)
     run("services_module", test_services_module)
     run("services_has_timers", test_services_has_timers)

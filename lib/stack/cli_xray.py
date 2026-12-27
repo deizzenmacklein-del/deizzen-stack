@@ -2,8 +2,9 @@
 import argparse
 from .db import DB
 from . import xray_accounts as xray
-from .account_ux import boxed_receipt, expiry_details, plain_receipt_text
-from .clipboard import prompt_copy_full
+from .account_ux import (boxed_receipt, expiry_details, plain_receipt_text,
+                         xray_receipt_plain_text)
+from .clipboard import prompt_copy_full, prompt_link_receipt
 
 PROTOS = ("vless", "vmess", "trojan")
 
@@ -70,7 +71,9 @@ def _do_renew(proto, a):
             link = ""
         lines = _receipt(proto, a.username, info, link)
         for line in lines: print(line)
-        _copy_prompt(plain_receipt_text(lines), getattr(a, "copy", False))
+        _print_link_below_box(link)
+        plain = xray_receipt_plain_text(proto, a.username, info, link)
+        _copy_prompt(plain, getattr(a, "copy", False), link=link)
         return 0
     except Exception as e:
         print(f"❌ {e}"); return 1
@@ -206,26 +209,34 @@ def _do_adjust_days(proto, a):
         db.close()
 
 def _receipt(proto, name, info, link):
-    from . import state
-    exp, left=expiry_details(info["expires_at"])
-    cfg=state.load()
-    host=cfg.get("DOMAIN") or cfg.get("PUBLIC_IP") or "—"
-    port=cfg.get("TLS_PORT", "443")
-    path = "/trojan-ws" if proto == "trojan" else f"/{proto}"
-    fields=[("Username",name),("Protocol",proto),("Credential/UUID/password",info.get("credential") or "—"),("Xray ID",f"{name}@{proto}"),("Expires",f"{exp} ({left} days)"),("Server",host),("Port",port),("Path",path),("Transport","ws"),("TLS","tls")]
-    return boxed_receipt(f"🚀 DEIZZEN STACK  ┃ {proto.upper()} ACCOUNT RECEIPT",fields,link=link,title_line=f"✅ {proto.upper()} ACCOUNT CREATED")
+    from .account_ux import xray_receipt_fields
+    fields = xray_receipt_fields(proto, name, info)
+    return boxed_receipt(f"🚀 DEIZZEN STACK  ┃ {proto.upper()} ACCOUNT RECEIPT",
+                         fields, link=link,
+                         title_line=f"✅ {proto.upper()} ACCOUNT CREATED")
 
-def _copy_prompt(text, enabled=False):
+def _print_link_below_box(link):
+    if link:
+        print()
+        print(link)
+        print()
+
+def _copy_prompt(text, enabled=False, link=None):
     if enabled:
         from .clipboard import copy_text, FALLBACK
-        if copy_text(text):
+        value = link if link else text
+        if copy_text(value):
             print(f"🎉 Copied to your clipboard! Just paste it wherever you need it. 📋✨")
-            print(f"💡 Tip: if your terminal blocked the copy, your receipt is safely saved at {FALLBACK}.")
+            label = "share link" if link else "receipt"
+            print(f"💡 Tip: if your terminal blocked the copy, your {label} is safely saved at {FALLBACK}.")
         else:
             print(f"💾 Saved safely on this VPS at {FALLBACK} — your terminal doesn't allow direct clipboard access here.")
             print("📋 Please select the text above and copy it on your device:")
         return
-    prompt_copy_full(text, "📋 DEIZZEN account receipt")
+    if link:
+        prompt_link_receipt(link, text, "📋 DEIZZEN account receipt")
+    else:
+        prompt_copy_full(text, "📋 DEIZZEN account receipt")
 
 def _do_create(proto,a):
     db=DB()
@@ -240,7 +251,10 @@ def _do_create(proto,a):
         link=xray.share_link(proto,a.username,info["credential"])
         lines=_receipt(proto,a.username,info,link)
         for line in lines: print(line)
-        _copy_prompt(plain_receipt_text(lines),getattr(a,"copy",False)); return 0
+        _print_link_below_box(link)
+        plain=xray_receipt_plain_text(proto,a.username,info,link)
+        _copy_prompt(plain,getattr(a,"copy",False),link=link)
+        return 0
     except Exception as e: print(f"❌ {e}"); return 1
     finally: db.close()
 
@@ -252,6 +266,8 @@ def _do_info(proto,a):
         link=xray.share_link(proto,a.username,info["credential"]) if info.get("credential") else ""
         lines=_receipt(proto,a.username,info,link)
         for line in lines: print(line)
-        _copy_prompt(plain_receipt_text(lines),getattr(a,"copy",False))
+        _print_link_below_box(link)
+        plain=xray_receipt_plain_text(proto,a.username,info,link)
+        _copy_prompt(plain,getattr(a,"copy",False),link=link)
         return 0
     finally: db.close()

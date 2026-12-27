@@ -173,7 +173,8 @@ MAIN_MENU = [
     ("09", "🔧 SERVER DIAGNOSTICS", "🔧 DIAGNOSTICS", "diagnostics"),
     ("10", "📦 BACKUP & RESTORE", "📦 BACKUP", "backup"),
     ("11", "🔒 SETTINGS", "🔒 SETTINGS", "settings"),
-    ("12", "🚪 EXIT", "🚪 EXIT", "exit"),
+    ("12", "💬 SERVER MESSAGE", "💬 MESSAGE", "server_message"),
+    ("13", "🚪 EXIT", "🚪 EXIT", "exit"),
 ]
 
 MORE_MENU = [

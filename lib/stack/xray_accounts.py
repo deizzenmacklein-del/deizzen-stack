@@ -418,11 +418,16 @@ def share_link(protocol, username, credential, host=None, port=443):
         path = f"/{protocol}"
     tag_base = f"{username}-{protocol}"
     try:
-        from .state import load
-        msg = (load().get("SERVER_MESSAGE", "") or "").strip()
+        from .banner import config_name
+        msg = config_name()
     except Exception:
-        msg = ""
-    tag = f"{msg[:32]} | {tag_base}" if msg else tag_base
+        try:
+            from .state import load
+            msg = " ".join(str(load().get("SERVER_MESSAGE", "") or "").split())[:32]
+        except Exception:
+            msg = ""
+    # Plain single-line config name only; connection fields stay unchanged.
+    tag = f"{msg} | {tag_base}" if msg else tag_base
     if protocol == "vless":
         return (f"vless://{credential}@{host}:{port}"
                 f"?encryption=none&security=tls&sni={host}"

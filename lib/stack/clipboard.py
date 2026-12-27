@@ -121,3 +121,46 @@ def prompt_copy_full(text, label="receipt"):
     In non-interactive sessions the full text is printed for manual copy.
     """
     return prompt_copy(text, label=label)
+
+
+def prompt_link_receipt(link, receipt, label="account receipt"):
+    """Xray receipt prompt: C copies ONLY the share link; R copies the receipt.
+
+    The link is passed to copy_text exactly as given (one line, no borders,
+    spaces or line breaks). The receipt is the borderless plain-text form.
+    """
+    link_value = str(link)
+    receipt_value = str(receipt)
+    try:
+        if not sys.stdin.isatty():
+            print(link_value)
+            return "printed"
+        choice = _read_key(
+            f"📋 {label}: press [C] to copy the share link 🔗  •  "
+            "[R] to copy the full receipt 📄  •  Enter to skip ⏩  → "
+        )
+    except (EOFError, KeyboardInterrupt, OSError):
+        return "skipped"
+
+    if choice in ("c", "copy", "1"):
+        copied = copy_text(link_value)
+        if copied:
+            print("🎉 Share link copied to your clipboard! Paste it in your app. 📋✨")
+            print(f"💡 If your terminal blocked the copy, the link is saved at {FALLBACK} and printed above.")
+            return "copied"
+        print(f"💾 Link saved at {FALLBACK} — your terminal cannot copy directly here.")
+        print("📋 Select the share link printed above and copy it on your device:")
+        print(link_value)
+        return "saved"
+    if choice in ("r", "receipt", "full", "f", "p", "print", "2"):
+        copied = copy_text(receipt_value)
+        if copied:
+            print("🎉 Full receipt copied as plain text, without borders! 📋✨")
+            print(f"💡 If your terminal blocked the copy, it is saved at {FALLBACK}.")
+        else:
+            print(f"💾 Receipt saved at {FALLBACK} — your terminal cannot copy directly here.")
+            print("📋 Select the receipt below and copy it on your device:")
+        if choice in ("p", "print") or not copied:
+            print(receipt_value)
+        return "copied_receipt" if copied else "saved_receipt"
+    return "skipped"

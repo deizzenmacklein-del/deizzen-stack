@@ -3,8 +3,9 @@ import sys
 from .db import DB
 from . import xray_accounts as xray
 from . import ui
-from .account_ux import boxed_receipt, expiry_details, plain_receipt_text
-from .clipboard import prompt_copy_full
+from .account_ux import (boxed_receipt, expiry_details, plain_receipt_text,
+                         xray_receipt_fields, xray_receipt_plain_text)
+from .clipboard import prompt_copy_full, prompt_link_receipt
 
 CLEAR = "\033[2J\033[H"
 
@@ -478,7 +479,7 @@ def _info(protocol):
         db.close()
     _wait()
 
-# --- Phase 2d.3: strip the "one-line copy" hint from create/info boxes ---
+# --- Receipts: C copies the exact link, R copies borderless plain text ---
 
 def _create(protocol):
     _clear()
@@ -501,29 +502,18 @@ def _create(protocol):
     try:
         info = xray.create_xray_account(db, protocol, username, days=days, notes=notes)
         link = xray.share_link(protocol, username, info["credential"])
+        fields = xray_receipt_fields(protocol, username, info)
         _clear()
-        w = ui.box_w()
-        inner = max(20, w - 4)
-        lines = [ui.box_top(w),
-                 ui.row(f"{ui.G}✅ {m['label']} ACCOUNT CREATED{ui.R}", w),
-                 ui.divider(w)]
-        lines.append(ui.kv("👤", "Username", info["username"], w, 12, ui.V))
-        lines.append(ui.kv("🔑", "Credential", info["credential"], w, 12, ui.V))
-        lines.append(ui.kv("🔖", "Xray ID", f"{username}@{protocol}", w, 12, ui.C))
-        lines.append(ui.kv("📅", "Expires", info["expires_at"], w, 12, ui.C))
-        lines.append(ui.divider(w))
-        lines.append(ui.row(f"{ui.H}📋 SHARE LINK{ui.R}", w))
-        lines.append(ui.divider(w))
-        for chunk in _wrap_link(link, inner):
-            lines.append(ui.row(f"{ui.C}{chunk}{ui.R}", w))
-        lines.append(ui.box_bot(w))
+        lines = boxed_receipt(
+            f"🚀 DEIZZEN STACK  ┃ {protocol.upper()} ACCOUNT RECEIPT",
+            fields, link=link,
+            title_line=f"✅ {protocol.upper()} ACCOUNT CREATED")
         _print(lines)
-        exp, rem = expiry_details(info["expires_at"])
-        path = "/trojan-ws" if protocol == "trojan" else f"/{protocol}"
-        receipt=[("Username",username),("Protocol",protocol),("Credential/UUID/password",info["credential"]),("Xray ID",f"{username}@{protocol}"),("Expires",f"{exp} ({rem} days)"),("Server",link.split("@",1)[1].split(":",1)[0]),("Port",link.split(":",2)[2].split("?",1)[0]),("Path",path),("Transport","ws"),("TLS","tls")]
-        receipt_lines = boxed_receipt(f"🚀 DEIZZEN STACK  ┃ {protocol.upper()} ACCOUNT RECEIPT",receipt,link=link)
-        for receipt_line in receipt_lines: print(receipt_line)
-        prompt_copy_full(plain_receipt_text(receipt_lines), "📋 DEIZZEN account receipt")
+        print()
+        print(link)
+        print()
+        plain = xray_receipt_plain_text(protocol, username, info, link)
+        prompt_link_receipt(link, plain, "📋 DEIZZEN account receipt")
     except Exception as e:
         print(f"  {ui.L}❌ {e}{ui.R}")
     finally:
@@ -549,14 +539,13 @@ def _info(protocol):
         if not info:
             print(f"  {ui.L}❌ account '{username}' not found for {protocol}{ui.R}")
             _wait(); return
-        link = None
+        link = ""
         if info.get("credential"):
             try:
                 link = xray.share_link(protocol, username, info["credential"])
             except Exception:
-                link = None
+                link = ""
         w = ui.box_w()
-        inner = max(20, w - 4)
         lines = [ui.box_top(w),
                  ui.row(f"{ui.H}🔍 {m['label']} INFO — {username}{ui.R}", w),
                  ui.divider(w)]
@@ -565,31 +554,21 @@ def _info(protocol):
             if k in info and info[k] is not None:
                 lines.append(ui.kv("•", k, str(info[k]), w, 15, ui.V))
         lines.append(ui.kv("🔖", "xray_id", f"{username}@{protocol}", w, 15, ui.C))
-        if link:
-            lines.append(ui.divider(w))
-            lines.append(ui.row(f"{ui.H}📋 SHARE LINK{ui.R}", w))
-            lines.append(ui.divider(w))
-            for chunk in _wrap_link(link, inner):
-                lines.append(ui.row(f"{ui.C}{chunk}{ui.R}", w))
         lines.append(ui.box_bot(w))
         _print(lines)
+        fields = xray_receipt_fields(protocol, username, info)
+        receipt_lines = boxed_receipt(
+            f"🚀 DEIZZEN STACK  ┃ {protocol.upper()} ACCOUNT RECEIPT",
+            fields, link=link or None)
+        print()
+        for receipt_line in receipt_lines:
+            print(receipt_line)
         if link:
-            expires, remaining = expiry_details(info["expires_at"])
-            from . import state
-            cfg = state.load()
-            host = cfg.get("DOMAIN") or cfg.get("PUBLIC_IP") or "—"
-            port = cfg.get("TLS_PORT", "443")
-            fields = [("Username", username), ("Protocol", protocol),
-                      ("Credential/UUID/password", info.get("credential") or "—"),
-                      ("Xray ID", f"{username}@{protocol}"),
-                      ("Expires", f"{expires} ({remaining} days)"),
-                      ("Server", host), ("Port", port),
-                      ("Path", "/trojan-ws" if protocol == "trojan" else f"/{protocol}"),
-                      ("Transport", "ws"), ("TLS", "tls")]
-            receipt_lines = boxed_receipt(f"🚀 DEIZZEN STACK  ┃ {protocol.upper()} ACCOUNT RECEIPT", fields, link=link)
-            for receipt_line in receipt_lines:
-                print(receipt_line)
-            prompt_copy_full(plain_receipt_text(receipt_lines), "📋 DEIZZEN account receipt")
+            print()
+            print(link)
+            print()
+            plain = xray_receipt_plain_text(protocol, username, info, link, created=False)
+            prompt_link_receipt(link, plain, "📋 DEIZZEN account receipt")
     finally:
         db.close()
     _wait()
