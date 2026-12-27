@@ -8,6 +8,12 @@ QR service is involved.
 import struct
 import zlib
 
+# Bumped when the encoder/PNG output changes. `menu bot` diagnostics and the
+# tests print this so a live server's installed copy can be compared.
+QR_ENCODER_VERSION = "2"
+PHOTO_SCALE = 11
+PHOTO_BORDER = 6
+
 _MAX_VERSION = 20
 
 # (ec_codewords_per_block, ((block_count, data_codewords), ...)) for EC level M.
@@ -378,3 +384,13 @@ def make_qr_png(text, scale=6, border=4):
     """Return (png_bytes, modules) for text."""
     matrix = make_qr_matrix(text)
     return matrix_to_png(matrix, scale=scale, border=border), len(matrix)
+
+
+def make_share_png(text):
+    """Large, white-bordered QR PNG for Telegram sendPhoto.
+
+    At scale 11 and border 6 even the largest supported QR (version 20,
+    97 modules) stays 1199 px wide, under Telegram's 1280 px photo limit,
+    so the whole code is shown in chat without being resized or cropped.
+    """
+    return make_qr_png(text, scale=PHOTO_SCALE, border=PHOTO_BORDER)

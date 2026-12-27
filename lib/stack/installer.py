@@ -448,6 +448,18 @@ NGINX_SITE_TPL = """server {{
         proxy_buffering off;
         proxy_request_buffering off;
     }}
+
+    location ^~ /speed/ {{
+        proxy_pass http://127.0.0.1:10086;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 30s;
+        proxy_send_timeout 30s;
+        add_header Cache-Control "no-store" always;
+    }}
 }}
 """
 
@@ -1015,6 +1027,82 @@ def write_ssh_usage_units():
     write_usage_units()
 
 
+SPEED_WEB_UNIT_FALLBACK = """[Unit]
+Description=Deizzen Stack live speed test page (read-only, local only)
+After=network.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+Environment=PYTHONPATH=/opt/deizzen-stack/lib
+ExecStart=/usr/bin/python3 -m stack.speed_web --host 127.0.0.1 --port 10086
+ExecStartPre=/usr/bin/python3 -m stack.speed_web --cleanup
+Restart=on-failure
+RestartSec=2s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6
+ReadWritePaths=/var/lib/deizzen-stack
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def install_ookla_cli_pinned():
+    """Install or refresh the pinned official Ookla Speedtest CLI.
+
+    Uses Ookla's apt repository where it has this OS, otherwise Ookla's
+    pinned release archive (SHA-256 checked). The unofficial sivel
+    speedtest-cli is never installed. Never raises on a normal failure.
+    """
+    _lib = str(Path(__file__).resolve().parent.parent)
+    if _lib not in sys.path:
+        sys.path.insert(0, _lib)
+    try:
+        from stack import ookla
+    except Exception as exc:
+        warn(f"official Ookla CLI check skipped: {exc}")
+        return {"ok": False, "detail": str(exc)}
+    try:
+        result = ookla.install_official(run=run)
+    except Exception as exc:
+        warn(f"official Ookla CLI install failed: {exc}")
+        return {"ok": False, "detail": str(exc)}
+    if result.get("ok"):
+        ok(f"official Ookla Speedtest CLI ready: {result.get('version') or 'Speedtest by Ookla'} ({result.get('method')})")
+    else:
+        warn(f"official Ookla Speedtest CLI not installed: {result.get('detail')}")
+    return result
+
+
+def write_speed_web_unit(systemd_dir=None, source=None):
+    """Install and start the read-only live speed test page service."""
+    dest = Path(systemd_dir or SYSTEMD_DIR) / "deizzen-speed-web.service"
+    try:
+        dest.write_text(_systemd_text("deizzen-speed-web.service", SPEED_WEB_UNIT_FALLBACK, source))
+    except OSError as exc:
+        warn(f"speed test live page unit not written: {exc}")
+        return False
+    run(["systemctl", "daemon-reload"])
+    run(["systemctl", "enable", "--now", "deizzen-speed-web.service"])
+    _rc, active, _err = run(["systemctl", "is-active", "deizzen-speed-web.service"])
+    if active.strip() == "active":
+        ok("speed test live page active (127.0.0.1:10086, public /speed/ through nginx)")
+        return True
+    warn(f"speed test live page not active: {active.strip() or 'unknown'}")
+    return False
+
+
 def verify_deployment(args):
     info("VERIFICATION")
     from selftest import run_selftest
@@ -1181,7 +1269,10 @@ def main():
     if args.skip_packages:
         warn("skipped")
     else:
-        apt_install(["nginx", "certbot", "curl", "ufw", "openssl", "python3-pil", "speedtest-cli"])
+        apt_install(["nginx", "certbot", "curl", "ufw", "openssl", "python3-pil"])
+        # Official Ookla CLI only (pinned); the unofficial speedtest-cli is
+        # never installed and is removed when found on older installs.
+        install_ookla_cli_pinned()
     print()
     info("STEP 3: xray")
     if args.skip_xray:
@@ -1227,9 +1318,10 @@ def main():
     write_nginx_conf(args)
     start_nginx_and_verify()
     print()
-    info("STEP 11: deizzen-ssh-http service")
+    info("STEP 11: deizzen-ssh-http service + live speed test page")
     write_ssh_http_unit(args)
     start_ssh_http_and_verify(args)
+    write_speed_web_unit(source=getattr(args, "source", None))
     try:
         # The installer runs as a loose script (not a package), so
         # `stack` is not importable until lib/ is on sys.path. Without

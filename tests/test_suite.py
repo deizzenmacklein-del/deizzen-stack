@@ -963,21 +963,31 @@ def test_phase5_server_message_unlimited_and_edit():
 def test_phase6_speedtest_live_progress_callback():
     from unittest.mock import patch
     import stack.speedtest_ui as st
-    ticks = []
-    def fake_popen_sleep(cmd, timeout, on_progress=None):
-        if on_progress:
-            on_progress(1.0)
-            on_progress(2.5)
-        return 0, '{"type":"result","download":98000000,"upload":76000000,"ping":{"latency":9.5},"server":{"name":"TestSrv"}}', ""
-    with patch.object(st, "_find_bin", return_value="/usr/bin/speedtest"), \
-         patch.object(st, "_ookla_binary", return_value=True), \
-         patch.object(st, "_run_process", side_effect=fake_popen_sleep):
-        result = st.run_test(on_progress=ticks.append)
-    assert ticks == [1.0, 2.5], ticks
-    assert result["download_mbps"] == 98.0 or result["download_mbps"] > 90, result
-    # Share link surface: result_link reads the official URL, no file path shown to users.
+    fake = TEST_DIR / "fake-ookla-progress"
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys, time\n"
+        "if '--version' in sys.argv:\n"
+        "    print('Speedtest by Ookla 1.3.0.102 (bcc05cbb15) Linux/x86_64-linux-musl')\n"
+        "    raise SystemExit(0)\n"
+        "def emit(o): print(json.dumps(o), flush=True)\n"
+        "emit({'type':'ping','ping':{'latency':9.5,'jitter':0.4,'progress':0.5}}); time.sleep(0.6)\n"
+        "emit({'type':'download','download':{'bandwidth':12250000,'progress':0.5}}); time.sleep(0.6)\n"
+        "emit({'type':'result','ping':{'latency':9.5,'jitter':0.4},'download':{'bandwidth':12250000},\n"
+        "      'upload':{'bandwidth':7600000},'server':{'name':'TestSrv'},\n"
+        "      'result':{'url':'https://www.speedtest.net/result/c/prog'}})\n")
+    fake.chmod(0o700)
+    ticks, events = [], []
+    with patch.object(st, "_find_bin", return_value=str(fake)):
+        result = st.run_test(on_progress=ticks.append, on_event=events.append)
+    assert len(ticks) >= 1 and all(t >= 0 for t in ticks), ticks
+    assert [e["type"] for e in events] == ["ping", "download", "result"], events
+    assert abs(result["download_mbps"] - 98.0) < 0.01 and abs(result["upload_mbps"] - 60.8) < 0.01, result
+    assert result["result_url"] == "https://www.speedtest.net/result/c/prog"
+    # Live-page surfaces: live page + official link, no file path shown to users.
     src = (REPO / "lib" / "stack" / "submenu_speedtest.py").read_text()
-    assert "RESULT LINK" in src and "result_link" in src
+    assert "RESULT LINKS" in src and "result_link" in src and "speed_live" in src
+    assert "NO_OFFICIAL_LINK" in src and "uses a lot of data" in src
 
 def test_installer_verify_and_fast_sshd_regressions():
     text = (REPO / "lib" / "stack" / "installer.py").read_text()
@@ -1363,36 +1373,56 @@ def test_updater_verify_fixes_detects_stale_install():
 
 
 
-def test_speedtest_parse():
-    from stack.speedtest_ui import _parse
-    sample = """
-Ping: 25.174 ms
-Download: 98.70 Mbit/s
-Upload: 45.32 Mbit/s
-Share results: http://www.speedtest.net/my-result/123456789
-"""
-    r = _parse(sample)
-    assert r["ping_ms"] == 25.174
-    assert r["download_mbps"] == 98.70
-    assert r["upload_mbps"] == 45.32
-    assert "speedtest.net" in (r["result_url"] or "")
+def test_speedtest_official_result_link_rules():
+    from stack import speedtest_ui as st
+    # Official result URLs are returned EXACTLY as the CLI gave them.
+    for url in ("https://www.speedtest.net/result/c/d1c46724-50a3-4a59-87ca-ffc09ea014b2",
+                "https://speedtest.net/result/c/abc-123",
+                "https://www.speedtest.net/result/123456789"):
+        assert st.result_link({"result_url": url}) == url
+    # Never turn a .png address into a page address, and never invent a link.
+    assert st.result_link({"result_url": "https://www.speedtest.net/result/123.png"}) is None
+    assert st.result_link({"result_url": "http://www.speedtest.net/my-result/123"}) is None
+    assert st.result_link({"test_id": "999"}) is None
+    assert st.result_link({"result_url": "https://evil.example/result/c/abc"}) is None
+    assert st.result_link({}) is None and st.result_link(None) is None
+    # Missing official URL -> the exact plain message, no silent fallback link.
+    text = st.format_result({"download_mbps": 10.0, "upload_mbps": 5.0, "ping_ms": 9.0})
+    assert st.NO_OFFICIAL_LINK == "No official Ookla link available"
+    assert st.NO_OFFICIAL_LINK in text and "speedtest.net" not in text, text
 
-def test_speedtest_json_parse():
+
+def test_speedtest_parse_official_json_only():
     from stack.speedtest_ui import parse_json
-    result=parse_json(json.dumps({"ping":12.5,"download":12500000,"upload":2500000,
-                                  "share":"https://www.speedtest.net/result/123",
-                                  "server":{"name":"Test Server"}}))
-    assert result["ping_ms"] == 12.5
+    official = "https://www.speedtest.net/result/c/abc-123"
+    # A .png share URL or an old share field is not an official result page.
+    png_result = parse_json(json.dumps({
+        "type": "result", "ping": {"latency": 9.5}, "download": {"bandwidth": 12500000},
+        "upload": {"bandwidth": 2500000},
+        "share": "http://www.speedtest.net/my-result/123456789",
+        "result": {"id": "x", "url": "https://www.speedtest.net/result/123.png"},
+    }))
+    assert png_result["result_url"] is None, png_result
+    sivel = parse_json(json.dumps({"ping": 12.5, "download": 12500000, "upload": 2500000,
+                                   "share": "https://www.speedtest.net/result/123"}))
+    assert sivel["result_url"] is None, sivel
+    # Official CLI JSON: exact result.url kept, real units converted.
+    result = parse_json(json.dumps({
+        "type": "result", "timestamp": "2026-12-25T05:00:00Z",
+        "ping": {"latency": 9.5, "jitter": 0.75},
+        "download": {"bandwidth": 12500000},
+        "upload": {"bandwidth": 2500000},
+        "packetLoss": 0, "isp": "Test ISP",
+        "server": {"id": 123, "name": "Real Test Server", "location": "Nairobi", "country": "Kenya"},
+        "result": {"id": "abc-123", "url": official},
+    }))
     assert result["download_mbps"] == 100.0
     assert result["upload_mbps"] == 20.0
-    assert result["result_url"] == "https://www.speedtest.net/result/123", "official result link must be kept"
-    assert result["server_name"] == "Test Server"
-
-def test_speedtest_simple_parse_sample():
-    from stack.speedtest_ui import _parse
-    result=_parse("Ping: 9.25 ms\nDownload: 76.40 Mbit/s\nUpload: 18.20 Mbit/s\nShare results: https://www.speedtest.net/result/456")
-    assert result["ping_ms"] == 9.25 and result["download_mbps"] == 76.4
-    assert result["upload_mbps"] == 18.2 and result["result_url"].endswith("/456")
+    assert result["ping_ms"] == 9.5 and result["jitter_ms"] == 0.75
+    assert result["server_name"] == "Real Test Server"
+    assert result["server_location"] == "Nairobi, Kenya"
+    assert result["result_url"] == official
+    assert result["test_id"] == "abc-123"
 
 
 def test_speedtest_ookla_nested_json():
@@ -1415,30 +1445,45 @@ def test_speedtest_ookla_nested_json():
     assert result["test_id"] == "abc"
 
 
-def test_speedtest_run_uses_json_with_share_link_and_local_backup():
+def test_speedtest_run_uses_official_cli_jsonl_progress_and_backup():
     from unittest.mock import patch
     from stack import speedtest_ui as st
     from stack.db import DB
-    fake = TEST_DIR / "fake-speedtest-cli"
+    fake = TEST_DIR / "fake-ookla-speedtest"
     arguments = TEST_DIR / "speedtest-argv.json"
-    fake.write_text("#!/usr/bin/env python3\n"
-                    "import json, pathlib, sys\n"
-                    f"pathlib.Path({str(arguments)!r}).write_text(json.dumps(sys.argv[1:]))\n"
-                    "if '--version' in sys.argv:\n"
-                    "    print('speedtest-cli 2.1.3')\n"
-                    "else:\n"
-                    "    print(json.dumps({'ping': 12.5, 'download': 12500000, 'upload': 2500000,\n"
-                    "                      'server': {'name': 'Measured Test Server', 'location': 'Nairobi'},\n"
-                    "                      'share': 'https://www.speedtest.net/result/legacy'}))\n")
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, pathlib, sys\n"
+        f"pathlib.Path({str(arguments)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+        "if '--version' in sys.argv:\n"
+        "    print('Speedtest by Ookla 1.3.0.102 (bcc05cbb15) Linux/x86_64-linux-musl')\n"
+        "    raise SystemExit(0)\n"
+        "events = [\n"
+        "  {'type': 'testStart', 'timestamp': 't', 'server': {'name': 'Measured Test Server', 'location': 'Nairobi', 'country': 'Kenya'}},\n"
+        "  {'type': 'ping', 'ping': {'latency': 9.5, 'jitter': 0.75, 'progress': 0.5}},\n"
+        "  {'type': 'download', 'download': {'bandwidth': 12500000, 'bytes': 100, 'progress': 0.5}},\n"
+        "  {'type': 'upload', 'upload': {'bandwidth': 2500000, 'bytes': 50, 'progress': 1.0}},\n"
+        "  {'type': 'result', 'timestamp': '2026-12-27T05:00:00Z',\n"
+        "   'ping': {'latency': 12.5, 'jitter': 0.5},\n"
+        "   'download': {'bandwidth': 12500000, 'bytes': 1000, 'elapsed': 900},\n"
+        "   'upload': {'bandwidth': 2500000, 'bytes': 500, 'elapsed': 800},\n"
+        "   'server': {'name': 'Measured Test Server', 'location': 'Nairobi'},\n"
+        "   'result': {'id': 'abc', 'url': 'https://www.speedtest.net/result/c/abc'}}\n"
+        "]\n"
+        "for e in events: print(json.dumps(e), flush=True)\n")
     fake.chmod(0o700)
+    seen = []
     with patch.object(st, "_find_bin", return_value=str(fake)):
-        result = st.run_test(timeout=30)
+        result = st.run_test(timeout=30, on_event=seen.append)
         rid = st.save_result(result)
     argv = json.loads(arguments.read_text())
-    assert "--json" in argv and "--share" in argv
-    assert "--secure" in argv and result["download_mbps"] == 100.0
-    assert result["upload_mbps"] == 20.0
-    assert result["result_url"] == "https://www.speedtest.net/result/legacy"
+    assert "--format=jsonl" in argv and "--progress=yes" in argv, argv
+    assert "--accept-license" in argv and "--accept-gdpr" in argv, argv
+    assert "--share" not in argv and "--json" not in argv and "--simple" not in argv, argv
+    assert [e["type"] for e in seen] == ["testStart", "ping", "download", "upload", "result"], seen
+    assert result["download_mbps"] == 100.0 and result["upload_mbps"] == 20.0
+    assert result["ping_ms"] == 12.5 and result["jitter_ms"] == 0.5
+    assert result["result_url"] == "https://www.speedtest.net/result/c/abc"
     assert result["server_name"] == "Measured Test Server"
     report = Path(result["report_path"])
     snapshot = Path(result["json_path"])
@@ -1448,19 +1493,19 @@ def test_speedtest_run_uses_json_with_share_link_and_local_backup():
     else:
         assert report.suffix == ".svg" and b"Measured Test Server" in report.read_bytes()
     assert json.loads(snapshot.read_text())["download_mbps"] == 100.0
-    assert "https://www.speedtest.net/result/legacy" in st.format_result(result)
-    assert st.result_link(result) == "https://www.speedtest.net/result/legacy"
+    assert "https://www.speedtest.net/result/c/abc" in st.format_result(result)
+    assert st.result_link(result) == "https://www.speedtest.net/result/c/abc"
     db = DB()
     try:
         row = db.conn.execute("SELECT * FROM speedtest_results WHERE id=?", (rid,)).fetchone()
     finally:
         db.close()
     assert row["report_path"] == str(report) and row["json_path"] == str(snapshot)
-    assert row["result_url"] == "https://www.speedtest.net/result/legacy"
+    assert row["result_url"] == "https://www.speedtest.net/result/c/abc"
     assert row["server_name"] == "Measured Test Server"
     history = st.history(1)[0]
     assert history["report_path"] == str(report)
-    assert history["result_url"] == "https://www.speedtest.net/result/legacy"
+    assert history["result_url"] == "https://www.speedtest.net/result/c/abc"
 
 
 def test_speedtest_artifact_is_unique_to_each_run():
@@ -1476,30 +1521,57 @@ def test_speedtest_artifact_is_unique_to_each_run():
     assert json.loads(Path(second["json_path"]).read_text())["download_mbps"] == 250.0
 
 
-def test_speedtest_share_png_normalizes_to_result_page():
-    # Bug (user, 2026-12-25): sivel `speedtest-cli --share` returns an
-    # IMAGE url (http://www.speedtest.net/result/<id>.png); opening it in
-    # Chrome showed only a cropped screenshot instead of the real result
-    # page. The real page is the same URL without `.png`.
+def test_speedtest_rejects_unofficial_cli_and_missing_url():
+    from unittest.mock import patch
     from stack import speedtest_ui as st
-    from stack.speedtest_ui import parse_json, _parse
-    assert st.result_link({"result_url": "https://www.speedtest.net/result/123.png"}) == "https://www.speedtest.net/result/123"
-    assert st.result_link({"result_url": "http://www.speedtest.net/result/123.png"}) == "http://www.speedtest.net/result/123"
-    assert st.result_link({"result_url": "https://www.speedtest.net/my-result/123"}) == "https://www.speedtest.net/result/123"
-    assert st.result_link({"result_url": "https://www.speedtest.net/result/c/abc"}) == "https://www.speedtest.net/result/c/abc"
-    assert st.result_link({"result_url": "https://www.speedtest.net/result/123"}) == "https://www.speedtest.net/result/123"
-    assert st.result_link({"test_id": "999"}) == "https://www.speedtest.net/result/999"
-    assert st.result_link({}) is None and st.result_link(None) is None
-    # Parsers normalize at the source so new rows never store .png.
-    parsed = parse_json(json.dumps({"ping": 12.5, "download": 12500000, "upload": 2500000,
-                                    "share": "https://www.speedtest.net/result/777.png",
-                                    "server": {"name": "Test Server"}}))
-    assert parsed["result_url"] == "https://www.speedtest.net/result/777", parsed
-    assert not parsed["result_url"].endswith(".png")
-    legacy = _parse("Ping: 9 ms\nDownload: 10 Mbit/s\nUpload: 5 Mbit/s\nShare results: http://www.speedtest.net/my-result/42")
-    assert legacy["result_url"] == "http://www.speedtest.net/result/42", legacy
-    # Old DB rows (stored .png) display/copy as the page via result_link.
-    assert st.result_link({"result_url": "https://www.speedtest.net/result/old.png", "ts": "2026-01-01"}) == "https://www.speedtest.net/result/old"
+    fake = TEST_DIR / "fake-sivel-speedtest-cli"
+    fake.write_text("#!/usr/bin/env python3\n"
+                    "import sys\n"
+                    "if '--version' in sys.argv: print('speedtest-cli 2.1.3')\n"
+                    "else: print('{\"ping\": 1, \"download\": 1, \"upload\": 1, \"share\": \"https://www.speedtest.net/result/1.png\"}')\n")
+    fake.chmod(0o700)
+    # _find_bin never accepts a non-Ookla binary.
+    with patch.object(st.ookla, "find_official", return_value=(None, None)):
+        assert st._find_bin() is None
+    # Even if something hands run_test a non-Ookla binary, it refuses to run it.
+    with patch.object(st, "_find_bin", return_value=str(fake)):
+        try:
+            st.run_test(timeout=30)
+            raise AssertionError("unofficial CLI must be refused")
+        except RuntimeError as exc:
+            assert "Official Ookla Speedtest CLI is required" in str(exc), exc
+    # Official CLI with no result URL: no fallback link is invented.
+    fake2 = TEST_DIR / "fake-ookla-no-url"
+    fake2.write_text("#!/usr/bin/env python3\n"
+                     "import json, sys\n"
+                     "if '--version' in sys.argv:\n"
+                     "    print('Speedtest by Ookla 1.3.0.102 (bcc05cbb15) Linux/x86_64-linux-musl')\n"
+                     "else:\n"
+                     "    print(json.dumps({'type': 'result', 'ping': {'latency': 5.0, 'jitter': 0.2},\n"
+                     "                      'download': {'bandwidth': 1000000}, 'upload': {'bandwidth': 500000},\n"
+                     "                      'server': {'name': 'No URL Server'}}))\n")
+    fake2.chmod(0o700)
+    with patch.object(st, "_find_bin", return_value=str(fake2)):
+        result = st.run_test(timeout=30)
+    assert result["result_url"] is None and st.result_link(result) is None
+    assert st.NO_OFFICIAL_LINK in st.format_result(result)
+    assert st.NO_OFFICIAL_LINK in st.format_result({"result_url": "https://www.speedtest.net/result/1.png"})
+    # CLI failure text is friendly; no result is returned on a non-zero exit.
+    fake3 = TEST_DIR / "fake-ookla-fail"
+    fake3.write_text("#!/usr/bin/env python3\n"
+                     "import json, sys\n"
+                     "if '--version' in sys.argv:\n"
+                     "    print('Speedtest by Ookla 1.3.0.102 (bcc05cbb15) Linux/x86_64-linux-musl')\n"
+                     "else:\n"
+                     "    print(json.dumps({'type': 'log', 'level': 'error', 'message': 'Configuration - Could not retrieve or read configuration (ConfigurationError)'}))\n"
+                     "    sys.exit(2)\n")
+    fake3.chmod(0o700)
+    with patch.object(st, "_find_bin", return_value=str(fake3)):
+        try:
+            st.run_test(timeout=30)
+            raise AssertionError("failed CLI must raise")
+        except RuntimeError as exc:
+            assert "Configuration" in str(exc) or "Speedtest server or command error" in str(exc), exc
 
 
 def test_limits_module():
@@ -1521,6 +1593,7 @@ class _FakeTelegram:
         self.deleted = []       # (chat_id, message_id)
         self.answered = []
         self.documents = []
+        self.photos = []        # (chat_id, filename, png_bytes, caption)
         self.events = []        # (text, markup) in call order
     def send_message(self, chat_id, text, reply_markup=None, parse_mode="HTML"):
         self.sent.append((chat_id, text, reply_markup))
@@ -1535,6 +1608,9 @@ class _FakeTelegram:
         return {"ok": True}
     def send_document(self, chat_id, filename, data_bytes, caption=None):
         self.documents.append((chat_id, filename, len(data_bytes or b""), caption))
+        return {"ok": True}
+    def send_photo(self, chat_id, filename, png_bytes, caption=None):
+        self.photos.append((chat_id, filename, png_bytes, caption))
         return {"ok": True}
     def answer_callback(self, callback_id, text=None, show_alert=False):
         self.answered.append((callback_id, text, show_alert))
@@ -4536,17 +4612,27 @@ def test_telegram_bot_monitor_xray_actions():
             assert "<b>🔗 VLESS Link</b>" in text and f"vless://{new_cred}@node.example.com:443" in text, text
             assert _last_callbacks(api) == [f"mo:{vid}", "m:main"]
             _assert_button_rules(api.markups()[-1], "xray copy link")
-            # QR Code: generated on the server and sent as an image file.
-            docs_before = len(api.documents)
+            # QR Code: large PNG sent with sendPhoto; original offered as a second button.
+            photos_before = len(api.photos)
             bot.handle(_bot_cb(8401, f"mo:qr:{vid}", first_name="John"))
-            assert len(api.documents) == docs_before + 1, api.documents
-            chat, filename, size, caption = api.documents[-1]
-            assert str(chat) == "8401" and filename == "actvless-vless-qr.png" and size > 500, api.documents[-1]
+            assert len(api.photos) == photos_before + 1, api.photos
+            chat, filename, png, caption = api.photos[-1]
+            assert str(chat) == "8401" and filename == "actvless-vless-qr.png", api.photos[-1][:2]
+            assert png.startswith(b"\x89PNG\r\n\x1a\n") and len(png) > 2000, len(png)
             assert "actvless" in caption and "VLESS" in caption and "vless://" not in caption, caption
             assert new_cred not in caption, caption
             assert "QR Code sent" in api.last_text(), api.last_text()
-            assert _last_callbacks(api) == [f"mo:{vid}", "m:main"]
+            assert _last_callbacks(api) == [f"mo:qrf:{vid}", f"mo:{vid}", "m:main"], _last_callbacks(api)
             _assert_button_rules(api.markups()[-1], "xray qr sent")
+            # Second button: the original PNG as a file (no compression).
+            docs_before = len(api.documents)
+            bot.handle(_bot_cb(8401, f"mo:qrf:{vid}", first_name="John"))
+            assert len(api.documents) == docs_before + 1, api.documents
+            chat, filename, size, caption = api.documents[-1]
+            assert str(chat) == "8401" and filename == "actvless-vless-qr.png" and size > 2000, api.documents[-1]
+            assert "Original QR PNG sent" in api.last_text(), api.last_text()
+            assert _last_callbacks(api) == [f"mo:{vid}", "m:main"], _last_callbacks(api)
+            _assert_button_rules(api.markups()[-1], "xray qr file sent")
         # Alerts and logs for the reset never contain IDs or links.
         joined = "\n".join(admin_texts())
         assert "reset their VLESS ID" in joined and "No ID or link is shown" in joined, joined
@@ -6076,7 +6162,8 @@ def test_installer_returns_nonzero_when_verification_fails():
               "write_nginx_conf", "start_nginx_and_verify", "write_ssh_http_unit",
               "start_ssh_http_and_verify", "write_renewal_hooks", "write_expiry_units",
               "write_bandwidth_units", "write_ssh_usage_units", "configure_ufw_safely",
-              "write_users_sync_units", "write_bot_unit"]
+              "write_users_sync_units", "write_bot_unit",
+              "install_ookla_cli_pinned", "write_speed_web_unit"]
     with patch.object(installer.sys, "argv", ["installer.py", "--domain", "vpn.example.com", "--email", "a@example.com", "--skip-packages", "--skip-xray", "--skip-cert"]), \
          patch.object(installer, "verify_deployment", return_value=False), \
          patch.object(installer, "generate_credentials", return_value={"vless":"v", "vmess":"m", "trojan":"t"}), \
@@ -6230,7 +6317,8 @@ def test_installer_self_signed_mode_without_email():
              "create_self_signed_certificate", "write_nginx_conf", "start_nginx_and_verify",
              "write_ssh_http_unit", "start_ssh_http_and_verify", "write_renewal_hooks",
              "write_expiry_units", "write_bandwidth_units", "write_ssh_usage_units",
-             "write_users_sync_units", "write_bot_unit", "configure_ufw_safely"]
+             "write_users_sync_units", "write_bot_unit", "configure_ufw_safely",
+             "write_speed_web_unit", "install_ookla_cli_pinned"]
     with patch.object(installer.sys, "argv", ["installer.py", "--self-signed", "--skip-packages", "--skip-xray"]), \
          patch.object(installer, "detect_existing_setup", return_value=[]), \
          patch.object(installer, "preflight", side_effect=lambda a: (assert_selfsigned(a), "198.51.100.10")[1]), \
@@ -7450,6 +7538,7 @@ class _FakeTelegramServer:
         api = self
         self.calls = []
         self.documents = []
+        self.photos = []
         self.deleted = []
         self.pins = []
         self.messages = {}
@@ -7543,7 +7632,7 @@ class _FakeTelegramServer:
                     body = self._read()
                     ctype = self.headers.get("Content-Type", "")
                     data = {}
-                    if method == "sendDocument":
+                    if method in ("sendDocument", "sendPhoto"):
                         fields, doc, filename = self._parse_multipart(ctype, body)
                         data = {"fields": fields, "filename": filename, "payload": doc}
                     else:
@@ -7585,6 +7674,25 @@ class _FakeTelegramServer:
                         })
                         api.messages[msg_id] = {"message_id": msg_id}
                         self._send_json(200, {"ok": True, "result": {"message_id": msg_id}})
+                    elif method == "sendPhoto":
+                        if data.get("payload") is None or not data.get("filename"):
+                            self._send_json(400, {"ok": False, "description": "photo missing"})
+                            return
+                        api.next_id += 1
+                        msg_id = api.next_id
+                        api.photos.append({
+                            "message_id": msg_id,
+                            "chat_id": data["fields"].get("chat_id"),
+                            "filename": data["filename"],
+                            "caption": data["fields"].get("caption"),
+                            "parse_mode": data["fields"].get("parse_mode"),
+                            "payload": data["payload"],
+                        })
+                        api.messages[msg_id] = {"message_id": msg_id}
+                        self._send_json(200, {"ok": True, "result": {"message_id": msg_id}})
+                    elif method in ("sendMessage", "editMessageText", "answerCallbackQuery", "sendChatAction", "setMyCommands", "deleteMyCommands", "setChatMenuButton"):
+                        api.next_id += 1
+                        self._send_json(200, {"ok": True, "result": {"message_id": int(data.get("message_id") or api.next_id)}})
                     elif method == "pinChatMessage":
                         msg_id = int(data.get("message_id") or 0)
                         api.pins.append({"chat_id": data.get("chat_id"), "message_id": msg_id,
@@ -7625,6 +7733,7 @@ class _FakeTelegramServer:
     def reset(self, pinned_id=None, file_payload=None):
         self.calls.clear()
         self.documents.clear()
+        self.photos.clear()
         self.deleted.clear()
         self.pins.clear()
         self.messages.clear()
@@ -8395,6 +8504,503 @@ def test_xray_cli_and_submenu_receipts_print_link_and_copy():
         state.save(old)
 
 
+def test_ookla_cli_pinned_install_and_os_support():
+    import tarfile
+    from unittest.mock import patch
+    from stack import ookla, installer
+    root = TEST_DIR / "ookla-install-test"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True)
+    # Pinned release and real archive hashes.
+    assert ookla.OOKLA_VERSION == "1.3.0" and ookla.OOKLA_DEB_VERSION == "1.3.0.102-1.bcc05cbb15"
+    assert ookla.archive_info("x86_64")[1] == "e0ab79b62393c1d8950ac35cbf49385544b7bc515b6d2c354475dbccca055a7d"
+    assert ookla.archive_info("aarch64")[2] == "ookla-speedtest-1.3.0-linux-aarch64.tgz"
+    assert ookla.archive_info("aarch64")[1] == "ef97c6f3c3717744e71ea986452599251c2f66105b84186fe7a364ebcb2279a6"
+    version_line = "Speedtest by Ookla 1.3.0.102 (bcc05cbb15) Linux/x86_64-linux-musl"
+
+    def make_archive(path):
+        b = root / "speedtest"
+        b.write_text("#!/usr/bin/env python3\nprint(%r)\n" % version_line)
+        b.chmod(0o755)
+        with tarfile.open(path, "w:gz") as tf:
+            tf.add(b, arcname="speedtest")
+        return ookla._sha256(path)
+
+    jammy = root / "os-jammy"
+    jammy.write_text("ID=ubuntu\nVERSION_CODENAME=jammy\n")
+    noble = root / "os-noble"
+    noble.write_text("ID=ubuntu\nVERSION_CODENAME=noble\n")
+    alpine = root / "os-alpine"
+    alpine.write_text("ID=alpine\nVERSION_CODENAME=3.20\n")
+    keyring = root / "etc/keyrings/ookla.gpg"
+    apt_list = root / "etc/apt/ookla.list"
+    apt_pin = root / "etc/apt/ookla.pin"
+    bin_target = root / "usr/local/bin/speedtest"
+
+    def make_run(log, apt_rc=0, sivel=False):
+        def fake_run(cmd, timeout=60):
+            log.append(list(cmd))
+            if cmd[0] == "dpkg" and cmd[1:2] == ["-s"]:
+                return (0, "Status: install ok installed", "") if sivel else (1, "", "not installed")
+            if len(cmd) >= 2 and cmd[-1] == "--version":
+                return (0, version_line, "")
+            if cmd[0] == "curl" and "-o" in cmd:
+                dest = Path(cmd[cmd.index("-o") + 1])
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(b"fake")
+                return (0, "", "")
+            if cmd[0] == "gpg" and "-o" in cmd:
+                dest = Path(cmd[cmd.index("-o") + 1])
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(b"fake-key")
+                return (0, "", "")
+            if cmd[:2] == ["apt-get", "update"]:
+                return (0, "", "")
+            if cmd[:2] == ["apt-get", "install"]:
+                return (apt_rc, "", "" if apt_rc == 0 else "E: Version '1.3.0.102-1.bcc05cbb15' not found")
+            if cmd[:2] == ["apt-get", "remove"]:
+                return (0, "", "")
+            if cmd[0] == "tar":
+                src = cmd[cmd.index("-xzf") + 1]
+                dest = cmd[cmd.index("-C") + 1]
+                with tarfile.open(src, "r:gz") as tf:
+                    tf.extractall(dest, filter="data")
+                return (0, "", "")
+            if cmd[0] == "install":
+                dest = Path(cmd[-1])
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(cmd[-2], dest)
+                dest.chmod(0o755)
+                return (0, "", "")
+            return (0, "", "")
+        return fake_run
+
+    with patch.object(ookla, "KEYRING", keyring), patch.object(ookla, "APT_LIST", apt_list), \
+         patch.object(ookla, "APT_PIN", apt_pin), patch.object(ookla, "BIN_TARGET", bin_target):
+        # Ubuntu 24.04 (noble): not in Ookla apt repo -> official archive only, SHA-256 checked.
+        arch = root / "noble.tgz"
+        digest = make_archive(arch)
+        with patch.dict(ookla.OOKLA_ARCHIVES, {"x86_64": ("x86_64", digest)}):
+            log, fetched = [], []
+
+            def fetch(url, dest):
+                fetched.append(url)
+                shutil.copyfile(arch, dest)
+                return True, ""
+
+            res = ookla.install_official(run=make_run(log), os_release=str(noble), arch="x86_64", fetch=fetch)
+            assert res["ok"] and res["method"] == "archive" and res["path"] == str(bin_target), res
+            assert fetched == ["https://install.speedtest.net/app/cli/ookla-speedtest-1.3.0-linux-x86_64.tgz"], fetched
+            assert not any(c[:2] == ["apt-get", "install"] for c in log), log
+            assert bin_target.exists()
+        # SHA mismatch: nothing is installed.
+        arch2 = root / "bad.tgz"
+        make_archive(arch2)
+        arch2.write_bytes(arch2.read_bytes() + b"x")
+        with patch.dict(ookla.OOKLA_ARCHIVES, {"x86_64": ("x86_64", digest)}):
+            res = ookla.install_official(run=make_run([]), os_release=str(noble), arch="x86_64",
+                                         fetch=lambda u, d: (shutil.copyfile(arch2, d) or True, ""))
+        assert not res["ok"] and "SHA-256 mismatch" in res["detail"], res
+        # Ubuntu 22.04 (jammy): exact pinned deb from Ookla's apt repo + apt pin.
+        for p in (keyring, apt_list, apt_pin):
+            if p.exists():
+                p.unlink()
+        log = []
+        res = ookla.install_official(run=make_run(log), os_release=str(jammy), arch="amd64")
+        assert res["ok"] and res["method"] == "apt-repo", res
+        install_cmd = next(c for c in log if c[:2] == ["apt-get", "install"])
+        assert install_cmd == ["apt-get", "install", "-y", "--allow-downgrades", "speedtest=1.3.0.102-1.bcc05cbb15"], install_cmd
+        assert any(c[:2] == ["apt-get", "update"] for c in log)
+        assert "packagecloud.io/ookla/speedtest-cli/ubuntu/ jammy main" in apt_list.read_text(), apt_list.read_text()
+        pin = apt_pin.read_text()
+        assert "Package: speedtest" in pin and "Pin: version 1.3.0.102-1.bcc05cbb15" in pin and "Pin-Priority: 1001" in pin, pin
+        # Jammy apt install failure -> pinned archive fallback, never an unofficial CLI.
+        log = []
+        with patch.dict(ookla.OOKLA_ARCHIVES, {"amd64": ("x86_64", digest)}):
+            res = ookla.install_official(run=make_run(log, apt_rc=1), os_release=str(jammy), arch="amd64",
+                                         fetch=lambda u, d: (shutil.copyfile(arch, d) or True, ""))
+        assert res["ok"] and res["method"] == "archive", res
+        assert any(c[:2] == ["apt-get", "install"] for c in log)
+        # Unsupported OS / arch: clean refusal, nothing installed.
+        res = ookla.install_official(run=make_run([]), os_release=str(alpine), arch="x86_64",
+                                     fetch=lambda u, d: (False, "no"))
+        assert not res["ok"] and "Unsupported OS" in res["detail"], res
+        res = ookla.install_official(run=make_run([]), os_release=str(noble), arch="mips",
+                                     fetch=lambda u, d: (False, "no"))
+        assert not res["ok"] and "Unsupported architecture" in res["detail"], res
+        # Unofficial sivel CLI is removed before the official CLI is installed.
+        log = []
+        res = ookla.install_official(run=make_run(log, sivel=True), os_release=str(jammy), arch="amd64")
+        assert res["ok"] and ["apt-get", "remove", "-y", "speedtest-cli"] in log, log
+    # Installer/updater wiring: pinned CLI install, speed-web unit, /speed/ location.
+    inst_src = (REPO / "lib" / "stack" / "installer.py").read_text()
+    assert "install_ookla_cli_pinned" in inst_src
+    assert 'apt_install(["nginx", "certbot", "curl", "ufw", "openssl", "python3-pil"])' in inst_src
+    up_src = (REPO / "lib" / "stack" / "updater.py").read_text()
+    assert "install_official" in up_src and "ensure_nginx_speed_location" in up_src
+    assert "deizzen-speed-web.service" in up_src
+    unit = (REPO / "systemd" / "deizzen-speed-web.service").read_text()
+    assert "speed_web" in unit and "127.0.0.1" in unit and "10086" in unit
+
+
+def test_speed_live_page_readonly_expiry_and_lock():
+    import time as _time
+    import threading
+    import urllib.request
+    import urllib.error
+    from unittest.mock import patch
+    from stack import speed_live, speed_web
+    root = TEST_DIR / "speed-live-test"
+    shutil.rmtree(root, ignore_errors=True)
+    with patch.dict(os.environ, {"DEIZZEN_SPEEDTEST_DIR": str(root)}):
+        assert speed_live.live_base_url("https://node.example.com/") == "https://node.example.com"
+        assert speed_live.live_base_url("") is None
+        with patch("stack.state.load", return_value={}):
+            handle = speed_live.begin_run()
+        try:
+            run_id = handle["run_id"]
+            assert len(run_id) >= 20 and speed_live.RUN_ID_RE.match(run_id), run_id
+            assert handle["url"] is None
+            with patch("stack.state.load", return_value={"DOMAIN": "node.example.com"}):
+                assert speed_live.live_url(run_id) == f"https://node.example.com/speed/{run_id}"
+            state_file = speed_live.live_dir() / f"{run_id}.json"
+            assert state_file.exists() and (state_file.stat().st_mode & 0o777) == 0o600
+            assert (speed_live.live_dir().stat().st_mode & 0o777) == 0o700
+            # One at a time: a second simultaneous run is refused.
+            try:
+                speed_live.begin_run()
+                raise AssertionError("second run must be refused")
+            except speed_live.SpeedTestBusy as exc:
+                assert "already running" in str(exc), exc
+            assert speed_live.speedtest_running() is True
+            # Real CLI events fold into the live state.
+            assert speed_live.update_from_event(run_id, {"type": "testStart", "server": {"name": "Nairobi Server", "location": "Nairobi", "country": "Kenya"}})
+            assert speed_live.update_from_event(run_id, {"type": "ping", "ping": {"latency": 12.5, "jitter": 1.25, "progress": 1.0}})
+            mid = speed_live.update_from_event(run_id, {"type": "download", "download": {"bandwidth": 13500000, "progress": 0.5}})
+            assert abs(mid["download_mbps"] - 108.0) < 0.01 and mid["phase"] == "download", mid
+            mid = speed_live.update_from_event(run_id, {"type": "upload", "upload": {"bandwidth": 162500, "progress": 1.0}})
+            assert abs(mid["upload_mbps"] - 1.3) < 0.01, mid
+            assert "download" in speed_live.describe_progress(mid)
+            final = speed_live.finish_run(run_id, result={
+                "download_mbps": 108.0, "upload_mbps": 1.3, "ping_ms": 12.5, "jitter_ms": 1.25,
+                "server_name": "Nairobi Server", "server_location": "Nairobi, Kenya",
+                "result_url": "https://www.speedtest.net/result/c/live-1",
+                "interface": "eth0", "isp": "Secret ISP", "server_host": "10.0.0.9"})
+            assert final["status"] == "done" and final["result_url"] == "https://www.speedtest.net/result/c/live-1"
+            pub = speed_live.public_state(final)
+            for forbidden in ("interface", "isp", "server_host", "error_detail", "expires_epoch"):
+                assert forbidden not in pub, (forbidden, pub)
+            blob = json.dumps(pub)
+            assert "eth0" not in blob and "10.0.0.9" not in blob and "Secret ISP" not in blob, blob
+        finally:
+            speed_live.release_run_lock(handle["lock"])
+        assert speed_live.speedtest_running() is False
+        # Error runs get a friendly public message; internal detail stays private.
+        handle2 = speed_live.begin_run()
+        rid2 = handle2["run_id"]
+        err_state = speed_live.finish_run(rid2, error="ERROR: Unable to reach a Speedtest server (curl 28) via 10.0.0.9")
+        assert err_state["status"] == "error"
+        assert err_state["error"] == "The server could not reach a Speedtest server.", err_state["error"]
+        assert "10.0.0.9" not in json.dumps(speed_live.public_state(err_state))
+        speed_live.release_run_lock(handle2["lock"])
+        # Read-only HTTP page served on an ephemeral local port.
+        handle3 = speed_live.begin_run()
+        rid3 = handle3["run_id"]
+        speed_live.update_from_event(rid3, {"type": "ping", "ping": {"latency": 7.5, "jitter": 0.5, "progress": 1.0}})
+        speed_live.finish_run(rid3, result={
+            "download_mbps": 108.0, "upload_mbps": 1.3, "ping_ms": 7.5, "jitter_ms": 0.5,
+            "server_name": "Nairobi Server", "result_url": "https://www.speedtest.net/result/c/live-3"})
+        speed_live.release_run_lock(handle3["lock"])
+        server = speed_web.make_server("127.0.0.1", 0)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            with urllib.request.urlopen(f"{base}/speed/{rid3}", timeout=5) as resp:
+                page = resp.read().decode()
+                assert resp.status == 200
+                assert resp.headers.get("Cache-Control", "").startswith("no-store")
+                assert "default-src 'none'" in resp.headers.get("Content-Security-Policy", "")
+            assert speed_web.LABEL == "DEIZZEN STACK server speed test (measured with Speedtest by Ookla)"
+            assert speed_web.LABEL in page
+            assert "https://www.speedtest.net/result/c/live-3" in page and "Nairobi Server" in page
+            assert f'data-id="{rid3}"' in page
+            assert 'var stateUrl = "/speed/" + encodeURIComponent' in page and '"/state.json"' in page
+            with urllib.request.urlopen(f"{base}/speed/{rid3}/state.json", timeout=5) as resp:
+                payload = json.loads(resp.read().decode())
+            assert payload["id"] == rid3 and payload["result_url"] == "https://www.speedtest.net/result/c/live-3"
+            assert payload["status"] == "done" and "error_detail" not in payload
+            # Unknown or malformed ids give 404.
+            for path in ("/speed/" + "x" * 32, "/speed/../etc/passwd", "/speed/short", "/other"):
+                try:
+                    urllib.request.urlopen(base + path, timeout=5)
+                    raise AssertionError("must be 404: " + path)
+                except urllib.error.HTTPError as exc:
+                    assert exc.code == 404, (path, exc.code)
+            # Read-only: POST is refused with Allow: GET, HEAD.
+            req = urllib.request.Request(f"{base}/speed/{rid3}", data=b"x=1", method="POST")
+            try:
+                urllib.request.urlopen(req, timeout=5)
+                raise AssertionError("POST must be refused")
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 405 and exc.headers.get("Allow") == "GET, HEAD", (exc.code, exc.headers.get("Allow"))
+        finally:
+            server.shutdown()
+            server.server_close()
+        # Links expire 24 hours after the run starts; expired state files are deleted.
+        expired_id = "E" * 24
+        speed_live.create_run(run_id=expired_id, now=_time.time() - 25 * 3600)
+        assert (speed_live.live_dir() / f"{expired_id}.json").exists()
+        assert speed_live.load_run(expired_id) is None
+        assert not (speed_live.live_dir() / f"{expired_id}.json").exists()
+        assert "expired" in speed_web.NOT_FOUND_HTML.lower()
+
+
+def test_speed_nginx_speed_location_backup_validate_restore():
+    from stack import speed_web, installer
+    root = TEST_DIR / "nginx-speed-test"
+    shutil.rmtree(root, ignore_errors=True)
+    (root / "sites").mkdir(parents=True)
+    (root / "backups").mkdir(parents=True)
+    site = root / "sites" / "deizzen-stack.conf"
+    original = ("server {\n    listen 443 ssl;\n    server_name vpn.example.com;\n"
+                "    location / { proxy_pass http://127.0.0.1:8080; }\n}\n")
+    # Failure: nginx -t fails -> original bytes restored, no reload, backup exists mode 600.
+    site.write_text(original)
+    calls, seen_at_test = [], []
+
+    def failing_runner(cmd, timeout=30):
+        calls.append(list(cmd))
+        if cmd[:2] == ["nginx", "-t"]:
+            seen_at_test.append(site.read_text())
+            return 1, "", "nginx: configuration file test failed"
+        return 0, "", ""
+
+    res = speed_web.ensure_nginx_speed_location(site=site, backup_dir=root / "backups", runner=failing_runner)
+    assert not res["ok"] and not res["changed"] and "restored" in res["detail"], res
+    assert site.read_text() == original
+    assert calls == [["nginx", "-t"]], calls
+    # At validation time only the /speed/ location was added.
+    assert seen_at_test and "location ^~ /speed/" in seen_at_test[0]
+    assert seen_at_test[0].replace(speed_web.NGINX_SPEED_LOCATION, "") == original
+    backup = Path(res["backup"])
+    assert backup.is_file() and backup.read_text() == original
+    assert (backup.stat().st_mode & 0o777) == 0o600
+    # Success: insert only /speed/, nginx -t passes, then reload (never restart).
+    calls = []
+
+    def ok_runner(cmd, timeout=30):
+        calls.append(list(cmd))
+        return 0, "", ""
+
+    res = speed_web.ensure_nginx_speed_location(site=site, backup_dir=root / "backups", runner=ok_runner)
+    assert res["ok"] and res["changed"], res
+    assert calls == [["nginx", "-t"], ["systemctl", "reload", "nginx"]], calls
+    new_text = site.read_text()
+    assert "location ^~ /speed/" in new_text and "proxy_pass http://127.0.0.1:10086;" in new_text
+    assert new_text.replace(speed_web.NGINX_SPEED_LOCATION, "") == original
+    assert new_text.count("location ^~ /speed/") == 1
+    assert all("restart" not in " ".join(c) for c in calls), calls
+    # Idempotent: second call leaves config untouched and runs nothing.
+    calls.clear()
+    before = site.read_text()
+    res2 = speed_web.ensure_nginx_speed_location(site=site, backup_dir=root / "backups", runner=ok_runner)
+    assert res2["ok"] and not res2["changed"] and "already present" in res2["detail"], res2
+    assert site.read_text() == before and calls == [], calls
+    # Missing site file: clear message, no crash.
+    res3 = speed_web.ensure_nginx_speed_location(site=root / "nope.conf", backup_dir=root / "backups", runner=ok_runner)
+    assert not res3["ok"] and "not found" in res3["detail"], res3
+    # Installer template carries the /speed/ location and keeps existing routes.
+    tpl = installer.NGINX_SITE_TPL
+    assert "location ^~ /speed/" in tpl and "proxy_pass http://127.0.0.1:10086;" in tpl
+    assert "ssl_certificate" in tpl
+    for keep in ("location ^~ /vless", "location ^~ /vmess", "location ^~ /trojan-ws"):
+        assert keep in tpl, keep
+    assert installer.SPEED_LOCATION_MARKER if hasattr(installer, "SPEED_LOCATION_MARKER") else True
+
+
+def test_bot_qr_real_decoder_long_links():
+    import base64
+    import io
+    import zxingcpp
+    from PIL import Image
+    from stack import bot_qr
+    assert bot_qr.QR_ENCODER_VERSION == "2"
+    vmess_obj = {"v": "2", "ps": "alice-vmess-long-name-example",
+                 "add": "speedtest-node-very-long-hostname.example.com", "port": "443",
+                 "id": "12345678-1234-1234-1234-123456789abc", "aid": "0", "scy": "auto",
+                 "net": "ws", "type": "none", "host": "www.example.com",
+                 "path": "/long/path/for/qr/test", "tls": "tls", "sni": "www.example.com"}
+    links = {
+        "vless": ("vless://12345678-1234-1234-1234-123456789abc@speedtest-node-very-long-hostname.example.com:443"
+                  "?encryption=none&security=reality&sni=www.example.com&fp=chrome&pbk=" + "A" * 43 +
+                  "&sid=0123456789abcdef&type=tcp&flow=xtls-rprx-vision&headerType=none#alice-vless-long-name-example"),
+        "vmess": "vmess://" + base64.b64encode(json.dumps(vmess_obj).encode()).decode(),
+        "trojan": ("trojan://" + "p" * 40 + "@speedtest-node-very-long-hostname.example.com:443"
+                   "?security=tls&sni=www.example.com&type=ws&path=%2Flong%2Fpath%2Ffor%2Fqr%2Ftest"
+                   "&host=www.example.com#alice-trojan-long-name-example"),
+    }
+    for name, link in links.items():
+        assert len(link) > 200, (name, len(link))
+        png, modules = bot_qr.make_share_png(link)
+        assert png.startswith(b"\x89PNG\r\n\x1a\n")
+        img = Image.open(io.BytesIO(png)).convert("L")
+        assert img.width == img.height == (modules + 2 * bot_qr.PHOTO_BORDER) * bot_qr.PHOTO_SCALE, (name, img.size, modules)
+        assert 600 <= img.width <= 1280, (name, img.size)
+        results = zxingcpp.read_barcodes(img)
+        assert len(results) == 1, (name, results)
+        assert results[0].text == link, (name, results[0].text[:60], link[:60])
+        # Whole code visible with a white border of at least 6 modules on all sides.
+        inv = img.point(lambda v: 255 if v < 128 else 0)
+        bbox = inv.getbbox()
+        assert bbox is not None
+        margin = 6 * bot_qr.PHOTO_SCALE
+        assert bbox[0] >= margin and bbox[1] >= margin, (name, bbox)
+        assert img.width - bbox[2] >= margin and img.height - bbox[3] >= margin, (name, bbox, img.size)
+    # Even the longest supported link stays under Telegram's 1280 px photo limit.
+    for sample in links.values():
+        matrix = bot_qr.make_qr_matrix(sample)
+        assert len(matrix) + 2 * bot_qr.PHOTO_BORDER <= 1280 // bot_qr.PHOTO_SCALE, len(matrix)
+
+
+def test_bot_qr_real_send_path_photo_and_file():
+    import io
+    from unittest.mock import patch
+    import zxingcpp
+    from PIL import Image
+    from stack.db import DB
+    from stack import telegram_bot as tb, xray_accounts as xa, bot_store as bs
+    _bot_clean_slate()
+    api = _FakeTelegramServer()
+    created = []
+    try:
+        _approve_user(int(api.ADMIN), "Deizzen", "deizzen")
+        db = DB()
+        try:
+            for proto, name in (("vless", "qrlongvless"), ("vmess", "qrlongvmess"), ("trojan", "qrlongtrojan")):
+                xa.create_xray_account(db, proto, name, days=30)
+                created.append((proto, name))
+                row = db.conn.execute("SELECT id FROM accounts WHERE protocol=? AND username=?", (proto, name)).fetchone()
+                bs.set_owner(db, row["id"], int(api.ADMIN))
+        finally:
+            db.close()
+        cfg = {"DOMAIN": "speedtest-node-very-long-hostname.example.com", "PUBLIC_IP": "203.0.113.10"}
+        bot = tb.Bot(tb.TelegramAPI(api.token), api.ADMIN, config={"BOT_TIMEZONE": "UTC"})
+        with patch.object(tb, "API_BASE", api.url), patch("stack.state.load", return_value=cfg):
+            for proto, name in created:
+                db = DB()
+                try:
+                    aid = db.conn.execute("SELECT id FROM accounts WHERE protocol=? AND username=?", (proto, name)).fetchone()["id"]
+                    expected_link = bot._xray_screen_info(db, proto, name).get("link") or ""
+                finally:
+                    db.close()
+                assert len(expected_link) > 150, (proto, len(expected_link), expected_link)
+                # Real send path: callback -> Bot.handle -> TelegramAPI.send_photo -> HTTP.
+                bot.handle(_bot_cb(int(api.ADMIN), f"mo:qr:{aid}", first_name="Deizzen"))
+                assert api.last_server_error is None, api.last_server_error
+                photo = api.photos[-1]
+                assert photo["chat_id"] == api.ADMIN and photo["filename"] == f"{name}-{proto}-qr.png", photo
+                assert photo["parse_mode"] == "HTML" and "QR Code for" in (photo["caption"] or "")
+                assert photo["payload"].startswith(b"\x89PNG\r\n\x1a\n")
+                image = Image.open(io.BytesIO(photo["payload"]))
+                decoded = zxingcpp.read_barcodes(image)
+                assert len(decoded) == 1, (proto, decoded)
+                assert decoded[0].text == expected_link, (proto, decoded[0].text[:80], expected_link[:80])
+                # Second button: the original PNG arrives as a file and decodes the same.
+                bot.handle(_bot_cb(int(api.ADMIN), f"mo:qrf:{aid}", first_name="Deizzen"))
+                assert api.last_server_error is None, api.last_server_error
+                doc = api.documents[-1]
+                assert doc["chat_id"] == api.ADMIN and doc["filename"] == f"{name}-{proto}-qr.png", doc
+                assert doc["payload"] == photo["payload"], (proto, len(doc["payload"]), len(photo["payload"]))
+                image2 = Image.open(io.BytesIO(doc["payload"]))
+                decoded2 = zxingcpp.read_barcodes(image2)
+                assert len(decoded2) == 1 and decoded2[0].text == expected_link, (proto, decoded2)
+                assert image.size == image2.size
+    finally:
+        api.close()
+        db = DB()
+        try:
+            for proto, name in created:
+                xa.delete_xray_account(db, proto, name)
+        finally:
+            db.close()
+        _bot_clean_slate()
+
+
+def test_telegram_bot_admin_speedtest_warning_link_and_lock():
+    import threading as _threading
+    from unittest.mock import patch
+    from stack import speed_live, speedtest_ui as st
+    _bot_clean_slate()
+    _approve_user(8701, "Owner", "owner")
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    root = TEST_DIR / "bot-speedtest"
+    shutil.rmtree(root, ignore_errors=True)
+    cfg = {"DOMAIN": "vpn.example.com"}
+    with patch.dict(os.environ, {"DEIZZEN_SPEEDTEST_DIR": str(root)}):
+        # Server screen offers the Speed Test button.
+        bot.handle(_bot_cb(42, "sv", first_name="Deizzen"))
+        assert "sv:sp" in api.all_callbacks(), api.all_callbacks()
+        _assert_button_rules(api.markups()[-1], "server screen")
+        # Non-admin replay is refused.
+        bot.handle(_bot_cb(8701, "sv:sp", first_name="Owner"))
+        assert "DEIZZEN only" in api.last_text(), api.last_text()
+        # Warning screen before starting.
+        bot.handle(_bot_cb(42, "sv:sp", first_name="Deizzen"))
+        warning = api.last_text()
+        assert "uses a lot of data" in warning and "slow connected users briefly" in warning, warning
+        assert _last_callbacks(api) == ["sv:spy", "sv", "m:main"], _last_callbacks(api)
+        _assert_button_rules(api.markups()[-1], "speed warning")
+        # Start: live link in reply, test runs in a background thread, result follows.
+        result = {"download_mbps": 100.0, "upload_mbps": 20.0, "ping_ms": 9.5, "jitter_ms": 0.5,
+                  "server_name": "Test Server", "measured_at": "2026-12-27T05:00:00Z",
+                  "result_url": "https://www.speedtest.net/result/c/bot-1"}
+        started = _threading.Event()
+
+        def fake_run_test(timeout=None, on_progress=None, on_event=None):
+            if on_event:
+                on_event({"type": "ping", "ping": {"latency": 9.5, "jitter": 0.5, "progress": 1.0}})
+            started.set()
+            return dict(result)
+
+        with patch("stack.state.load", return_value=cfg), \
+             patch.object(st, "run_test", side_effect=fake_run_test):
+            bot.handle(_bot_cb(42, "sv:spy", first_name="Deizzen"))
+            reply = api.last_text()
+            assert "Speed test started" in reply and "https://vpn.example.com/speed/" in reply, reply
+            assert _last_callbacks(api) == ["sv", "m:main"], _last_callbacks(api)
+            _assert_button_rules(api.markups()[-1], "speed started")
+            assert started.wait(5), "background speed test did not start"
+            bot._speed_thread.join(timeout=10)
+            assert not bot._speed_thread.is_alive()
+        # The finished test sends the official result link as a tappable anchor.
+        texts = [t for c, t, _m in api.sent if str(c) == "42"]
+        final = next((t for t in texts if "Speed test finished" in t), "")
+        assert final, texts
+        assert 'href="https://www.speedtest.net/result/c/bot-1"' in final, final
+        assert "vpn.example.com/speed/" in final, final
+        state_paths = list((root / "live").glob("*.json"))
+        live_state = json.loads(state_paths[0].read_text())
+        assert live_state["status"] == "done" and live_state["result_url"] == "https://www.speedtest.net/result/c/bot-1"
+        assert live_state["ping_ms"] == 9.5
+        # One at a time: while a run holds the lock, another start is refused.
+        handle = speed_live.begin_run()
+        try:
+            with patch("stack.state.load", return_value=cfg):
+                bot.handle(_bot_cb(42, "sv:spy", first_name="Deizzen"))
+            refused = api.last_text()
+            assert "already running" in refused and "Speed test started" not in refused, refused
+        finally:
+            speed_live.release_run_lock(handle["lock"])
+        # Missing DOMAIN: no live link, clear message, lock released.
+        with patch("stack.state.load", return_value={}):
+            bot.handle(_bot_cb(42, "sv:spy", first_name="Deizzen"))
+        assert "DOMAIN is not set" in api.last_text(), api.last_text()
+        assert speed_live.speedtest_running() is False
+    _bot_clean_slate()
+
+
 def main():
     print(f"Test dir: {TEST_DIR}")
     print()
@@ -8444,13 +9050,18 @@ def main():
     run("updater_copy_and_fix_detection", test_updater_copy_and_fix_detection)
     run("updater_rejects_bad_archive", test_updater_rejects_bad_archive)
     run("updater_verify_fixes_detects_stale_install", test_updater_verify_fixes_detects_stale_install)
-    run("speedtest_parse", test_speedtest_parse)
-    run("speedtest_json_parse", test_speedtest_json_parse)
-    run("speedtest_simple_parse_sample", test_speedtest_simple_parse_sample)
+    run("speedtest_official_link_rules", test_speedtest_official_result_link_rules)
+    run("speedtest_parse_official_json", test_speedtest_parse_official_json_only)
     run("speedtest_ookla_nested_json", test_speedtest_ookla_nested_json)
-    run("speedtest_run_share_link_local_backup", test_speedtest_run_uses_json_with_share_link_and_local_backup)
+    run("speedtest_run_official_jsonl_backup", test_speedtest_run_uses_official_cli_jsonl_progress_and_backup)
     run("speedtest_artifacts_unique", test_speedtest_artifact_is_unique_to_each_run)
-    run("speedtest_share_png_to_page", test_speedtest_share_png_normalizes_to_result_page)
+    run("speedtest_reject_unofficial_and_missing_url", test_speedtest_rejects_unofficial_cli_and_missing_url)
+    run("ookla_cli_pinned_install", test_ookla_cli_pinned_install_and_os_support)
+    run("speed_live_page_readonly_expiry_lock", test_speed_live_page_readonly_expiry_and_lock)
+    run("speed_nginx_location_backup_validate_reload", test_speed_nginx_speed_location_backup_validate_restore)
+    run("bot_qr_real_decoder_long_links", test_bot_qr_real_decoder_long_links)
+    run("bot_qr_real_send_path_photo_file", test_bot_qr_real_send_path_photo_and_file)
+    run("bot_admin_speedtest_warning_link_lock", test_telegram_bot_admin_speedtest_warning_link_and_lock)
     run("telegram_bot_admin_gate", test_telegram_bot_admin_gate_and_start)
     run("telegram_bot_vless_flow", test_telegram_bot_vless_flow_creates_and_cleans_up)
     run("telegram_bot_cancel_validation", test_telegram_bot_cancel_and_validation)

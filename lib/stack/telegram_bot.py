@@ -33,6 +33,7 @@ import re
 import secrets
 import string
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -321,8 +322,9 @@ class TelegramAPI:
         except Exception:
             return {}
 
-    def send_document(self, chat_id, filename, data_bytes, caption=None):
-        """sendDocument via multipart upload (used for backup exports)."""
+    def _send_multipart_file(self, method, field, chat_id, filename, data_bytes,
+                             caption=None, content_type="application/octet-stream", timeout=30):
+        """Upload one file field (sendDocument or sendPhoto) via multipart."""
         import uuid as _uuid
         boundary = "----deizzen" + _uuid.uuid4().hex
         def _field(name, value):
@@ -331,22 +333,34 @@ class TelegramAPI:
         body = _field("chat_id", str(chat_id))
         if caption:
             body += _field("caption", caption)
+            body += _field("parse_mode", "HTML")
         body += (f"--{boundary}\r\nContent-Disposition: form-data; "
-                 f"name=\"document\"; filename=\"{filename}\"\r\n"
-                 f"Content-Type: application/octet-stream\r\n\r\n").encode()
+                 f"name=\"{field}\"; filename=\"{filename}\"\r\n"
+                 f"Content-Type: {content_type}\r\n\r\n").encode()
         body += bytes(data_bytes) + f"\r\n--{boundary}--\r\n".encode()
-        url = f"{API_BASE}/bot{self.token}/sendDocument"
+        url = f"{API_BASE}/bot{self.token}/{method}"
         req = urllib.request.Request(
             url, data=body,
             headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
             method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8") or "{}")
         except urllib.error.HTTPError as exc:
-            err = RuntimeError(f"telegram sendDocument HTTP {exc.code}")
+            err = RuntimeError(f"telegram {method} HTTP {exc.code}")
             err.code = exc.code
             raise err from None
+
+    def send_document(self, chat_id, filename, data_bytes, caption=None):
+        """sendDocument via multipart upload (backup exports, original QR file)."""
+        return self._send_multipart_file("sendDocument", "document", chat_id,
+                                         filename, data_bytes, caption=caption, timeout=30)
+
+    def send_photo(self, chat_id, filename, png_bytes, caption=None):
+        """sendPhoto via multipart upload (QR code shown whole in chat)."""
+        return self._send_multipart_file("sendPhoto", "photo", chat_id, filename,
+                                         png_bytes, caption=caption,
+                                         content_type="image/png", timeout=45)
 
     def delete_message(self, chat_id, message_id):
         try:
@@ -5044,8 +5058,32 @@ class Bot:
         self._show(chat_id, message_id, f"{head}\n\n{receipt_message(plain)}",
                    markup=inline([[_btn("⬅️ Back", f"mo:{row['id']}"), _btn("🏠 Main Menu", "m:main")]]))
 
-    def _send_account_qr(self, db, chat_id, message_id, user, row):
+    def _qr_share_png(self, link):
+        """Large QR PNG: scale 11, white border 6 modules (whole code in chat)."""
         from . import bot_qr
+        png, _modules = bot_qr.make_share_png(link)
+        return png
+
+    def _show_qr_sent(self, chat_id, message_id, user, row, proto, kind="photo"):
+        first = (user.get("first_name") if user else "") or "there"
+        name = esc(first)
+        aid = row["id"]
+        if kind == "file":
+            text = (f"<b>📎 Original QR PNG sent!</b>\n\nUse the file above if the photo is not "
+                    f"clear on your device, {name} ✨ It is the same code for "
+                    f"<code>{esc(row['username'])}</code> ({esc(proto)}).")
+        else:
+            text = (f"<b>📷 QR Code sent!</b>\n\nScan the image above, {name} ✨ "
+                    f"It imports <code>{esc(row['username'])}</code> ({esc(proto)}) into your app.\n\n"
+                    "Tap 📎 Original PNG for the full-size file.")
+        if kind == "file":
+            markup = inline([[_btn("⬅️ Back", f"mo:{aid}"), _btn("🏠 Main Menu", "m:main")]])
+        else:
+            markup = inline([[_btn("📎 Original PNG", f"mo:qrf:{aid}"), _btn("⬅️ Back", f"mo:{aid}")],
+                             [_btn("🏠 Main Menu", "m:main")]])
+        self._show(chat_id, message_id, text, markup=markup)
+
+    def _send_account_qr(self, db, chat_id, message_id, user, row):
         first = (user.get("first_name") if user else "") or "there"
         name = esc(first)
         back = inline([[_btn("⬅️ Back", f"mo:{row['id']}"), _btn("🏠 Main Menu", "m:main")]])
@@ -5060,16 +5098,16 @@ class Bot:
                        markup=back)
             return
         try:
-            png, _modules = bot_qr.make_qr_png(link)
+            png = self._qr_share_png(link)
         except Exception as exc:
             self._show(chat_id, message_id,
                        f"💙 I couldn't make the QR code, {name}: {esc(str(exc))} 😢 Please try again 🤝",
                        markup=back)
             return
-        sender = getattr(self.api, "send_document", None)
+        sender = getattr(self.api, "send_photo", None)
         if sender is None:
             self._show(chat_id, message_id,
-                       f"💙 Sending images isn't available right now, {name} 😢 Please tap 📄 Copy Link instead 🤝",
+                       f"💙 Sending photos isn't available right now, {name} 😢 Please tap 📄 Copy Link instead 🤝",
                        markup=back)
             return
         proto = PROTO_TITLE.get(row["protocol"], str(row["protocol"]).upper())
@@ -5082,10 +5120,47 @@ class Bot:
                        f"💙 I couldn't send the QR code, {name}: {esc(str(exc))} 😢 Please try again 🤝",
                        markup=back)
             return
-        self._show(chat_id, message_id,
-                   f"<b>📷 QR Code sent!</b>\n\nScan the image above, {name} ✨ "
-                   f"It imports <code>{esc(row['username'])}</code> ({esc(proto)}) into your app.",
-                   markup=inline([[_btn("⬅️ Back", f"mo:{row['id']}"), _btn("🏠 Main Menu", "m:main")]]))
+        self._show_qr_sent(chat_id, message_id, user, row, proto, kind="photo")
+
+    def _send_account_qr_file(self, db, chat_id, message_id, user, row):
+        """Second button: send the original QR PNG as a file (no compression)."""
+        first = (user.get("first_name") if user else "") or "there"
+        name = esc(first)
+        back = inline([[_btn("⬅️ Back", f"mo:{row['id']}"), _btn("🏠 Main Menu", "m:main")]])
+        if row["protocol"] not in XRAY_PROTOCOLS:
+            self._show_monitor_account(db, chat_id, message_id, user, row)
+            return
+        info = self._xray_screen_info(db, row["protocol"], row["username"])
+        link = info.get("link") or "—"
+        if not link or link == "—":
+            self._show(chat_id, message_id,
+                       f"💙 I couldn't build the link for the QR file, {name} 😢 Please try again in a moment 🤝",
+                       markup=back)
+            return
+        try:
+            png = self._qr_share_png(link)
+        except Exception as exc:
+            self._show(chat_id, message_id,
+                       f"💙 I couldn't make the QR code, {name}: {esc(str(exc))} 😢 Please try again 🤝",
+                       markup=back)
+            return
+        sender = getattr(self.api, "send_document", None)
+        if sender is None:
+            self._show(chat_id, message_id,
+                       f"💙 Sending files isn't available right now, {name} 😢 Please try again 🤝",
+                       markup=back)
+            return
+        proto = PROTO_TITLE.get(row["protocol"], str(row["protocol"]).upper())
+        caption = (f"📷 QR Code for {row['username']} ({proto}), {esc(first)} ✨ "
+                   "Original PNG file.")
+        try:
+            sender(chat_id, f"{row['username']}-{row['protocol']}-qr.png", png, caption=caption)
+        except Exception as exc:
+            self._show(chat_id, message_id,
+                       f"💙 I couldn't send the original QR file, {name}: {esc(str(exc))} 😢 Please try again 🤝",
+                       markup=back)
+            return
+        self._show_qr_sent(chat_id, message_id, user, row, proto, kind="file")
 
     def _report_change(self, db, user, log_action, row, what, log_detail=None):
         """Log an account action and alert the owner (never with secrets)."""
@@ -5323,6 +5398,9 @@ class Bot:
         protocol = row["protocol"]
         username = row["username"]
         back_markup = inline([[_btn("⬅️ Back", f"mo:{aid}"), _btn("🏠 Main Menu", "m:main")]])
+        if action == "qrf":
+            self._send_account_qr_file(db, chat_id, message_id, user, row)
+            return
         # Keep Current / Refresh / unknown: never changes anything.
         if action in ("pwk", "r"):
             self._show_monitor_account(db, chat_id, message_id, user,
@@ -7062,16 +7140,124 @@ class Bot:
                    markup=inline([[_btn("🔄 Refresh", "ss"), _btn("⬅️ Back", "mn")],
                                   [_btn("🏠 Main Menu", "m:main")]]))
 
+    SPEED_WARNING_TEXT = (
+        "<b>⚡ Server speed test</b>\n\n"
+        "⚠️ <b>Before you start:</b> this test uses a lot of data and may slow "
+        "connected users briefly.\n\n"
+        "It measures this server with Speedtest by Ookla and takes about 30–60 seconds. "
+        "Only one test can run at a time, and the live page link expires after 24 hours.\n\n"
+        "Start the test?"
+    )
+
+    def _show_speed_warning(self, chat_id, message_id):
+        self._show(chat_id, message_id, self.SPEED_WARNING_TEXT,
+                   markup=inline([[_btn("▶️ Start test", "sv:spy"), _btn("⬅️ Back", "sv")],
+                                  [_btn("🏠 Main Menu", "m:main")]]))
+
+    def _speed_result_text(self, result, record_id, live_url):
+        from . import speedtest_ui
+        link = speedtest_ui.result_link(result)
+        server = result.get("server_name") or "Not reported"
+        if result.get("server_location"):
+            server += f" ({result['server_location']})"
+        lines = [
+            "<b>✅ Speed test finished</b>", "",
+            f"📡 Ping: <b>{float(result['ping_ms']):.2f} ms</b>",
+            f"🔽 Download: <b>{float(result['download_mbps']):.2f} Mbps</b>",
+            f"🔼 Upload: <b>{float(result['upload_mbps']):.2f} Mbps</b>",
+            f"💻 Server: {esc(server)}",
+        ]
+        if result.get("jitter_ms") is not None:
+            lines.append(f"🎯 Jitter: <b>{float(result['jitter_ms']):.2f} ms</b>")
+        if result.get("measured_at"):
+            lines.append(f"🕒 Tested (UTC): {esc(str(result['measured_at']))}")
+        lines.append("")
+        if live_url:
+            safe_url = html.escape(live_url, quote=True)
+            lines.append(f'🌐 Live page: <a href="{safe_url}">{esc(live_url)}</a>')
+        if link:
+            safe_link = html.escape(link, quote=True)
+            lines.append(f'🏁 Official Ookla result: <a href="{safe_link}">{esc(link)}</a>')
+        else:
+            lines.append("🏁 Official Ookla result: " + esc(speedtest_ui.NO_OFFICIAL_LINK))
+        if record_id is not None:
+            lines.append(f"📋 Record #{record_id} saved in Deizzen history.")
+        return "\n".join(lines)
+
+    def _start_server_speedtest(self, chat_id, message_id, admin):
+        from . import speed_live
+        first = (admin.get("first_name") if admin else "") or "there"
+        name = esc(first)
+        back = inline([[_btn("🖥️ Server", "sv"), _btn("🏠 Main Menu", "m:main")]])
+        try:
+            handle = speed_live.begin_run()
+        except speed_live.SpeedTestBusy as exc:
+            self._show(chat_id, message_id,
+                       f"⏳ <b>A speed test is already running.</b>\n\n{esc(str(exc))}",
+                       markup=back)
+            return
+        except Exception as exc:
+            self._show(chat_id, message_id,
+                       f"💙 I couldn't start the speed test, {name}: {esc(str(exc))} 😢 Please try again 🤝",
+                       markup=back)
+            return
+        url = handle.get("url")
+        if not url:
+            speed_live.release_run_lock(handle.get("lock"))
+            self._show(chat_id, message_id,
+                       "🌐 No live page link is available because DOMAIN is not set in stack.conf. "
+                       "Set it first (menu domain set <domain>), then try again.",
+                       markup=back)
+            return
+
+        def _worker():
+            try:
+                out = speed_live.execute_run(handle)
+                text = self._speed_result_text(out.get("result") or {},
+                                               out.get("record_id"), out.get("url"))
+            except Exception as exc:
+                safe_url = html.escape(url, quote=True)
+                text = (f"<b>❌ Speed test failed</b>\n\n{esc(str(exc))}\n\n"
+                        f'🌐 Live page: <a href="{safe_url}">{esc(url)}</a>')
+            try:
+                self.api.send_message(chat_id, text, reply_markup=inline([
+                    [_btn("⚡ New test", "sv:sp"), _btn("🖥️ Server", "sv")],
+                    [_btn("🏠 Main Menu", "m:main")],
+                ]))
+            except Exception:
+                pass
+
+        thread = threading.Thread(target=_worker, name="deizzen-speedtest", daemon=True)
+        self._speed_thread = thread
+        thread.start()
+        safe_url = html.escape(url, quote=True)
+        self._show(chat_id, message_id,
+                   "<b>⚡ Speed test started</b>\n\n"
+                   f"Watch it live as it happens, {name} 👇\n"
+                   f'<a href="{safe_url}">{esc(url)}</a>\n\n'
+                   "Ping and jitter first, then download and upload. The official Ookla result link "
+                   "appears here when the test finishes. This link expires after 24 hours.",
+                   markup=back)
+
     def _show_server(self, db, chat_id, message_id):
         text = self._server_text(db)
         self._save_state(db, chat_id, {"flow": "server_live", "since": int(time.time()), "message_id": message_id})
         self._show(chat_id, message_id, f"<code>{esc(text)}</code>",
                    markup=inline([
                        [_btn("🔄 Refresh", "sv"), _btn("👀 Who's Online", "so")],
-                       [_btn("⚙️ Services", "sw"), _btn("⬅️ Back", "ap")],
+                       [_btn("⚙️ Services", "sw"), _btn("⚡ Speed Test", "sv:sp")],
+                       [_btn("⬅️ Back", "ap")],
                    ]))
 
     def _handle_server_callback(self, db, chat_id, message_id, admin, data):
+        if data == "sv:sp":
+            self._save_state(db, chat_id, None)
+            self._show_speed_warning(chat_id, message_id)
+            return
+        if data == "sv:spy":
+            self._save_state(db, chat_id, None)
+            self._start_server_speedtest(chat_id, message_id, admin)
+            return
         if data == "so":
             self._save_state(db, chat_id, None)
             try:
@@ -7134,7 +7320,8 @@ class Bot:
                             f"<code>{esc(text)}</code>",
                             reply_markup=inline([
                                 [_btn("🔄 Refresh", "sv"), _btn("👀 Who's Online", "so")],
-                                [_btn("⚙️ Services", "sw"), _btn("⬅️ Back", "ap")],
+                                [_btn("⚙️ Services", "sw"), _btn("⚡ Speed Test", "sv:sp")],
+                                [_btn("⬅️ Back", "ap")],
                             ]))
                     except Exception:
                         pass

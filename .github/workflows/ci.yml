@@ -30,5 +30,8 @@ jobs:
           fi
           echo "OK: no foreign brand names"
 
+      - name: Install QR decoder and image library for tests
+        run: python3 -m pip install --disable-pip-version-check pillow==13.0.0 zxing-cpp==3.2.2
+
       - name: Run test suite
         run: python3 tests/test_suite.py

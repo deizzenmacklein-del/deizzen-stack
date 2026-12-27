@@ -44,6 +44,7 @@ SYSTEMD_UNITS = (
     "deizzen-stack-bot.service",
     "deizzen-users-sync.service",
     "deizzen-users-sync.timer",
+    "deizzen-speed-web.service",
 )
 LEGACY_USAGE_UNITS = (
     "deizzen-stack-bandwidth.timer",
@@ -165,6 +166,14 @@ def install_systemd_units(src, opt=OPT):
     if installed:
         _run(["systemctl", "enable", "--now", "deizzen-stack-usage.service"], timeout=30)
         details.append(f"systemd units refreshed ({len(installed)}), usage collector active")
+    if "deizzen-speed-web.service" in installed:
+        _run(["systemctl", "enable", "--now", "deizzen-speed-web.service"], timeout=30)
+        _rc, _out, _err = _run(["systemctl", "restart", "deizzen-speed-web.service"], timeout=30)
+        _src, state_out, _serr = _run(["systemctl", "is-active", "deizzen-speed-web.service"], timeout=15)
+        if state_out.strip() == "active":
+            details.append("speed test live page service active (read-only, 127.0.0.1:10086)")
+        else:
+            details.append("speed test live page service is not active after restart")
     # Users sync timer is enabled only when bot.env has BOT_TOKEN and ADMIN_ID.
     configured = _bot_is_configured()
     sync_ok = False
@@ -338,8 +347,14 @@ FIX_CHECKS = (
      ("_starts_http", "SSH_MSG_NEWKEYS", "_relay_guarded")),
     ("📊 Dashboard Online/Bandwidth spacing", "ui.py",
      ("Proportional columns",)),
-    ("🔗 Speedtest result link (not a file path)", "speedtest_ui.py",
-     ("--share", "def result_link")),
+    ("🔗 Official Ookla result link only (no .png rewriting, no fallback)", "speedtest_ui.py",
+     ("--format=jsonl", "def result_link", "No official Ookla link available")),
+    ("⚡ Official Ookla Speedtest CLI (pinned 1.3.0)", "ookla.py",
+     ("OOKLA_VERSION = \"1.3.0\"", "OOKLA_DEB_VERSION", "def install_official")),
+    ("🌐 Live speed test page with /speed/ location", "speed_web.py",
+     ("location ^~ /speed/",
+      "DEIZZEN STACK server speed test (measured with Speedtest by Ookla)",
+      "def ensure_nginx_speed_location")),
     ("📋 SSH receipt: Payload 1 + Payload 2 + SUCCESS", "account_ux.py",
      ("Payload 1", "Payload 2", "[SUCCESS] Operation completed.")),
     ("⚡ Fast SSH banner (UseDNS/GSSAPI off)", "banner.py",
@@ -414,6 +429,25 @@ def run_update(branch="main", opt=OPT, check_only=False, restart=True, src_dir=N
             result["xray_xff"] = detail
         except Exception as e:
             result["xray_xff"] = f"trustedXForwardedFor check failed: {e}"
+        # Pinned official Ookla CLI: install or refresh on every update.
+        try:
+            from . import ookla
+            cli = ookla.install_official(run=_run)
+            result["ookla_cli"] = cli
+        except Exception as e:
+            result["ookla_cli"] = {"ok": False, "detail": f"official Ookla CLI install failed: {e}"}
+        # Add only the /speed/ location to the existing nginx site (backup,
+        # nginx -t, restore on failure, reload never restart).
+        try:
+            from . import speed_web
+            if Path("/etc/nginx/sites-available/deizzen-stack.conf").is_file():
+                result["speed_nginx"] = speed_web.ensure_nginx_speed_location(runner=_run)
+            else:
+                result["speed_nginx"] = {"ok": True, "changed": False,
+                                         "detail": "nginx site not found; /speed/ location skipped"}
+        except Exception as e:
+            result["speed_nginx"] = {"ok": False, "changed": False,
+                                     "detail": f"/speed/ nginx location check failed: {e}"}
         result["fixes"] = verify_fixes(opt=opt)
         if not all(ok for _label, ok in result["fixes"]):
             missing = ", ".join(label for label, ok in result["fixes"] if not ok)
@@ -456,6 +490,10 @@ def dispatch(argv):
         print(ui.row("✅ [SUCCESS] Operation completed.", w))
         for label, ok in result.get("fixes", []):
             print(ui.row(f"{'✅' if ok else '❌'} {label}", w))
+        _cli = result.get("ookla_cli") or {}
+        print(ui.row(f"{'✅' if _cli.get('ok') else '⚠️'} {_cli.get('detail') or 'official Ookla CLI not checked'}", w))
+        _nginx = result.get("speed_nginx") or {}
+        print(ui.row(f"{'✅' if _nginx.get('ok') else '⚠️'} {_nginx.get('detail') or '/speed/ nginx location not checked'}", w))
         print(ui.row("🔐 SSH-HTTP relay now uses the fast 200 OK tunnel.", w))
         print(ui.row("📱 Reconnect in HTTP Custom / HTTP Injector — it should", w))
         print(ui.row("   connect directly on the first attempt now.", w))
@@ -463,6 +501,12 @@ def dispatch(argv):
         print(ui.row(f"🚨 {result['detail']}", w))
         for label, ok in result.get("fixes", []):
             print(ui.row(f"{'✅' if ok else '❌'} {label}", w))
+        _cli = result.get("ookla_cli") or {}
+        if _cli:
+            print(ui.row(f"{'✅' if _cli.get('ok') else '⚠️'} {_cli.get('detail')}", w))
+        _nginx = result.get("speed_nginx") or {}
+        if _nginx:
+            print(ui.row(f"{'✅' if _nginx.get('ok') else '⚠️'} {_nginx.get('detail')}", w))
         print(ui.row("   Run: journalctl -u deizzen-ssh-http -n 30 --no-pager", w))
     print(ui.box_bot(w))
     return 0 if result.get("ok") else 1
