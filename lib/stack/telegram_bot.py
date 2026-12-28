@@ -102,7 +102,7 @@ CB_LIMIT = 64
 ADMIN_CALLBACK_PREFIXES = (
     "rq", "rs", "rc", "rn", "us:", "ud:", "ua:", "pl", "aa:", "ad:",
     "af:", "sv", "so", "sw", "aj:", "bc", "ba:", "bd:", "alrt", "lg:",
-    "bk", "bu:", "br:", "mt", "aq:", "rr:", "tp:", "sp:", "sb:",
+    "bk", "bu:", "br:", "mt", "aq:", "rr:", "tp:", "sp:", "sb:", "pr:",
 )
 ADMIN_CALLBACKS = ("ap", "soon:admin")
 OWNER_FLOWS = (
@@ -110,6 +110,7 @@ OWNER_FLOWS = (
     "admin_search", "broadcast", "backup_restore", "server_live",
     "support_reply", "admin_change_amount", "admin_request_reply",
     "admin_request_decline", "admin_add", "admin_account_speed",
+    "paid_reply",
 )
 
 
@@ -124,10 +125,13 @@ def esc(text):
     return html.escape(str(text or ""), quote=False)
 
 
-def _btn(text, callback=None, url=None):
+def _btn(text, callback=None, url=None, copy_text=None):
     btn = {"text": text}
     if url:
         btn["url"] = url
+    elif copy_text is not None:
+        # Telegram copy button: copies this exact text, never a PIN prompt.
+        btn["copy_text"] = {"text": str(copy_text)}
     else:
         btn["callback_data"] = callback or ""
     return btn
@@ -905,25 +909,437 @@ def trial_limit_markup(back="up"):
     return inline([[_btn("⭐ Subscribe", "sub"), _btn("⬅️ Back", back)]])
 
 
-def trial_12h_text(first_name="there"):
-    name = esc(first_name or "there")
-    return (f"<b>⏳ {name}, your trial ends in 12 hours.</b>\n"
-            "Want to stay connected? Subscribe to Standard.")
+def _caps_name(first_name="there"):
+    return esc(str(first_name or "there").strip() or "there").upper()
+
+
+def trial_12h_text(first_name="there", expires_txt=""):
+    """12 hours left notice. Trial users see 'trial' wording."""
+    lines = [f"<b>⏰ {_caps_name(first_name)}, 12 HOURS LEFT!</b>", "",
+             "💙 We've enjoyed keeping you connected.",
+             "🚀 Renew now so your browsing isn't",
+             "interrupted.", ""]
+    lines.append(f"📅 Expires: {esc(expires_txt or '—')}")
+    return "\n".join(lines)
 
 
 def trial_12h_markup():
-    return inline([[_btn("⭐ Subscribe", "sub"), _contact_btn("💬 Contact DEIZZEN")]])
+    return inline([[_btn("💳 View Plans", "py"),
+                   _btn("📞 Contact Admin", "ct:0:main")]])
 
 
 def trial_ended_text(first_name="there"):
     name = esc(first_name or "there")
-    return (f"<b>⌛ Your free trial has ended, {name}.</b>\n\n"
-            "Your trial accounts are now off.\n"
-            "Subscribe to Standard to create more accounts.")
+    return ("<b>🔔 YOUR TRIAL HAS EXPIRED</b>\n\n"
+            f"🙏 Thank you for being with DEIZZEN, {name}.\n"
+            "✨ We'd love to have you back. Choose a\n"
+            "plan and get connected again.")
 
 
 def trial_ended_markup():
-    return inline([[_btn("⭐ Subscribe", "sub"), _btn("⬅️ Back", "up")]])
+    return inline([[_btn("💳 View Plans", "py"),
+                   _btn("📞 Contact Admin", "ct:0:main")]])
+
+
+def paid_12h_text(first_name="there", expires_txt=""):
+    return trial_12h_text(first_name, expires_txt)
+
+
+def paid_12h_markup():
+    return inline([[_btn("🔄 Renew Now", "py"),
+                   _btn("📞 Contact Admin", "ct:0:main")]])
+
+
+def paid_expired_text(first_name="there"):
+    name = esc(first_name or "there")
+    return ("<b>🔔 YOUR PLAN HAS EXPIRED</b>\n\n"
+            f"🙏 Thank you for being with DEIZZEN, {name}.\n"
+            "✨ We'd love to have you back. Choose a\n"
+            "plan and get connected again.")
+
+
+def paid_expired_markup():
+    return inline([[_btn("💳 View Plans", "py"),
+                   _btn("📞 Contact Admin", "ct:0:main")]])
+
+
+def trial_ready_text(first_name="there"):
+    name = esc(first_name or "there")
+    return (f"<b>🌟 Your trial is ready, {name}!</b>\n\n"
+            "🙏 Thank you for choosing DEIZZEN services.\n"
+            "🚀 Enjoy your 2-day trial, and when you're\n"
+            "ready to stay connected, we have a plan\n"
+            "for you. 💙")
+
+
+def trial_ready_markup():
+    return inline([[_btn("💳 View Plans", "py"), _btn("🏠 Menu", "m:main")]])
+
+
+def paid_plans_text():
+    return ("<b>💎 DEIZZEN SUBSCRIPTION PLANS</b>\n\n"
+            "ℹ️ Xray includes Trojan, VLESS and VMess.\n"
+            "You pick ONE of them.\n\n"
+            "<b>🔹 STARTER: SSH or Xray</b>\n"
+            "   2 weeks ........ Ksh 250\n"
+            "   3 weeks ........ Ksh 350\n\n"
+            "<b>🔥 FULL ACCESS: SSH + one Xray</b>\n"
+            "   1 month ........ Ksh 450\n"
+            "   2 months ....... Ksh 850\n"
+            "   3 months ....... Ksh 1,200\n\n"
+            "✅ M-Pesa supported\n"
+            "💬 Other payment options: talk to the admin")
+
+
+def paid_plans_markup(back="m:main"):
+    return inline([
+        [_btn("🌱 2 Weeks", "py:p:st14"), _btn("🌿 3 Weeks", "py:p:st21")],
+        [_btn("⭐ 1 Month", "py:p:fl31"), _btn("🏆 2 Months", "py:p:fl62")],
+        [_btn("👑 3 Months", "py:p:fl93"), _btn("⬅️ Back", back)],
+    ])
+
+
+def paid_type_text(first_name, plan_row):
+    name = esc(first_name or "there")
+    return (f"<b>🎯 Great choice, {name}!</b>\n"
+            f"📅 {esc(plan_row['label'])} — Ksh {int(plan_row['amount'])}\n\n"
+            "Which would you like?")
+
+
+def paid_type_markup(plan_key):
+    return inline([
+        [_btn("🔐 SSH", f"py:s:{plan_key}"), _btn("⚡ Xray", f"py:x:{plan_key}")],
+        [_btn("⬅️ Back", "py")],
+    ])
+
+
+def paid_xray_pick_text(first_name, plan_row, starter=False):
+    name = esc(first_name or "there")
+    if starter:
+        return (f"<b>⚡ Choose your Xray type, {name}!</b>\n"
+                f"📅 {esc(plan_row['label'])} — Ksh {int(plan_row['amount'])}\n\n"
+                "Pick ONE: Trojan, VLESS or VMess.")
+    return (f"<b>🎯 Great choice, {name}!</b>\n"
+            f"📅 {esc(plan_row['label'])} — Ksh {int(plan_row['amount'])}\n\n"
+            "Which Xray type would you like?")
+
+
+def paid_xray_pick_markup(plan_key, starter=False):
+    back = f"py:p:{plan_key}" if starter else "py"
+    return inline([
+        [_btn("🔷 Trojan", f"py:xv:trojan:{plan_key}"),
+         _btn("🚀 VLESS", f"py:xv:vless:{plan_key}")],
+        [_btn("💎 VMess", f"py:xv:vmess:{plan_key}"), _btn("⬅️ Back", back)],
+    ])
+
+
+def paid_order_text(first_name, plan_row, access, xray_proto, token):
+    from . import paid_flow as pf
+    name = esc(first_name or "there")
+    return ("<b>🧾 YOUR ORDER</b>\n\n"
+            f"👤 Name: {name}\n"
+            f"📅 Plan: {esc(plan_row['label'])} ({int(plan_row['days'])} days)\n"
+            f"📦 Includes: {esc(pf.includes(access, xray_proto))}\n"
+            f"💰 Amount: Ksh {int(plan_row['amount'])}\n\n"
+            "📲 M-Pesa supported")
+
+
+def paid_order_markup(token):
+    return inline([
+        [_btn("💬 Proceed to Payment", f"py:go:{token}")],
+        [_btn("🔄 Change Plan", "py"), _btn("❌ Cancel", "py:c")],
+    ])
+
+
+def paid_pay_text(plan_row):
+    from . import paid_flow as pf
+    amount = int(plan_row["amount"])
+    return ("<b>📲 PAY VIA M-PESA</b>\n"
+            f"📅 {esc(plan_row['label'])} | 💰 Ksh {amount}\n\n"
+            "1️⃣ Open M-Pesa\n"
+            "2️⃣ Choose Lipa na M-Pesa\n"
+            "3️⃣ Choose Pochi la Biashara\n"
+            f"4️⃣ Paste this number: {pf.M_PESA_NUMBER}\n"
+            f"5️⃣ Enter Ksh {amount}\n"
+            "6️⃣ Enter your PIN in M-Pesa only\n"
+            "7️⃣ Come back and tap \"I Have Paid\"")
+
+
+def paid_pay_markup(token):
+    from . import paid_flow as pf
+    return inline([
+        [_btn("📋 Copy Number", copy_text=pf.M_PESA_NUMBER)],
+        [_btn("✅ I Have Paid", f"py:paid:{token}"), _btn("❌ Cancel Order", "py:c")],
+        [_btn("💬 Contact Admin", f"ct:0:pay:{token}")],
+    ])
+
+
+def paid_msg_prompt_text():
+    return ("<b>📩 SEND YOUR PAYMENT MESSAGE</b>\n\n"
+            "👇 Tap the typing box at the bottom,\n"
+            "paste your M-Pesa message or transaction\n"
+            "code, then press Send ➤")
+
+
+def paid_msg_prompt_markup(token):
+    return inline([
+        [_btn("💬 Contact Admin", f"ct:0:msg:{token}"),
+         _btn("❌ Cancel Order", "py:c")],
+    ])
+
+
+def paid_msg_review_text(message, error=None):
+    lines = ["<b>🧾 YOU SENT:</b>",
+             f'"{esc(message)}"', "",
+             "Is this correct?"]
+    if error:
+        lines += ["", error]
+    return "\n".join(lines)
+
+
+def paid_msg_review_markup():
+    return inline([[_btn("📤 Submit", "py:sub"), _btn("✏️ Edit", "py:edit")]])
+
+
+def paid_received_text():
+    return ("<b>✅ Payment details received. Thank you!</b>\n"
+            "👨‍💻 The admin has been notified and is\n"
+            "reviewing your payment.\n"
+            "🔓 Your permission is being processed.\n"
+            "⏳ Taking a little long? Contact the admin.")
+
+
+def paid_received_markup(order_id):
+    return inline([
+        [_btn("💬 Send Another Message", f"ct:chat:received:{order_id}"),
+         _btn("📞 Contact Admin", f"ct:1:received:{order_id}")],
+    ])
+
+
+def paid_cancelled_text():
+    return ("<b>❌ Order cancelled</b>\n\n"
+            "No payment was taken. Tap View Plans whenever you are ready.")
+
+
+def paid_cancelled_markup():
+    return inline([[_btn("💳 View Plans", "py"), _btn("🏠 Menu", "m:main")]])
+
+
+def paid_couldnt_confirm_text():
+    return ("<b>🔎 We couldn't confirm your payment yet.</b>\n"
+            "Please check your M-Pesa message or\n"
+            "contact the admin.")
+
+
+def paid_couldnt_confirm_markup(order_id):
+    return inline([
+        [_btn("📩 Send Again", "py:again"),
+         _btn("📞 Contact Admin", f"ct:1:wait:{order_id}")],
+    ])
+
+
+def paid_congrats_text(first_name, plan_label, days, includes_txt):
+    return (f"<b>🎉 CONGRATULATIONS, {_caps_name(first_name)}!</b>\n\n"
+            "✅ You have subscribed successfully.\n"
+            f"📅 Plan: {esc(plan_label)} ({int(days)} days)\n"
+            f"📦 {esc(includes_txt)}\n\n"
+            "🙏 Thank you for choosing DEIZZEN\n"
+            "services and trusting us 💙")
+
+
+def paid_congrats_markup(sub_id):
+    return inline([[_btn("➡️ Continue", f"ag:c:{sub_id}")]])
+
+
+def paid_terms_text():
+    return ("<b>📜 BEFORE YOU START</b>\n\n"
+            "📌 Create only the accounts in your plan.\n"
+            "📌 Keep your login details private.\n"
+            "📌 Your days start when you create\n"
+            "   the account.\n\n"
+            "<b>⚠️ TERMS</b>\n"
+            "🚫 No torrenting.\n"
+            "🚫 No abuse of the servers.\n"
+            "🚫 No illegal activity.\n"
+            "👤 You are responsible for your own use.\n"
+            "   DEIZZEN will not be held responsible.\n"
+            "⛔ Breaking these rules may lead to\n"
+            "   suspension.")
+
+
+def paid_terms_markup(sub_id):
+    return inline([[_btn("✅ I Agree", f"ag:y:{sub_id}"),
+                    _btn("❌ Decline", f"ag:n:{sub_id}")]])
+
+
+def paid_declined_text():
+    return ("ℹ️ Accept the terms to create your account.\n"
+            "Your payment and days are safe.")
+
+
+def paid_declined_markup(sub_id):
+    return inline([[_btn("📜 Read Again", f"ag:c:{sub_id}"),
+                    _btn("📞 Contact Admin", f"ct:1:terms:{sub_id}")]])
+
+
+def paid_ready_text(first_name, sub=None):
+    name = esc(first_name or "there")
+    return f"<b>🚀 You're all set, {name}!</b>"
+
+
+def paid_ready_markup():
+    return inline([[_btn("➕ Create Account", "db"), _btn("🏠 Menu", "m:main")]])
+
+
+def paid_picker_text(first_name):
+    name = esc(first_name or "there")
+    return ("<b>🆕 Create Account</b>\n\n"
+            f"Which account would you like to create, {name}?")
+
+
+def paid_picker_markup(protocols):
+    buttons = []
+    for proto in protocols:
+        label = "🔐 SSH" if proto == "ssh" else PROTO_LABEL.get(proto, proto.upper())
+        buttons.append(_btn(label, f"c:{proto}"))
+    buttons.append(_btn("🏠 Menu", "m:main"))
+    return inline(_rows_of(buttons))
+
+
+def paid_limit_text(first_name, sub=None):
+    name = esc(first_name or "there")
+    return ("<b>📂 Plan limit reached</b>\n\n"
+            f"You've used all the accounts in your plan, {name}.\n"
+            "Tap View Plans to renew your days.")
+
+
+def paid_limit_markup():
+    return inline([[_btn("💳 View Plans", "py"), _btn("🏠 Menu", "m:main")]])
+
+
+def paid_wiz_review_text(protocol, answers, plan_row, days_txt, expires_txt, first_name="there"):
+    title = PROTO_TITLE.get(protocol, str(protocol).upper())
+    name = esc(first_name or "there")
+    lines = [
+        f"<b>👀 Please check your details, {name} ✅</b>", "",
+        _kv("👤", "Username", answers.get("username") or "—"),
+    ]
+    if protocol == "ssh":
+        lines.append(_kv("🔑", "Password", answers.get("password") or "—"))
+    lines.append(_kv("📅", "Duration", f"{days_txt} (fixed by plan)"))
+    lines.append(_kv("📊", "Data", _fmt_gb(answers.get("quota_gb")) if "quota_gb" in answers else "—"))
+    if protocol == "ssh":
+        devices = answers.get("device_limit")
+        devices_txt = "Unlimited" if devices == 0 else (str(devices) if devices else "—")
+        lines.append(_kv("📱", "Devices", devices_txt))
+    lines.append(_kv("📦", "Account type", title))
+    if expires_txt:
+        lines.append(_kv("⏳", "Expires", expires_txt))
+    return "\n".join(lines)
+
+
+def contact_text(post=False):
+    from . import paid_flow as pf
+    if post:
+        head = ("<b>⏳ TAKING A LITTLE LONG?</b>\n\n"
+                "We're sorry for the wait 🙏 Your payment\n"
+                "details are saved. Reach the admin\n"
+                "whichever way suits you:\n")
+    else:
+        head = ("<b>📞 CONTACT ADMIN</b>\n\n"
+                "Reach the admin whichever way suits you:\n")
+    return (head + "\n"
+            "💬 Chat here in the bot\n"
+            f"✈️ Telegram: <a href=\"{pf.CONTACT_TELEGRAM}\">{pf.CONTACT_HANDLE}</a>\n"
+            f"🟢 WhatsApp: <a href=\"{pf.CONTACT_WHATSAPP}\">{pf.CONTACT_PHONE}</a>\n"
+            f"☎️ Call: <a href=\"tel:{pf.CONTACT_PHONE}\">{pf.CONTACT_PHONE}</a>\n"
+            f"✉️ SMS: <a href=\"sms:{pf.CONTACT_PHONE}\">{pf.CONTACT_PHONE}</a>")
+
+
+def contact_markup(post, token):
+    from . import paid_flow as pf
+    flag = "1" if post else "0"
+    return inline([
+        [_btn("💬 Chat in Bot", f"ct:chat:{token}"),
+         _btn("✈️ Telegram", url=pf.CONTACT_TELEGRAM)],
+        [_btn("🟢 WhatsApp", url=pf.CONTACT_WHATSAPP),
+         _btn("⬅️ Back", f"ct:b:{flag}:{token}")],
+    ])
+
+
+def paid_contact_btn(post=True, token="main"):
+    return _btn("📞 Contact Admin", f"ct:{1 if post else 0}:{token}")
+
+
+def admin_paid_card_text(order, user, note=None):
+    from . import paid_flow as pf
+    user = user or {}
+    uname = (user.get("username") or "").strip()
+    who = f"{user.get('first_name') or 'User'}" + (f" (@{uname})" if uname else "")
+    lines = ["<b>🔔 NEW PAYMENT</b>", ""]
+    if note:
+        lines += [note, ""]
+    lines += [
+        f"👤 {esc(who)}",
+        f"📅 {esc(order['plan_label'])} ({int(order['days'])} days)",
+        f"📦 {esc(pf.includes(order.get('access'), order.get('xray_proto')))}",
+        f"💰 Ksh {int(order['amount'])}",
+        f"🧾 Code/message: {esc(order.get('message') or '—')}",
+    ]
+    return "\n".join(lines)
+
+
+def admin_paid_card_markup(order, note=None):
+    oid = int(order["id"])
+    buttons = [_btn("✅ Grant", f"pr:g:{oid}"), _btn("⛔ Reject", f"pr:r:{oid}"),
+               _btn("💬 Reply", f"pr:rpl:{oid}"), _btn("⬅️ Back", "pr:0")]
+    return inline(_rows_of(buttons))
+
+
+def admin_paid_grant_text(order, user):
+    name = esc((user or {}).get("first_name") or "the user")
+    return (f"<b>💰 Have you received Ksh {int(order['amount'])} from {name}?</b>")
+
+
+def admin_paid_grant_markup(order):
+    oid = int(order["id"])
+    return inline([[_btn("✅ Yes", f"pr:y:{oid}"), _btn("⏳ Not Yet", f"pr:n:{oid}")],
+                   [_btn("⬅️ Back", f"pr:v:{oid}")]])
+
+
+def admin_paid_confirm_text(order, user):
+    from . import paid_flow as pf
+    name = esc((user or {}).get("first_name") or "the user")
+    inc = esc(pf.includes(order.get("access"), order.get("xray_proto")))
+    return (f"<b>🔓 Give {name} {int(order['days'])} days of {inc}?</b>")
+
+
+def admin_paid_confirm_markup(order):
+    oid = int(order["id"])
+    return inline([[_btn("✅ Confirm", f"pr:c:{oid}"), _btn("⬅️ Go Back", f"pr:g:{oid}")]])
+
+
+def admin_paid_list_text(count):
+    if not count:
+        return ("<b>💰 Paid Requests: 0</b>\n\n"
+                "🎉 All caught up — no paid requests waiting.")
+    return f"<b>💰 Paid Requests: {count}</b>\n\nTap a request to review it."
+
+
+def admin_paid_list_markup(orders, users):
+    buttons = []
+    for o in orders:
+        u = users.get(int(o["tg_id"])) or {}
+        name = u.get("first_name") or "User"
+        buttons.append(_btn(f"👤 {name} · Ksh {int(o['amount'])}", f"pr:v:{o['id']}"))
+    buttons += [_btn("⬅️ Back", "ap"), _btn("🏠 Main Menu", "m:main")]
+    return inline(_rows_of(buttons))
+
+
+def admin_paid_reply_prompt_text(user):
+    name = esc((user or {}).get("first_name") or "the user")
+    return (f"<b>💬 Reply to {name}</b>\n\n"
+            "Type your answer below. It goes to the user right away ✍️")
 
 
 def subscribe_sent_text(first_name="there"):
@@ -1722,15 +2138,15 @@ def admin_panel_text(pending_count=0):
     )
 
 
-def admin_panel_markup(pending_count, renewal_count=0, topup_count=0):
+def admin_panel_markup(pending_count, renewal_count=0, topup_count=0, paid_count=0):
     return inline([
         [_btn(f"📨 Requests ({pending_count})", "rq:0"), _btn("👥 Users", "us:0")],
         [_btn("📂 Accounts", "aa:0"), _btn("📦 Plans", "pl")],
         [_btn(f"🗓️ Renewals ({renewal_count})", "rn:0"), _btn(f"➕ Top Ups ({topup_count})", "tp:0")],
-        [_btn("🔔 Alerts", "alrt"), _btn("🖥️ Server", "sv")],
-        [_btn("📢 Broadcast", "bc"), _btn("📜 Activity Log", "lg:0")],
-        [_btn("💾 Backup", "bk"), _btn("⏸️ Maintenance", "mt")],
-        [_btn("🏠 Main Menu", "m:main")],
+        [_btn(f"💰 Paid Requests ({paid_count})", "pr:0"), _btn("🖥️ Server", "sv")],
+        [_btn("🔔 Alerts", "alrt"), _btn("📢 Broadcast", "bc")],
+        [_btn("📜 Activity Log", "lg:0"), _btn("💾 Backup", "bk")],
+        [_btn("⏸️ Maintenance", "mt"), _btn("🏠 Main Menu", "m:main")],
     ])
 
 
@@ -2067,17 +2483,30 @@ class Bot:
                 self._save_state(db, chat_id, None)
                 self._handle_start(db, chat_id, message_id, user, is_owner)
                 return
-            if text == "":
-                # Any non-text update outside a flow shows the home screen.
-                self._route_home(db, chat_id, message_id, user, is_owner)
-                return
-
             # Typed input only matters inside an active flow.
             st = self._load_state(db, chat_id) or {}
             flow = st.get("flow")
+            if text == "":
+                if flow in ("pay_msg", "pay_review"):
+                    # A photo, sticker or other non-text instead of the code.
+                    self._show(chat_id, message_id,
+                               "<b>💙 Please send text</b>\n\n"
+                               "Send your M-Pesa message or transaction code as text, "
+                               "not a photo or file. Tap the typing box and paste it ✍️",
+                               markup=paid_msg_prompt_markup(st.get("order") or ""))
+                    return
+                # Any non-text update outside a flow shows the home screen.
+                self._route_home(db, chat_id, message_id, user, is_owner)
+                return
             if flow in OWNER_FLOWS and not is_owner:
                 self._save_state(db, chat_id, None)
                 self._route_home(db, chat_id, message_id, user, is_owner)
+                return
+            if flow == "paid_reply" and is_owner:
+                self._handle_paid_reply_text(db, chat_id, message_id, user, st, text)
+                return
+            if flow in ("pay_msg", "pay_review") and not is_owner:
+                self._handle_pay_text(db, chat_id, message_id, user, st, text)
                 return
             if flow == "ask_user" and is_owner:
                 self._handle_ask_user_text(db, chat_id, message_id, user, st, text)
@@ -2246,10 +2675,14 @@ class Bot:
             if _flow in ("support", "topup", "mon_password", "mon_devices",
                          "renew", "timezone", "admin_change_amount",
                          "admin_request_reply", "admin_request_decline",
-                         "admin_add", "admin_account_speed"):
+                         "admin_add", "admin_account_speed", "pay_msg",
+                         "pay_review", "paid_reply"):
                 _keep = ((_flow in ("renew", "topup") and data.startswith(("ren", "top")))
                          or (_flow == "timezone" and data.startswith("tz"))
                          or (_flow == "admin_add" and data.startswith("aa:add"))
+                         or (_flow == "paid_reply" and data.startswith("pr:"))
+                         or (_flow in ("pay_msg", "pay_review")
+                             and data.startswith(("py:", "ct:")))
                          or (_flow in ("admin_change_amount", "admin_request_reply",
                                        "admin_request_decline")
                              and data.startswith(("rr:", "tp:"))))
@@ -2362,6 +2795,14 @@ class Bot:
                     self._show_plans(db, chat_id, message_id, user)
             elif data == "pl" or data.startswith("pl:"):
                 self._handle_plans(db, chat_id, message_id, user, data)
+            elif data == "py" or data.startswith("py:"):
+                self._handle_paid_callback(db, chat_id, message_id, user, is_owner, data)
+            elif data.startswith("ag:"):
+                self._handle_terms_callback(db, chat_id, message_id, user, is_owner, data)
+            elif data.startswith("ct:"):
+                self._handle_contact_callback(db, chat_id, message_id, user, data)
+            elif data.startswith("pr:"):
+                self._handle_admin_paid_callback(db, chat_id, message_id, user, data)
             elif data.startswith("sv") or data.startswith("so") or data.startswith("sw"):
                 self._handle_server_callback(db, chat_id, message_id, user, data)
             elif data == "sub":
@@ -2477,11 +2918,14 @@ class Bot:
     def _show_admin_panel(self, db, chat_id, message_id):
         self._save_state(db, chat_id, None)
         from . import bot_store as bs
+        from . import paid_flow as pf
         pending = bs.pending_users(db)
         renewals = bs.list_pending_renewals(db)
         topups = bs.list_pending_topups(db)
+        paid = pf.list_pending_orders(db)
         self._show(chat_id, message_id, admin_panel_text(len(pending)),
-                   markup=admin_panel_markup(len(pending), len(renewals), len(topups)))
+                   markup=admin_panel_markup(len(pending), len(renewals), len(topups),
+                                             len(paid)))
 
     def _show_requests(self, db, chat_id, message_id, admin_tg_id, page):
         from . import bot_store as bs
@@ -2689,20 +3133,25 @@ class Bot:
         self._show(chat_id, message_id, "\n".join(lines), markup=trial_markup())
 
     def _show_dashboard(self, db, chat_id, message_id, user):
+        from . import paid_flow as pf
+        sub = pf.get_subscription(db, user["tg_id"])
+        if sub:
+            self._show_paid_create_entry(db, chat_id, message_id, user, sub)
+            return
         if self._on_trial_plan(db, user):
             self._show_trial_home(db, chat_id, message_id, user)
             return
         self._save_state(db, chat_id, None)
         self._show(chat_id, message_id, dashboard_text(user), markup=dashboard_markup())
 
-    def _wiz_step(self, protocol, answers, trial=False):
+    def _wiz_step(self, protocol, answers, trial=False, paid=False):
         if not answers.get("username"):
             return "username"
         if protocol == "ssh" and not answers.get("password"):
             return "password"
         if trial:
             return "review"
-        if not answers.get("days"):
+        if not paid and not answers.get("days"):
             return "expiry"
         if "quota_gb" not in answers:
             return "data"
@@ -2712,12 +3161,14 @@ class Bot:
 
     def _show_wiz(self, db, chat_id, message_id, user, st):
         from . import bot_store as bs
+        from . import paid_flow as pf
         protocol = st.get("protocol") or "ssh"
         answers = st.get("answers") or {}
         trial = bool(st.get("trial"))
+        paid_mode = bool(st.get("paid"))
         plan = _plan_for(db, user)
         first = (user.get("first_name") if user else "") or "there"
-        step = self._wiz_step(protocol, answers, trial=trial)
+        step = self._wiz_step(protocol, answers, trial=trial, paid=paid_mode)
         st["step"] = step
         self._save_state(db, chat_id, st)
         if step == "username":
@@ -2730,6 +3181,23 @@ class Bot:
             text = wiz_data_text(protocol)
         elif step == "devices":
             text = wiz_devices_text()
+        elif paid_mode:
+            tz_name = self._user_tz_name(db, user)
+            sub = pf.get_subscription_by_id(db, st.get("sub_id")) or \
+                pf.get_subscription(db, user["tg_id"])
+            plan_row = (pf.plan((sub or {}).get("plan_key")) or {}).get("label") or ""
+            now_dt = datetime.now(timezone.utc)
+            if sub and sub.get("expires_at"):
+                ends_at = sub["expires_at"]
+            elif sub:
+                days_pending = int(sub.get("days_pending") or sub.get("days") or 0)
+                ends_at = (now_dt + timedelta(days=days_pending)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            else:
+                ends_at = ""
+            days_txt = _fmt_days(pf.days_left(sub, now_dt) if sub else 0)
+            expires_txt = (_fmt_local_datetime(ends_at, tz_name) + f" ({tz_name})") if ends_at else ""
+            text = paid_wiz_review_text(protocol, answers, plan_row, days_txt,
+                                        expires_txt, first)
         elif trial:
             tz_name = self._user_tz_name(db, user)
             tst = bs.trial_state(db, user["tg_id"])
@@ -2886,11 +3354,16 @@ class Bot:
 
     def _start_create(self, db, chat_id, message_id, user, is_owner, protocol):
         from . import bot_store as bs
+        from . import paid_flow as pf
         if protocol not in PROTOCOLS:
             self._show_dashboard(db, chat_id, message_id, user)
             return
         if not self._can_create(user, is_owner):
             self._route_home(db, chat_id, message_id, user, is_owner)
+            return
+        sub = pf.get_subscription(db, user["tg_id"])
+        if sub:
+            self._start_paid_create(db, chat_id, message_id, user, protocol, sub)
             return
         if self._on_trial_plan(db, user):
             from . import bot_store as bs
@@ -2929,6 +3402,8 @@ class Bot:
         protocol = st.get("protocol") or "ssh"
         trial = bool(st.get("trial"))
         step = self._wiz_step(protocol, st.get("answers") or {}, trial=trial)
+        if st.get("step"):
+            step = st.get("step")
         markup = trial_wiz_markup(protocol, step) if trial else wiz_markup(protocol, step)
         self._show(
             chat_id, message_id,
@@ -2948,7 +3423,8 @@ class Bot:
         protocol = st.get("protocol") or "ssh"
         answers = st.get("answers") or {}
         trial = bool(st.get("trial"))
-        step = self._wiz_step(protocol, answers, trial=trial)
+        paid_mode = bool(st.get("paid"))
+        step = self._wiz_step(protocol, answers, trial=trial, paid=paid_mode)
         if step == "username":
             clean, err = validate_field(protocol, "username", text)
             if err:
@@ -3032,6 +3508,7 @@ class Bot:
         protocol = st.get("protocol") or "ssh"
         answers = st.get("answers") or {}
         trial = bool(st.get("trial"))
+        paid_mode = bool(st.get("paid"))
         plan = _plan_for(db, user)
         if data == "cx":
             self._save_state(db, chat_id, None)
@@ -3040,7 +3517,7 @@ class Bot:
                        markup=inline([[_btn("✨ Dashboard", "db"), _btn("🏠 Main Menu", "m:main")]]))
             return
         if data == "cb":
-            step = self._wiz_step(protocol, answers, trial=trial)
+            step = self._wiz_step(protocol, answers, trial=trial, paid=paid_mode)
             if step == "username":
                 if trial:
                     self._save_state(db, chat_id, None)
@@ -3057,6 +3534,25 @@ class Bot:
                 else:
                     answers.pop("username", None)
                     answers.pop("password", None)
+                st["answers"] = answers
+                self._show_wiz(db, chat_id, message_id, user, st)
+                return
+            if paid_mode:
+                # Paid wizard: username -> [password] -> data -> [devices] -> review
+                if step == "review":
+                    if protocol == "ssh":
+                        answers.pop("device_limit", None)
+                    else:
+                        answers.pop("quota_gb", None)
+                elif step == "devices":
+                    answers.pop("quota_gb", None)
+                elif step == "data":
+                    if protocol == "ssh":
+                        answers.pop("password", None)
+                    else:
+                        answers.pop("username", None)
+                elif step == "password":
+                    answers.pop("username", None)
                 st["answers"] = answers
                 self._show_wiz(db, chat_id, message_id, user, st)
                 return
@@ -3080,7 +3576,7 @@ class Bot:
             self._show_wiz(db, chat_id, message_id, user, st)
             return
         if data == "ca":
-            if self._wiz_step(protocol, answers, trial=trial) != "password":
+            if self._wiz_step(protocol, answers, trial=trial, paid=paid_mode) != "password":
                 self._show_wiz(db, chat_id, message_id, user, st)
                 return
             from . import ssh_accounts as sshmod
@@ -3089,7 +3585,7 @@ class Bot:
             self._show_wiz(db, chat_id, message_id, user, st)
             return
         if data.startswith("ce:"):
-            if self._wiz_step(protocol, answers, trial=trial) != "expiry":
+            if self._wiz_step(protocol, answers, trial=trial, paid=paid_mode) != "expiry":
                 self._show_wiz(db, chat_id, message_id, user, st)
                 return
             try:
@@ -3106,7 +3602,7 @@ class Bot:
             self._show_wiz(db, chat_id, message_id, user, st)
             return
         if data.startswith("cq:"):
-            if self._wiz_step(protocol, answers, trial=trial) != "data":
+            if self._wiz_step(protocol, answers, trial=trial, paid=paid_mode) != "data":
                 self._show_wiz(db, chat_id, message_id, user, st)
                 return
             raw = data.split(":", 1)[1]
@@ -3118,7 +3614,7 @@ class Bot:
             self._show_wiz(db, chat_id, message_id, user, st)
             return
         if data.startswith("cd:"):
-            if self._wiz_step(protocol, answers, trial=trial) != "devices":
+            if self._wiz_step(protocol, answers, trial=trial, paid=paid_mode) != "devices":
                 self._show_wiz(db, chat_id, message_id, user, st)
                 return
             raw = data.split(":", 1)[1]
@@ -3138,10 +3634,720 @@ class Bot:
         if data == "cc":
             if trial:
                 self._create_trial_now(db, chat_id, message_id, user, st)
+            elif paid_mode:
+                self._create_paid_now(db, chat_id, message_id, user, st)
             else:
                 self._create_now(db, chat_id, message_id, user, st)
             return
         self._show_wiz(db, chat_id, message_id, user, st)
+
+    # -- paid subscription flow: plans, order, payment, terms --------------
+    def _show_paid_plans(self, db, chat_id, message_id, user, is_owner=False):
+        if not (is_owner or self._can_create(user, is_owner)):
+            self._route_home(db, chat_id, message_id, user, is_owner)
+            return
+        self._save_state(db, chat_id, None)
+        self._show(chat_id, message_id, paid_plans_text(), markup=paid_plans_markup())
+
+    def _parse_order_token(self, token):
+        from . import paid_flow as pf
+        parts = str(token or "").split(":")
+        p = pf.plan(parts[0]) if parts else None
+        if not p:
+            return None
+        access = parts[1] if len(parts) > 1 else ""
+        proto = (parts[2] if len(parts) > 2 else "").lower()
+        if p["group"] == "starter":
+            if access == "ssh":
+                proto = ""
+            elif access == "xray":
+                if proto not in pf.XRAY_PROTOCOLS:
+                    return None
+            else:
+                return None
+        else:
+            access = "full"
+            if proto not in pf.XRAY_PROTOCOLS:
+                return None
+        norm = f"{p['key']}:{access}" + (f":{proto}" if proto else "")
+        return {"plan": p, "access": access, "xray_proto": proto, "token": norm}
+
+    def _show_paid_summary(self, chat_id, message_id, user, token):
+        parsed = self._parse_order_token(token)
+        if not parsed:
+            self._show(chat_id, message_id, paid_plans_text(), markup=paid_plans_markup())
+            return
+        first = (user.get("first_name") if user else "") or "there"
+        self._show(chat_id, message_id,
+                   paid_order_text(first, parsed["plan"], parsed["access"],
+                                   parsed["xray_proto"], parsed["token"]),
+                   markup=paid_order_markup(parsed["token"]))
+
+    def _show_pay_prompt(self, db, chat_id, message_id, user, token):
+        parsed = self._parse_order_token(token)
+        if not parsed:
+            self._save_state(db, chat_id, None)
+            self._show(chat_id, message_id, paid_plans_text(), markup=paid_plans_markup())
+            return
+        self._save_state(db, chat_id, {"flow": "pay_msg", "order": parsed["token"]})
+        self._show(chat_id, message_id, paid_msg_prompt_text(),
+                   markup=paid_msg_prompt_markup(parsed["token"]))
+
+    def _show_pay_text(self, chat_id, message_id, token):
+        parsed = self._parse_order_token(token)
+        if not parsed:
+            self._show(chat_id, message_id, paid_plans_text(), markup=paid_plans_markup())
+            return False
+        self._show(chat_id, message_id, paid_pay_text(parsed["plan"]),
+                   markup=paid_pay_markup(parsed["token"]))
+        return True
+
+    def _handle_paid_callback(self, db, chat_id, message_id, user, is_owner, data):
+        from . import paid_flow as pf
+        from . import bot_store as bs
+        if not (is_owner or self._can_create(user, is_owner)):
+            self._route_home(db, chat_id, message_id, user, is_owner)
+            return
+        first = (user.get("first_name") if user else "") or "there"
+        tg = int(user["tg_id"])
+        parts = str(data).split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        if not action:
+            self._show_paid_plans(db, chat_id, message_id, user, is_owner)
+            return
+        if action == "p":
+            p = pf.plan(parts[2] if len(parts) > 2 else "")
+            if not p:
+                self._show_paid_plans(db, chat_id, message_id, user, is_owner)
+                return
+            self._save_state(db, chat_id, None)
+            if p["group"] == "starter":
+                self._show(chat_id, message_id, paid_type_text(first, p),
+                           markup=paid_type_markup(p["key"]))
+            else:
+                self._show(chat_id, message_id, paid_xray_pick_text(first, p, starter=False),
+                           markup=paid_xray_pick_markup(p["key"], starter=False))
+            return
+        if action == "s":
+            key = parts[2] if len(parts) > 2 else ""
+            self._show_paid_summary(chat_id, message_id, user, f"{key}:ssh")
+            return
+        if action == "x":
+            p = pf.plan(parts[2] if len(parts) > 2 else "")
+            if not p or p["group"] != "starter":
+                self._show_paid_plans(db, chat_id, message_id, user, is_owner)
+                return
+            self._show(chat_id, message_id, paid_xray_pick_text(first, p, starter=True),
+                       markup=paid_xray_pick_markup(p["key"], starter=True))
+            return
+        if action == "xv":
+            proto = (parts[2] if len(parts) > 2 else "").lower()
+            key = parts[3] if len(parts) > 3 else ""
+            p = pf.plan(key)
+            if not p or proto not in pf.XRAY_PROTOCOLS:
+                self._show_paid_plans(db, chat_id, message_id, user, is_owner)
+                return
+            access = "xray" if p["group"] == "starter" else "full"
+            self._save_state(db, chat_id, None)
+            self._show_paid_summary(chat_id, message_id, user, f"{key}:{access}:{proto}")
+            return
+        if action == "o":
+            self._show_paid_summary(chat_id, message_id, user, ":".join(parts[2:]))
+            return
+        if action == "go":
+            parsed = self._parse_order_token(":".join(parts[2:]))
+            if not parsed:
+                self._show_paid_plans(db, chat_id, message_id, user, is_owner)
+                return
+            self._save_state(db, chat_id, {"flow": "pay_msg", "order": parsed["token"],
+                                           "step": "pay"})
+            self._show(chat_id, message_id, paid_pay_text(parsed["plan"]),
+                       markup=paid_pay_markup(parsed["token"]))
+            return
+        if action == "paid":
+            parsed = self._parse_order_token(":".join(parts[2:]))
+            if not parsed:
+                self._show_paid_plans(db, chat_id, message_id, user, is_owner)
+                return
+            self._show_pay_prompt(db, chat_id, message_id, user, parsed["token"])
+            return
+        if action == "edit":
+            st = self._load_state(db, chat_id) or {}
+            parsed = self._parse_order_token(st.get("order") or "")
+            if not parsed:
+                self._show_paid_plans(db, chat_id, message_id, user, is_owner)
+                return
+            self._show_pay_prompt(db, chat_id, message_id, user, parsed["token"])
+            return
+        if action == "sub":
+            self._submit_pay_review(db, chat_id, message_id, user)
+            return
+        if action == "c":
+            existing = pf.pending_order(db, tg)
+            if existing:
+                pf.cancel_order(db, tg, existing["id"])
+                bs.log_activity(db, f"tg:{tg}", "bot.paid_cancel", str(existing["id"]))
+            self._save_state(db, chat_id, None)
+            self._show(chat_id, message_id, paid_cancelled_text(), markup=paid_cancelled_markup())
+            return
+        if action == "again":
+            pending = pf.pending_order(db, tg)
+            if pending:
+                self._save_state(db, chat_id, None)
+                self._show(chat_id, message_id, paid_received_text(),
+                           markup=paid_received_markup(pending["id"]))
+                return
+            last = pf.latest_order(db, tg)
+            if last and last.get("status") in ("rejected", "cancelled"):
+                token = f"{last['plan_key']}:{last['access']}" + (
+                    f":{last['xray_proto']}" if last.get("xray_proto") else "")
+                parsed = self._parse_order_token(token)
+                if parsed:
+                    self._show_pay_prompt(db, chat_id, message_id, user, parsed["token"])
+                    return
+            self._show_paid_plans(db, chat_id, message_id, user, is_owner)
+            return
+        if action in ("r", "w") and len(parts) > 2:
+            order = pf.get_order(db, parts[2])
+            if not order or int(order["tg_id"]) != tg:
+                self._show_paid_plans(db, chat_id, message_id, user, is_owner)
+                return
+            if action == "r":
+                self._show(chat_id, message_id, paid_received_text(),
+                           markup=paid_received_markup(order["id"]))
+            else:
+                self._show(chat_id, message_id, paid_couldnt_confirm_text(),
+                           markup=paid_couldnt_confirm_markup(order["id"]))
+            return
+        self._show_paid_plans(db, chat_id, message_id, user, is_owner)
+
+    def _handle_pay_text(self, db, chat_id, message_id, user, st, text):
+        is_owner = self._is_owner(user["tg_id"])
+        if not (is_owner or self._can_create(user, is_owner)):
+            self._save_state(db, chat_id, None)
+            self._route_home(db, chat_id, message_id, user, is_owner)
+            return
+        parsed = self._parse_order_token(st.get("order") or "")
+        if not parsed:
+            self._save_state(db, chat_id, None)
+            self._show(chat_id, message_id, paid_plans_text(), markup=paid_plans_markup())
+            return
+        message = str(text or "").strip()[:1500]
+        if not message:
+            self._show_pay_prompt(db, chat_id, message_id, user, parsed["token"])
+            return
+        self._save_state(db, chat_id, {"flow": "pay_review", "order": parsed["token"],
+                                       "message": message})
+        self._show(chat_id, message_id, paid_msg_review_text(message),
+                   markup=paid_msg_review_markup())
+
+    def _submit_pay_review(self, db, chat_id, message_id, user):
+        from . import paid_flow as pf
+        from . import bot_store as bs
+        tg = int(user["tg_id"])
+        st = self._load_state(db, chat_id) or {}
+        if st.get("flow") != "pay_review":
+            # A double tap (or a tap after a restart) never submits twice.
+            pending = pf.pending_order(db, tg)
+            if pending:
+                self._show(chat_id, message_id, paid_received_text(),
+                           markup=paid_received_markup(pending["id"]))
+            else:
+                self._show(chat_id, message_id, paid_plans_text(),
+                           markup=paid_plans_markup())
+            return
+        parsed = self._parse_order_token(st.get("order") or "")
+        message = str(st.get("message") or "").strip()
+        if not parsed or not message:
+            self._save_state(db, chat_id, None)
+            self._show(chat_id, message_id, paid_plans_text(), markup=paid_plans_markup())
+            return
+        order, created, error = pf.submit_order(
+            db, tg, parsed["plan"]["key"], parsed["access"], parsed["xray_proto"], message)
+        if error == "code_used":
+            self._show(chat_id, message_id,
+                       paid_msg_review_text(
+                           message,
+                           error="⚠️ This transaction code was already used. "
+                                 "Please send a different code or message."),
+                       markup=paid_msg_review_markup())
+            return
+        if not order:
+            self._save_state(db, chat_id, None)
+            self._show(chat_id, message_id, paid_plans_text(), markup=paid_plans_markup())
+            return
+        self._save_state(db, chat_id, None)
+        # Payment messages stay in the database only; the log has no message.
+        bs.log_activity(db, f"tg:{tg}", "bot.paid_order", str(order["id"]),
+                        f"plan={order['plan_key']} amount={order['amount']}")
+        if created:
+            self._notify_admin_paid_order(db, order)
+        self._show(chat_id, message_id, paid_received_text(),
+                   markup=paid_received_markup(order["id"]))
+
+    def _notify_admin_paid_order(self, db, order):
+        from . import bot_store as bs
+        target = bs.get_user(db, order["tg_id"]) or {}
+        try:
+            self._send(int(self.admin_id), admin_paid_card_text(order, target),
+                       markup=admin_paid_card_markup(order))
+        except Exception:
+            pass
+        try:
+            bs.notify(db, int(self.admin_id), f"paid_order:{order['id']}",
+                      f"New payment request from {target.get('first_name') or 'User'} "
+                      f"(Ksh {int(order['amount'])})")
+        except Exception:
+            pass
+
+    def _notify_paid_not_confirmed(self, db, order, target):
+        from . import bot_store as bs
+        try:
+            self._send(target["tg_id"], paid_couldnt_confirm_text(),
+                       markup=paid_couldnt_confirm_markup(order["id"]))
+        except Exception:
+            pass
+        try:
+            bs.notify(db, target["tg_id"], f"paid_not_confirmed:{order['id']}",
+                      "We couldn't confirm your payment yet. Please check your M-Pesa "
+                      "message or contact the admin.")
+        except Exception:
+            pass
+
+    def _handle_terms_callback(self, db, chat_id, message_id, user, is_owner, data):
+        from . import paid_flow as pf
+        from . import bot_store as bs
+        if not self._can_create(user, is_owner):
+            self._route_home(db, chat_id, message_id, user, is_owner)
+            return
+        parts = str(data).split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        try:
+            sub_id = int(parts[2])
+        except (ValueError, IndexError):
+            sub_id = 0
+        sub = pf.get_subscription_by_id(db, sub_id)
+        if not sub or int(sub["tg_id"]) != int(user["tg_id"]):
+            self._route_home(db, chat_id, message_id, user, is_owner)
+            return
+        first = (user.get("first_name") if user else "") or "there"
+        if action == "c":
+            if int(sub.get("terms_accepted") or 0):
+                self._show(chat_id, message_id, paid_ready_text(first, sub),
+                           markup=paid_ready_markup())
+            else:
+                self._show(chat_id, message_id, paid_terms_text(),
+                           markup=paid_terms_markup(sub_id))
+            return
+        if action == "y":
+            sub = pf.set_terms_accepted(db, sub_id, True)
+            bs.log_activity(db, f"tg:{user['tg_id']}", "bot.terms_accepted", str(sub_id))
+            self._show(chat_id, message_id, paid_ready_text(first, sub),
+                       markup=paid_ready_markup())
+            return
+        if action == "n":
+            self._show(chat_id, message_id, paid_declined_text(),
+                       markup=paid_declined_markup(sub_id))
+            return
+        self._route_home(db, chat_id, message_id, user, is_owner)
+
+    def _start_support_chat(self, db, chat_id, message_id, user):
+        first = (user.get("first_name") if user else "") or "there"
+        self._save_state(db, chat_id, {"flow": "support"})
+        self._show(chat_id, message_id,
+                   "<b>💬 Chat with the admin</b>\n\n"
+                   f"Hi {esc(first)}! Type your message below and it goes straight to "
+                   "DEIZZEN. The reply comes back here 💬",
+                   markup=inline([[_btn("❌ Cancel", "spx"), _btn("🏠 Main Menu", "m:main")]]))
+
+    def _handle_contact_callback(self, db, chat_id, message_id, user, data):
+        from . import paid_flow as pf
+        raw = str(data)[3:] if str(data).startswith("ct:") else ""
+        if raw.startswith("chat:"):
+            self._start_support_chat(db, chat_id, message_id, user)
+            return
+        if raw.startswith("b:"):
+            rest = raw[2:]
+            _flag, _sep, token = rest.partition(":")
+            self._contact_back(db, chat_id, message_id, user, token or "main")
+            return
+        post = raw.startswith("1:")
+        token = raw[2:] if len(raw) > 2 and raw[1:2] == ":" else "main"
+        self._show(chat_id, message_id, contact_text(post=post),
+                   markup=contact_markup(post, token))
+
+    def _contact_back(self, db, chat_id, message_id, user, token):
+        from . import paid_flow as pf
+        is_owner = self._is_owner(user["tg_id"])
+        tg = int(user["tg_id"])
+        token = str(token or "main")
+        if token == "main":
+            self._show(chat_id, message_id, main_text(user, is_owner),
+                       markup=main_markup(is_owner))
+            return
+        if token == "plans":
+            self._show_paid_plans(db, chat_id, message_id, user, is_owner)
+            return
+        if token == "order":
+            st = self._load_state(db, chat_id) or {}
+            parsed = self._parse_order_token(st.get("order") or "")
+            if not parsed:
+                last = pf.latest_order(db, tg)
+                if last:
+                    parsed = self._parse_order_token(
+                        f"{last['plan_key']}:{last['access']}" + (
+                            f":{last['xray_proto']}" if last.get("xray_proto") else ""))
+            if parsed:
+                self._show_paid_summary(chat_id, message_id, user, parsed["token"])
+            else:
+                self._show_paid_plans(db, chat_id, message_id, user, is_owner)
+            return
+        if token.startswith("terms:"):
+            self._handle_terms_callback(db, chat_id, message_id, user, is_owner,
+                                        "ag:c:" + token.split(":", 1)[1])
+            return
+        if token.startswith("received:"):
+            order = pf.get_order(db, token.split(":", 1)[1])
+            if order and int(order["tg_id"]) == tg:
+                self._show(chat_id, message_id, paid_received_text(),
+                           markup=paid_received_markup(order["id"]))
+            else:
+                self._show_paid_plans(db, chat_id, message_id, user, is_owner)
+            return
+        if token.startswith("wait:"):
+            order = pf.get_order(db, token.split(":", 1)[1])
+            if order and int(order["tg_id"]) == tg:
+                self._show(chat_id, message_id, paid_couldnt_confirm_text(),
+                           markup=paid_couldnt_confirm_markup(order["id"]))
+            else:
+                self._show_paid_plans(db, chat_id, message_id, user, is_owner)
+            return
+        if token.startswith("pay:"):
+            parsed = self._parse_order_token(token.split(":", 1)[1])
+            if parsed:
+                self._save_state(db, chat_id, {"flow": "pay_msg", "order": parsed["token"],
+                                               "step": "pay"})
+                self._show(chat_id, message_id, paid_pay_text(parsed["plan"]),
+                           markup=paid_pay_markup(parsed["token"]))
+            else:
+                self._show_paid_plans(db, chat_id, message_id, user, is_owner)
+            return
+        if token.startswith("msg:"):
+            parsed = self._parse_order_token(token.split(":", 1)[1])
+            if parsed:
+                self._show_pay_prompt(db, chat_id, message_id, user, parsed["token"])
+            else:
+                self._show_paid_plans(db, chat_id, message_id, user, is_owner)
+            return
+        self._show_paid_plans(db, chat_id, message_id, user, is_owner)
+
+    # -- paid create (after approval and terms) ----------------------------
+    def _show_paid_create_entry(self, db, chat_id, message_id, user, sub):
+        from . import paid_flow as pf
+        first = (user.get("first_name") if user else "") or "there"
+        if not pf.subscription_is_current(sub):
+            self._save_state(db, chat_id, None)
+            self._show(chat_id, message_id, paid_expired_text(first),
+                       markup=inline([[_btn("💳 View Plans", "py"), _btn("🏠 Menu", "m:main")]]))
+            return
+        allowed = pf.available_protocols(db, sub)
+        if not allowed:
+            self._save_state(db, chat_id, None)
+            self._show(chat_id, message_id, paid_limit_text(first, sub),
+                       markup=paid_limit_markup())
+            return
+        if len(allowed) == 1:
+            self._start_paid_create(db, chat_id, message_id, user, allowed[0], sub)
+            return
+        self._save_state(db, chat_id, None)
+        self._show(chat_id, message_id, paid_picker_text(first),
+                   markup=paid_picker_markup(allowed))
+
+    def _start_paid_create(self, db, chat_id, message_id, user, protocol, sub):
+        from . import bot_store as bs
+        from . import paid_flow as pf
+        first = (user.get("first_name") if user else "") or "there"
+        if not pf.subscription_is_current(sub):
+            self._save_state(db, chat_id, None)
+            self._show(chat_id, message_id, paid_expired_text(first),
+                       markup=inline([[_btn("💳 View Plans", "py"), _btn("🏠 Menu", "m:main")]]))
+            return
+        allowed = pf.available_protocols(db, sub)
+        if protocol not in allowed:
+            self._save_state(db, chat_id, None)
+            if not allowed:
+                self._show(chat_id, message_id, paid_limit_text(first, sub),
+                           markup=paid_limit_markup())
+            else:
+                names = ", ".join(PROTO_TITLE.get(p, p.upper()) for p in allowed)
+                self._show(chat_id, message_id,
+                           "<b>📂 Account not in your plan</b>\n\n"
+                           f"Your plan allows: {esc(names)}.\n"
+                           f"Pick one of those, {esc(first)} 😊",
+                           markup=paid_picker_markup(allowed))
+            return
+        if bs.maintenance_on(db) and not self._is_owner(user["tg_id"]):
+            self._show(chat_id, message_id,
+                       "🛠️ We're doing a little maintenance right now.\n\n"
+                       "New accounts are paused for a short while 😴 Please try again soon — "
+                       "existing connections keep working fine 🌍",
+                       markup=inline([[_btn("✨ Dashboard", "db"), _btn("🏠 Main Menu", "m:main")]]))
+            return
+        st = {"flow": "create", "protocol": protocol, "answers": {}, "step": "username",
+              "paid": True, "sub_id": int(sub["id"])}
+        self._show_wiz(db, chat_id, message_id, user, st)
+
+    def _create_paid_now(self, db, chat_id, message_id, user, st):
+        from . import bot_store as bs
+        from . import paid_flow as pf
+        from . import account_limits as al
+        protocol = st.get("protocol") or "ssh"
+        answers = dict(st.get("answers") or {})
+        if self._wiz_step(protocol, answers, paid=True) != "review":
+            self._show_wiz(db, chat_id, message_id, user, st)
+            return
+        # Consume the wizard FIRST so a double tap cannot create twice.
+        self._save_state(db, chat_id, {"flow": "creating", "protocol": protocol})
+        first = (user.get("first_name") if user else "") or "there"
+        tg = int(user["tg_id"])
+        sub = pf.get_subscription_by_id(db, st.get("sub_id")) or pf.get_subscription(db, tg)
+        if (not sub or not pf.subscription_is_current(sub)
+                or not pf.can_create_protocol(db, sub, protocol)):
+            self._save_state(db, chat_id, None)
+            self._show_dashboard(db, chat_id, message_id, user)
+            return
+        self._typing(chat_id)
+        self._show(chat_id, message_id, creating_text(first))
+        now = datetime.now(timezone.utc)
+        target = pf.expiry_for_new_account(db, sub["id"], now)
+        if not target:
+            self._save_state(db, chat_id, None)
+            self._show(chat_id, message_id, paid_expired_text(first),
+                       markup=inline([[_btn("💳 View Plans", "py"), _btn("🏠 Menu", "m:main")]]))
+            return
+        if username_taken(db, protocol, answers.get("username") or ""):
+            self._save_state(db, chat_id, None)
+            self._show(chat_id, message_id,
+                       f"<b>💙 Oops — let's try that again</b>\n\n"
+                       f"Ah, that username is already taken, {esc(first)} 🙈 Please pick "
+                       "another one — for example: ali_2026 😊",
+                       markup=inline([[_btn("⬅️ Back", "db"), _btn("🏠 Main Menu", "m:main")]]))
+            return
+        try:
+            target_dt = datetime.strptime(target, "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=timezone.utc)
+            days_needed = max(1, int((target_dt - now).total_seconds() + 86399) // 86400)
+        except ValueError:
+            days_needed = int(sub.get("days") or 1)
+        plan = _plan_for(db, user) or {}
+        fields = {
+            "username": answers.get("username"),
+            "days": days_needed,
+            "password": answers.get("password"),
+            "device_limit": (answers.get("device_limit") or 0) if protocol == "ssh" else 0,
+            "quota_gb": answers.get("quota_gb") if answers.get("quota_gb") is not None else 0,
+            "speed_mbps": ((plan.get("speed_mbps") or 0) if protocol == "ssh" else 0),
+            "notes": "paid subscription via Telegram bot",
+        }
+        try:
+            receipt, account_id = create_account(protocol, fields, db=db, tg_id=tg)
+            if account_id is None:
+                raise RuntimeError("account was not created")
+            # Full Access: both accounts end on the same date.
+            db.conn.execute("UPDATE accounts SET expires_at=?, status='active' WHERE id=?",
+                            (target, account_id))
+            db.conn.execute("UPDATE protocol_credentials SET active=1 WHERE account_id=?",
+                            (account_id,))
+            db.conn.commit()
+            if protocol == "ssh":
+                try:
+                    linux = al._linux_username(db, answers.get("username")) or answers.get("username")
+                    al._run(["chage", "-E", target[:10], linux])
+                    al._run(["usermod", "-U", linux])
+                except Exception:
+                    pass
+            pf.link_account(db, account_id, sub["id"], tg, protocol, now)
+        except Exception as exc:
+            self._save_state(db, chat_id, None)
+            self._show(chat_id, message_id,
+                       f"💙 Oops — {esc(str(exc))}\n\nNothing was created — please try again 🤝",
+                       markup=inline([[_btn("⬅️ Back", "db"), _btn("🏠 Main Menu", "m:main")]]))
+            return
+        self._save_state(db, chat_id, {"flow": "done", "protocol": protocol,
+                                       "receipt": receipt, "account_id": account_id})
+        bs.log_activity(db, f"tg:{tg}", f"bot.paid_create_{protocol}",
+                        answers.get("username") or "", f"sub={sub['id']}")
+        try:
+            bs.notify(db, tg, "account_ready",
+                      f"🎉 Your {PROTO_TITLE[protocol]} account "
+                      f"'{answers.get('username')}' is ready 🚀 Enjoy your connection 🌍")
+        except Exception:
+            pass
+        receipt_html = receipt_message(receipt)
+        row = self._admin_account_row(db, account_id)
+        if row:
+            try:
+                receipt_html = self._receipt_for_account(
+                    db, row, as_html=True, tz_name=self._user_tz_name(db, user))
+            except Exception:
+                receipt_html = receipt_message(receipt)
+        self._show(chat_id, message_id,
+                   f"{success_text(first)}\n\n{receipt_html}",
+                   markup=done_markup(protocol))
+
+    # -- admin: paid requests ----------------------------------------------
+    def _show_admin_paid_list(self, db, chat_id, message_id):
+        from . import bot_store as bs
+        from . import paid_flow as pf
+        orders = pf.list_pending_orders(db)
+        users = {}
+        for o in orders:
+            tg = int(o["tg_id"])
+            if tg not in users:
+                users[tg] = bs.get_user(db, tg) or {}
+        self._show(chat_id, message_id, admin_paid_list_text(len(orders)),
+                   markup=admin_paid_list_markup(orders, users))
+
+    def _show_admin_paid_handled(self, db, chat_id, message_id, order=None):
+        self._show(chat_id, message_id,
+                   "<b>⌛ Request already handled</b>\n\n"
+                   "This payment request is no longer waiting 😊",
+                   markup=inline([[_btn("🛡️ Admin Panel", "ap"),
+                                  _btn("💰 Paid Requests", "pr:0")],
+                                 [_btn("🏠 Main Menu", "m:main")]]))
+
+    def _handle_admin_paid_callback(self, db, chat_id, message_id, user, data):
+        from . import bot_store as bs
+        from . import paid_flow as pf
+        if not self._is_owner(user["tg_id"]):
+            self._show(chat_id, message_id, "🔒 This area is for DEIZZEN only.",
+                       markup=error_markup())
+            return
+        parts = str(data).split(":")
+        action = parts[1] if len(parts) > 1 else ""
+        if not action or action == "0":
+            self._show_admin_paid_list(db, chat_id, message_id)
+            return
+        try:
+            oid = int(parts[2])
+        except (ValueError, IndexError):
+            oid = 0
+        order = pf.get_order(db, oid)
+        if not order:
+            self._show_admin_paid_list(db, chat_id, message_id)
+            return
+        target = bs.get_user(db, order["tg_id"]) or {
+            "tg_id": order["tg_id"], "first_name": "User", "username": ""}
+        name = target.get("first_name") or "the user"
+        if action == "v":
+            note = None
+            if order["status"] != "pending":
+                note = f"⌛ Status: {esc(order['status'])}"
+            self._show(chat_id, message_id, admin_paid_card_text(order, target, note=note),
+                       markup=admin_paid_card_markup(order))
+            return
+        if action == "g":
+            if order["status"] != "pending":
+                self._show_admin_paid_handled(db, chat_id, message_id, order)
+                return
+            self._show(chat_id, message_id, admin_paid_grant_text(order, target),
+                       markup=admin_paid_grant_markup(order))
+            return
+        if action == "y":
+            if order["status"] != "pending":
+                self._show_admin_paid_handled(db, chat_id, message_id, order)
+                return
+            self._show(chat_id, message_id, admin_paid_confirm_text(order, target),
+                       markup=admin_paid_confirm_markup(order))
+            return
+        if action == "n":
+            if order["status"] != "pending":
+                self._show_admin_paid_handled(db, chat_id, message_id, order)
+                return
+            self._notify_paid_not_confirmed(db, order, target)
+            self._show(chat_id, message_id,
+                       admin_paid_card_text(order, target,
+                                            note="⏳ Not yet — the request is still pending."),
+                       markup=admin_paid_card_markup(order))
+            return
+        if action == "r":
+            res = pf.reject_order(db, oid)
+            if not res:
+                self._show_admin_paid_handled(db, chat_id, message_id, order)
+                return
+            self._notify_paid_not_confirmed(db, res, target)
+            bs.log_activity(db, f"tg:{user['tg_id']}", "bot.paid_reject", str(oid))
+            self._show(chat_id, message_id,
+                       f"<b>⛔ Rejected</b>\n\n{esc(name)}'s payment request was closed.",
+                       markup=inline([[_btn("🛡️ Admin Panel", "ap"),
+                                      _btn("🏠 Main Menu", "m:main")]]))
+            return
+        if action == "c":
+            res = pf.grant_order(db, oid)
+            if not res:
+                self._show_admin_paid_handled(db, chat_id, message_id, order)
+                return
+            sub = res["subscription"]
+            inc = pf.includes(order.get("access"), order.get("xray_proto"))
+            try:
+                self._send(target["tg_id"],
+                           paid_congrats_text(name, order["plan_label"],
+                                              order["days"], inc),
+                           markup=paid_congrats_markup(sub["id"]))
+            except Exception:
+                pass
+            try:
+                bs.notify(db, target["tg_id"], f"paid_granted:{order['id']}",
+                          f"🎉 Your {order['plan_label']} plan is active. "
+                          "Tap Continue to start.")
+            except Exception:
+                pass
+            bs.log_activity(db, f"tg:{user['tg_id']}", "bot.paid_grant", str(oid),
+                            f"plan={order['plan_key']} days={order['days']}")
+            self._show(chat_id, message_id,
+                       f"<b>✅ Confirmed</b>\n\n{esc(name)} now has "
+                       f"{esc(order['plan_label'])} ({int(order['days'])} days) of {esc(inc)}.",
+                       markup=inline([[_btn("🛡️ Admin Panel", "ap"),
+                                      _btn("🏠 Main Menu", "m:main")]]))
+            return
+        if action == "rpl":
+            self._save_state(db, chat_id, {"flow": "paid_reply", "order_id": oid})
+            self._show(chat_id, message_id, admin_paid_reply_prompt_text(target),
+                       markup=inline([[_btn("⬅️ Back", f"pr:v:{oid}"),
+                                      _btn("🏠 Main Menu", "m:main")]]))
+            return
+        self._show_admin_paid_list(db, chat_id, message_id)
+
+    def _handle_paid_reply_text(self, db, chat_id, message_id, user, st, text):
+        from . import bot_store as bs
+        from . import paid_flow as pf
+        if not self._is_owner(user["tg_id"]):
+            self._save_state(db, chat_id, None)
+            self._route_home(db, chat_id, message_id, user, False)
+            return
+        self._save_state(db, chat_id, None)
+        order = pf.get_order(db, st.get("order_id"))
+        if not order:
+            self._show_admin_panel(db, chat_id, message_id)
+            return
+        target = bs.get_user(db, order["tg_id"]) or {
+            "tg_id": order["tg_id"], "first_name": "User", "username": ""}
+        delivered = True
+        try:
+            self._send(target["tg_id"],
+                       f"<b>💬 Message from DEIZZEN</b>\n\n{esc(text)}")
+        except Exception:
+            delivered = False
+        try:
+            bs.notify(db, target["tg_id"], f"paid_reply:{order['id']}",
+                      f"💬 DEIZZEN replied about your payment: {text}")
+        except Exception:
+            pass
+        bs.log_activity(db, f"tg:{user['tg_id']}", "bot.paid_reply", str(order["id"]))
+        note = ("✅ Reply sent — the request is still pending."
+                if delivered else "⚠️ The user could not be messaged just now.")
+        self._show(chat_id, message_id, admin_paid_card_text(order, target, note=note),
+                   markup=admin_paid_card_markup(order))
 
     def _create_trial_now(self, db, chat_id, message_id, user, st):
         from . import bot_store as bs
@@ -3232,6 +4438,8 @@ class Bot:
                    f"⏳ Trial ends: <code>{esc(_fmt_local_datetime(ends_at, tz_name))}</code> "
                    f"({esc(tz_name)})",
                    markup=done_markup(protocol))
+        # The account details come first; then the trial-ready screen.
+        self._send(chat_id, trial_ready_text(first), markup=trial_ready_markup())
 
     def _linux_for_trial(self, db, account_id, fallback):
         try:
@@ -7359,6 +8567,7 @@ class Bot:
     def _tick_trials(self, db):
         """Send the 12h trial reminder once, end due trials and notify users."""
         from . import bot_store as bs
+        from . import paid_flow as pf
         from . import trial as trial_mod
         now = datetime.now(timezone.utc)
         now_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -7374,9 +8583,16 @@ class Bot:
                 continue
             if bs.has_notification(db, tg, "trial_12h"):
                 continue
+            # A user who already paid is on a plan now; plan reminders apply.
+            if pf.get_subscription(db, tg):
+                continue
             first = u.get("first_name") or "there"
+            tz_name = bs.get_user_timezone(db, tg) or self._tz_name()
+            expires_txt = (_fmt_local_datetime(u.get("trial_ends_at"), tz_name)
+                           + f" ({tz_name})")
             try:
-                self._send(tg, trial_12h_text(first), markup=trial_12h_markup())
+                self._send(tg, trial_12h_text(first, expires_txt),
+                           markup=trial_12h_markup())
             except Exception:
                 continue
             try:
@@ -7395,6 +8611,12 @@ class Bot:
         for u in pending:
             tg = int(u["tg_id"])
             first = u.get("first_name") or "there"
+            if pf.get_subscription(db, tg):
+                try:
+                    bs.mark_trial_end_notified(db, tg)
+                except Exception:
+                    pass
+                continue
             try:
                 self._send(tg, trial_ended_text(first), markup=trial_ended_markup())
             except Exception:
@@ -7404,12 +8626,61 @@ class Bot:
             except Exception:
                 pass
 
+    def _tick_paid_reminders(self, db):
+        """Send plan 12h and expiry notices once per expiry date."""
+        from . import bot_store as bs
+        from . import paid_flow as pf
+        now = datetime.now(timezone.utc)
+        for sub in pf.reminder_candidates(db, now=now):
+            tg = int(sub["tg_id"])
+            exp = sub.get("expires_at")
+            kind = pf.reminder_kind(sub, now=now)
+            if not kind or pf.reminder_sent(db, tg, kind, exp):
+                continue
+            user = bs.get_user(db, tg)
+            if not user or (user.get("status") or "") != "approved":
+                if kind == "expired":
+                    pf.mark_subscription_expired(db, sub["id"], now=now)
+                continue
+            prefs = alerts_prefs(db, tg)
+            if not prefs.get("expiry", True):
+                pf.mark_reminder(db, tg, kind, exp, now=now)
+                if kind == "expired":
+                    pf.mark_subscription_expired(db, sub["id"], now=now)
+                continue
+            first = user.get("first_name") or "there"
+            tz_name = bs.get_user_timezone(db, tg) or self._tz_name()
+            try:
+                if kind == "12h":
+                    expires_txt = (_fmt_local_datetime(exp, tz_name)
+                                   + f" ({tz_name})")
+                    self._send(tg, paid_12h_text(first, expires_txt),
+                               markup=paid_12h_markup())
+                else:
+                    self._send(tg, paid_expired_text(first), markup=paid_expired_markup())
+            except Exception:
+                continue
+            pf.mark_reminder(db, tg, kind, exp, now=now)
+            if kind == "expired":
+                pf.mark_subscription_expired(db, sub["id"], now=now)
+            try:
+                if kind == "12h":
+                    bs.notify(db, tg, f"paid_12h:{exp}",
+                              "Your plan ends in 12 hours. Tap Renew Now to stay connected.")
+                else:
+                    bs.notify(db, tg, f"paid_expired:{exp}",
+                              "Your plan has expired. Tap View Plans to renew.")
+            except Exception:
+                pass
+            bs.log_activity(db, f"tg:{tg}", "bot.paid_reminder", f"{kind}:{exp}")
+
     def _tick_reminders(self):
         """Send 3-day/1-day expiry and 80%/100% data alerts at most once."""
         from . import bot_store as bs
         db = self._db()
         try:
             self._tick_trials(db)
+            self._tick_paid_reminders(db)
             rows = db.conn.execute(
                 "SELECT a.*, o.tg_id AS owner_id, u.trial_granted, "
                 "COALESCE(p.name, '') AS plan_name FROM accounts a "

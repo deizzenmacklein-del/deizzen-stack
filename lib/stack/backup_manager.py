@@ -96,10 +96,33 @@ def create_backup(notes=""):
             info.size = len(mb)
             tf.addfile(info, io.BytesIO(mb))
             for rel, path, kind in candidates:
+                tmp_snap = None
                 try:
-                    tf.add(str(path), arcname=rel)
+                    if kind == "db":
+                        # Online snapshot: includes committed WAL pages and
+                        # stays consistent while the bot is writing.
+                        fd, tmp_snap = tempfile.mkstemp(prefix="deizzen-backup-", suffix=".db")
+                        os.close(fd)
+                        src = sqlite3.connect(str(path), timeout=10)
+                        try:
+                            dst = sqlite3.connect(tmp_snap)
+                            try:
+                                src.backup(dst)
+                            finally:
+                                dst.close()
+                        finally:
+                            src.close()
+                        tf.add(tmp_snap, arcname=rel)
+                    else:
+                        tf.add(str(path), arcname=rel)
                 except Exception as e:
                     manifest["skipped"].append(f"{rel}: {e}")
+                finally:
+                    if tmp_snap:
+                        try:
+                            os.unlink(tmp_snap)
+                        except OSError:
+                            pass
     except Exception as e:
         try: target.unlink()
         except Exception: pass
@@ -214,7 +237,22 @@ def restore_backup(filename, restart_services=True):
             target_db = Path(_default_db_path())
             target_db.parent.mkdir(parents=True, exist_ok=True)
             try:
-                shutil.copy2(db_src, target_db)
+                # Restore through SQLite's online backup API so a live WAL
+                # database is replaced consistently (a plain file copy can
+                # leave stale WAL frames shadowing the restored pages).
+                src_db = sqlite3.connect(str(db_src))
+                try:
+                    dst_db = sqlite3.connect(str(target_db), timeout=10)
+                    try:
+                        src_db.backup(dst_db)
+                        try:
+                            dst_db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                        except sqlite3.Error:
+                            pass
+                    finally:
+                        dst_db.close()
+                finally:
+                    src_db.close()
                 restored.append(str(target_db))
             except Exception as e:
                 failed.append(f"db: {e}")

@@ -354,6 +354,67 @@ def _m011(conn):
     """)
 
 
+@_migration(13, "Telegram bot paid subscription flow")
+def _m013(conn):
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS bot_paid_orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tg_id INTEGER NOT NULL,
+            plan_key TEXT NOT NULL,
+            plan_label TEXT NOT NULL,
+            days INTEGER NOT NULL,
+            amount INTEGER NOT NULL,
+            access TEXT NOT NULL,
+            xray_proto TEXT NOT NULL DEFAULT '',
+            message TEXT NOT NULL DEFAULT '',
+            code_norm TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL,
+            decided_at TEXT,
+            granted_at TEXT,
+            sub_id INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_paid_orders_tg ON bot_paid_orders(tg_id);
+        CREATE INDEX IF NOT EXISTS idx_paid_orders_status ON bot_paid_orders(status);
+        CREATE TABLE IF NOT EXISTS bot_paid_subs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tg_id INTEGER NOT NULL,
+            order_id INTEGER,
+            status TEXT NOT NULL DEFAULT 'active',
+            plan_key TEXT NOT NULL DEFAULT '',
+            plan_label TEXT NOT NULL DEFAULT '',
+            days INTEGER NOT NULL DEFAULT 0,
+            amount INTEGER NOT NULL DEFAULT 0,
+            access TEXT NOT NULL DEFAULT 'ssh',
+            xray_proto TEXT NOT NULL DEFAULT '',
+            terms_accepted INTEGER NOT NULL DEFAULT 0,
+            terms_accepted_at TEXT,
+            days_pending INTEGER NOT NULL DEFAULT 0,
+            started_at TEXT,
+            expires_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_paid_subs_tg ON bot_paid_subs(tg_id);
+        CREATE TABLE IF NOT EXISTS bot_paid_sub_accounts (
+            account_id INTEGER PRIMARY KEY,
+            sub_id INTEGER NOT NULL,
+            tg_id INTEGER NOT NULL,
+            kind TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_paid_sub_accounts_sub
+            ON bot_paid_sub_accounts(sub_id);
+        CREATE TABLE IF NOT EXISTS bot_paid_reminders (
+            tg_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            expires_for TEXT NOT NULL,
+            sent_at TEXT NOT NULL,
+            PRIMARY KEY (tg_id, kind, expires_for)
+        );
+    """)
+
+
 @_migration(12, "Telegram bot renewal requests")
 def _m012(conn):
     conn.executescript("""

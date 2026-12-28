@@ -64,7 +64,7 @@ def test_db_migrations():
     from stack.db import DB
     db = DB()
     versions = {r[0] for r in db.conn.execute("SELECT version FROM schema_migrations")}
-    assert {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}.issubset(versions), f"missing: {versions}"
+    assert {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}.issubset(versions), f"missing: {versions}"
     assert db.conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ssh_socket_samples'").fetchone()
     assert db.conn.execute(
@@ -74,7 +74,7 @@ def test_db_migrations():
     db.close()
     db = DB()
     count = db.conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
-    assert count == 12, f"expected 12 migrations, got {count}"
+    assert count == 13, f"expected 13 migrations, got {count}"
     db.close()
 
 def test_config_validation():
@@ -1677,7 +1677,9 @@ def _bot_clean_slate():
         db.conn.execute("DELETE FROM bot_conversations")
         db.conn.execute("DELETE FROM bot_notifications")
         db.conn.execute("DELETE FROM bot_renewals")
-        for _table in ("bot_topups", "bot_trial_accounts", "bot_subscriptions"):
+        for _table in ("bot_topups", "bot_trial_accounts", "bot_subscriptions",
+                       "bot_paid_orders", "bot_paid_subs", "bot_paid_sub_accounts",
+                       "bot_paid_reminders"):
             try:
                 db.conn.execute(f"DELETE FROM {_table}")
             except Exception:
@@ -1718,6 +1720,18 @@ def _last_callbacks(api):
 def _last_rows(api):
     markup = api.markups()[-1] if api.markups() else {}
     return [[b.get("text", "") for b in row] for row in markup.get("inline_keyboard", [])]
+
+
+def _paid_btns(markup):
+    return [b for row in (markup or {}).get("inline_keyboard", []) for b in row]
+
+
+def _paid_reach_review(bot, api, tg, first, token, message):
+    """Go from plans through payment to the payment-message review screen."""
+    bot.handle(_bot_cb(tg, f"py:go:{token}", first_name=first))
+    bot.handle(_bot_cb(tg, f"py:paid:{token}", first_name=first))
+    bot.handle(_bot_update(tg, message, first_name=first))
+    return api.last_text()
 
 
 def _reply_keyboards(api):
@@ -6909,7 +6923,18 @@ def test_trial_entitlement_and_trial_account_creation():
             _assert_button_rules(api.markups()[-1], "trial ssh review")
             started = datetime.now(timezone.utc)
             bot.handle(_bot_cb(tg, "cc", first_name="John"))
-            assert "Your account is ready" in api.last_text() and ssh_name in api.last_text(), api.last_text()
+            assert any("Your account is ready" in t and ssh_name in t
+                       for t, _m in api.events), [t for t, _m in api.events][-3:]
+            ready_msgs = [(t, m) for c, t, m in api.sent if str(c) == str(tg)
+                          and "Your trial is ready, John!" in t]
+            assert ready_msgs, [t for _c, t, _m in api.sent][-3:]
+            rtext, rmarkup = ready_msgs[-1]
+            for needle in ("<b>🌟 Your trial is ready, John!</b>", "Thank you for choosing DEIZZEN services.",
+                           "Enjoy your 2-day trial", "we have a plan\nfor you. 💙"):
+                assert needle in rtext, (needle, rtext)
+            assert [b.get("callback_data") for row in rmarkup["inline_keyboard"] for b in row] == ["py", "m:main"]
+            assert [b.get("text") for row in rmarkup["inline_keyboard"] for b in row] == ["💳 View Plans", "🏠 Menu"]
+            _assert_button_rules(rmarkup, "trial ready")
             ssh_row = db.conn.execute("SELECT * FROM accounts WHERE username=? AND protocol='ssh'", (ssh_name,)).fetchone()
             assert ssh_row is not None, "trial ssh not created"
             created_ids.append(ssh_row["id"])
@@ -6937,6 +6962,9 @@ def test_trial_entitlement_and_trial_account_creation():
                 assert needle in review, (needle, review)
             assert "Devices" not in review, review
             bot.handle(_bot_cb(tg, "cc", first_name="John"))
+            assert any("Your account is ready" in t and xname in t
+                       for t, _m in api.events), [t for t, _m in api.events][-3:]
+            assert "Your trial is ready, John!" in api.last_text(), api.last_text()
             xrow = db.conn.execute("SELECT * FROM accounts WHERE username=? AND protocol='vless'", (xname,)).fetchone()
             assert xrow is not None, "trial vless not created"
             created_ids.append(xrow["id"])
@@ -7007,16 +7035,19 @@ def test_trial_12h_reminder_and_exact_end():
         api = _FakeTelegram()
         bot = _make_bot(api)
         bot._tick_reminders()
-        reminders = [(t, m) for c, t, m in api.sent if str(c) == str(tg) and "trial ends in 12 hours" in t]
+        reminders = [(t, m) for c, t, m in api.sent if str(c) == str(tg) and "12 HOURS LEFT" in t]
         assert len(reminders) == 1, reminders
         rtext, rmarkup = reminders[0]
-        assert "Tina" in rtext and "Subscribe to Standard" in rtext, rtext
+        for needle in ("⏰ TINA, 12 HOURS LEFT!", "We've enjoyed keeping you connected.",
+                       "Renew now so your browsing isn't", "📅 Expires:"):
+            assert needle in rtext, (needle, rtext)
         labels = [b.get("text") for row in rmarkup["inline_keyboard"] for b in row]
-        assert labels == ["⭐ Subscribe", "💬 Contact DEIZZEN"], labels
+        assert labels == ["💳 View Plans", "📞 Contact Admin"], labels
+        assert _last_callbacks(api) == ["py", "ct:0:main"], _last_callbacks(api)
         _assert_button_rules(rmarkup, "trial 12h reminder")
         assert bs.has_notification(db, tg, "trial_12h")
         bot._tick_reminders()
-        reminders2 = [(t, m) for c, t, m in api.sent if str(c) == str(tg) and "trial ends in 12 hours" in t]
+        reminders2 = [(t, m) for c, t, m in api.sent if str(c) == str(tg) and "12 HOURS LEFT" in t]
         assert len(reminders2) == 1, "12h reminder must send only once"
         # End the trial: both accounts expire, sessions end, records stay.
         past = (now - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -7028,11 +7059,14 @@ def test_trial_12h_reminder_and_exact_end():
              patch("stack.limits.clear_ssh_limit", return_value={"ok": True}):
             bot._tick_reminders()
             bot._tick_reminders()
-        ended_msgs = [(t, m) for c, t, m in api.sent if str(c) == str(tg) and "Your free trial has ended" in t]
+        ended_msgs = [(t, m) for c, t, m in api.sent if str(c) == str(tg) and "YOUR TRIAL HAS EXPIRED" in t]
         assert len(ended_msgs) == 1, ended_msgs
         etext, emarkup = ended_msgs[0]
-        assert "Tina" in etext and "Your trial accounts are now off." in etext, etext
-        assert [b.get("callback_data") for row in emarkup["inline_keyboard"] for b in row] == ["sub", "up"]
+        for needle in ("🔔 YOUR TRIAL HAS EXPIRED", "Thank you for being with DEIZZEN, Tina.",
+                       "We'd love to have you back.", "plan and get connected again."):
+            assert needle in etext, (needle, etext)
+        assert [b.get("callback_data") for row in emarkup["inline_keyboard"] for b in row] == ["py", "ct:0:main"]
+        assert [b.get("text") for row in emarkup["inline_keyboard"] for b in row] == ["💳 View Plans", "📞 Contact Admin"]
         _assert_button_rules(emarkup, "trial ended notice")
         assert xoff.called, "xray disable not called"
         assert any("usermod" in str(c) and "-L" in str(c) for c in ssh_run.call_args_list), ssh_run.call_args_list
@@ -7051,7 +7085,7 @@ def test_trial_12h_reminder_and_exact_end():
         # End state screen routes to the ended notice, not a new account wizard.
         bot.handle(_bot_update(tg, "/start", first_name="Tina"))
         bot.handle(_bot_cb(tg, "tr:ssh", first_name="Tina"))
-        assert "Your free trial has ended" in api.last_text(), api.last_text()
+        assert "YOUR TRIAL HAS EXPIRED" in api.last_text(), api.last_text()
         # Idempotent direct module call keeps records and does not re-notify.
         again = trial_mod.end_due_trials(db)
         assert again == [], again
@@ -9183,6 +9217,12 @@ def main():
     run("users_sync_failed_restore_keeps_backup", test_users_sync_failed_restore_never_touches_pinned_backup)
     run("users_sync_timer_conditions_installer_rerun", test_users_sync_timer_requires_bot_env_and_installer_rerun_is_safe)
     run("users_sync_startup_updater_menu", test_users_sync_startup_gate_updater_and_menu_after_install)
+    # Paid subscription flow (plans -> payment -> admin approval -> terms -> accounts).
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import paid_flow_tests
+    for _name, _fn in paid_flow_tests.register(sys.modules[__name__]):
+        run(_name, _fn)
     print()
     print(f"Result: {PASS} passed, {FAIL} failed")
     if FAILED:
