@@ -9164,6 +9164,53 @@ def test_telegram_bot_admin_speedtest_warning_link_and_lock():
     _bot_clean_slate()
 
 
+def test_ssh_speed_limit_feature_cli_and_bot():
+    """Speed limit management for one SSH account works in bot and script."""
+    from unittest.mock import patch
+    from stack.db import DB
+    from stack import limits as lm
+    from stack import cli_ssh
+    from stack import submenu_ssh
+    import io
+    import contextlib
+
+    _bot_clean_slate()
+    db = DB()
+    aid = _db_ssh_account(db, "speedfeatssh", 42, days=20)
+    db.close()
+    api = _FakeTelegram()
+    bot = _make_bot(api)
+    with patch.object(lm, "apply_ssh_limit", return_value={"iface": "eth0", "kbps": 5120}), \
+         patch.object(lm, "clear_ssh_limit", return_value={"ok": True}):
+        bot.handle(_bot_cb(42, f"ad:spd:{aid}", first_name="Deizzen"))
+        assert "SSH speed limit" in api.last_text(), api.last_text()
+        bot.handle(_bot_update(42, "5", first_name="Deizzen"))
+        assert "5 Mbps per device" in api.last_text(), api.last_text()
+    db = DB()
+    try:
+        assert int(db.conn.execute("SELECT rate_limit_kbps FROM accounts WHERE id=?", (aid,)).fetchone()[0]) == 5 * 1024
+    finally:
+        _purge_account_id(db, aid)
+        db.close()
+
+    db = DB()
+    aid2 = _db_ssh_account(db, "speedfeatcli", None, days=20)
+    db.close()
+    rc = cli_ssh.dispatch(["speed", "speedfeatcli", "2.5"])
+    assert rc == 0, rc
+    db = DB()
+    try:
+        assert int(db.conn.execute("SELECT rate_limit_kbps FROM accounts WHERE id=?", (aid2,)).fetchone()[0]) == int(2.5 * 1024)
+    finally:
+        _purge_account_id(db, aid2)
+        db.close()
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        submenu_ssh.show_main()
+    assert "Limit speed" in buf.getvalue(), buf.getvalue()
+
+
 def main():
     print(f"Test dir: {TEST_DIR}")
     print()
@@ -9342,6 +9389,7 @@ def main():
     run("admin_add_delete_monitor_accounts", test_admin_add_delete_monitor_accounts_all_protocols)
     run("plan_speed_per_account_profile", test_plan_speed_per_account_and_profile_xray_hiding)
     run("ssh_speed_chain_relay_e2e", test_ssh_speed_chain_collector_map_and_relay_e2e)
+    run("ssh_speed_limit_feature_cli_and_bot", test_ssh_speed_limit_feature_cli_and_bot)
     run("users_sync_restore_backup_fake_telegram", test_users_sync_restore_and_backup_with_fake_telegram)
     run("users_sync_failed_restore_keeps_backup", test_users_sync_failed_restore_never_touches_pinned_backup)
     run("users_sync_timer_conditions_installer_rerun", test_users_sync_timer_requires_bot_env_and_installer_rerun_is_safe)

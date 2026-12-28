@@ -4898,6 +4898,10 @@ class Bot:
             f"⏳ Expires: {esc(exp_date)} ({esc(_fmt_days(days_left))} left)",
             f"📱 Devices: {esc(str(row.get('device_limit') or 'Unlimited'))}",
         ]
+        if row.get("protocol") == "ssh":
+            kbps = int(row.get("rate_limit_kbps") or 0)
+            speed_txt = f"{kbps / 1024:g} Mbps per device" if kbps else "Unlimited"
+            lines.append(f"⚡ Speed: {esc(speed_txt)}")
         pending = bs.pending_renewal(db, row["id"])
         top_pending = bs.pending_topup(db, row["id"])
         rows = [

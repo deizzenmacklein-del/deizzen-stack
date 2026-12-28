@@ -61,7 +61,8 @@ def show_main():
         ("04", "🔄 Renew"),
         ("05", "⏰ Run expiry now"),
         ("06", "❌ Delete"),
-        ("07", "🔙 Back to dashboard"),
+        ("07", "⚡ Limit speed"),
+        ("08", "🔙 Back to dashboard"),
     ]
     for num, label in items:
         lines.append(ui.row(f"{ui.K}{num}{ui.R} {ui.V}{label}{ui.R}", w))
@@ -262,23 +263,66 @@ def preview():
     """Print the submenu once (non-interactive test helper)."""
     show_main()
 
+def _limit_speed():
+    _clear()
+    w = ui.box_w()
+    _print(_header(w, "⚡ LIMIT SSH SPEED"))
+    print()
+    try:
+        username = input(f"  {ui.C}Username: {ui.R}").strip()
+        if not username:
+            return
+        speed_s = input(f"  {ui.C}Speed per device (Mbps, 0 = unlimited, min 1): {ui.R}").strip()
+    except (KeyboardInterrupt, EOFError):
+        print(); return
+    db = DB()
+    try:
+        from . import account_limits as al
+        mbps = float(speed_s) if speed_s else 0
+        r = al.edit_limits(db, "ssh", username, speed_mbps=mbps)
+        speed_message = (f"{mbps:g} Mbps per device" if mbps else "Unlimited")
+        _clear()
+        w = ui.box_w()
+        _print(_header(w, "⚡ LIMIT SSH SPEED"))
+        print()
+        print(f"  {ui.G}✅ SSH speed limit set to {speed_message} for {username}. 😊{ui.R}")
+        speed_info = (r or {}).get("speed") if isinstance(r, dict) else None
+        if isinstance(speed_info, dict):
+            detail = speed_info.get("error") or speed_info.get("tc_error")
+            if detail:
+                print(f"  {ui.L}⚠ {detail}{ui.R}")
+            elif speed_info.get("kbps"):
+                tc_info = speed_info.get("tc") if isinstance(speed_info.get("tc"), dict) else speed_info
+                print(f"  {ui.G}✅ tc applied on {tc_info.get('iface', 'ssh')}{ui.R}")
+    except Exception as e:
+        print(f"  {ui.L}❌ {e}{ui.R}")
+    finally:
+        db.close()
+    _wait()
+
+# Aliases for callers that use other names.
+_speed = _limit_speed
+_limit = _limit_speed
+_throttle = _limit_speed
+
+
 def interactive_ssh():
     while True:
         show_main()
         try:
-            choice = input(f"\n  {ui.C}Select option (07 = back): {ui.R}").strip().lower()
+            choice = input(f"\n  {ui.C}Select option (08 = back): {ui.R}").strip().lower()
         except (KeyboardInterrupt, EOFError):
             print(); break
         if not choice:
             continue
-        if choice in ("7", "07", "b", "back", "q"):
-            break
+        if choice in ("8", "08", "b", "back", "q"): break
         if choice in ("1", "01"): _create()
         elif choice in ("2", "02"): _list()
         elif choice in ("3", "03"): _info()
         elif choice in ("4", "04"): _renew()
         elif choice in ("5", "05"): _expire()
         elif choice in ("6", "06"): _delete()
+        elif choice in ("7", "07", "speed", "limit"): _limit_speed()
         else:
             print(f"  {ui.L}Unknown option{ui.R}")
             _wait()

@@ -86,6 +86,35 @@ def cmd_on(args):
     finally:
         db.close()
 
+def cmd_speed(args):
+    db = DB()
+    try:
+        from . import account_limits as al
+        mbps = getattr(args, "mbps", None)
+        if mbps is None:
+            mbps = getattr(args, "mbps_opt", None)
+        if mbps is None:
+            print(f"  {ui.L}❌ please provide a speed in Mbps (0 = unlimited, min 1){ui.R}")
+            return 1
+        r = al.edit_limits(db, "ssh", args.username, speed_mbps=mbps)
+        speed_message = (f"{mbps:g} Mbps per device" if mbps else "Unlimited")
+        print(f"  {ui.G}✅ SSH speed limit set to {speed_message} for {args.username}.{ui.R}")
+        speed_info = (r or {}).get("speed") if isinstance(r, dict) else None
+        if isinstance(speed_info, dict):
+            detail = speed_info.get("error") or speed_info.get("tc_error")
+            if detail:
+                print(f"  {ui.L}⚠ {detail}{ui.R}")
+            elif speed_info.get("kbps"):
+                tc_info = speed_info.get("tc") if isinstance(speed_info.get("tc"), dict) else speed_info
+                print(f"  {ui.G}✅ tc applied on {tc_info.get('iface', 'ssh')}{ui.R}")
+        return 0
+    except Exception as e:
+        print(f"  {ui.L}❌ {e}{ui.R}")
+        return 1
+    finally:
+        db.close()
+
+
 def cmd_limits(args):
     db = DB()
     try:
@@ -264,6 +293,15 @@ def dispatch(argv):
     plim.add_argument("--speed-mbps", type=float, default=None)
     plim.add_argument("--reset-used", action="store_true")
     plim.set_defaults(func=cmd_limits)
+
+    psp = sub.add_parser("speed", aliases=["throttle", "rate-limit", "limit-speed"],
+                         help="limit SSH speed for one account")
+    psp.add_argument("username")
+    psp.add_argument("mbps", nargs="?", type=float, default=None,
+                     help="speed in Mbps (0 = unlimited, min 1)")
+    psp.add_argument("--mbps", "--speed-mbps", dest="mbps_opt", type=float, default=None,
+                     help="speed in Mbps (0 = unlimited, min 1)")
+    psp.set_defaults(func=cmd_speed)
 
     ppw = sub.add_parser("password", help="change SSH password")
     ppw.add_argument("username")
