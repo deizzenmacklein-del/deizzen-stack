@@ -310,6 +310,55 @@ def _is_extra_http_block(data):
             return True
     return b"HTTP/" in u and not u.startswith(b"SSH-")
 
+def _consume_until_ssh_banner_bytes(data):
+    """Scan bytes, dropping leading HTTP blocks, return from SSH banner on."""
+    buf = data or b""
+    while buf:
+        if buf.startswith(b"SSH-2.0-") or buf.startswith(b"SSH-1.99-"):
+            return buf
+        if _is_extra_http_block(buf[:CAP]):
+            h_end = buf.find(b"\r\n\r\n")
+            if h_end >= 0:
+                buf = buf[h_end + 4:]
+                continue
+            # partial block: drop all (no SSH banner in partial HTTP)
+            return b""
+        # Not HTTP and not SSH banner: keep as-is (could be partial)
+        return buf
+    return b""
+
+async def _consume_until_ssh_banner(reader, max_bytes=65536, timeout=5.0):
+    """Read from client, discarding any leading HTTP blocks, until the
+    real SSH identification banner (`SSH-2.0-` or `SSH-1.99-`) is found
+    or max_bytes is consumed. Returns the banner + everything after it.
+    If no SSH banner within max_bytes, returns b"" to force disconnect.
+    """
+    buf = b""
+    while len(buf) < max_bytes:
+        try:
+            chunk = await asyncio.wait_for(reader.read(65536), timeout)
+        except Exception:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        # Check if we have the SSH banner
+        if buf.startswith(b"SSH-2.0-") or buf.startswith(b"SSH-1.99-"):
+            return buf
+        # Check if this looks like an HTTP block start
+        if _is_extra_http_block(buf[:CAP]):
+            # Drop this HTTP block and keep scanning
+            # Find header end to discard the full block
+            h_end = buf.find(b"\r\n\r\n")
+            if h_end >= 0:
+                buf = buf[h_end + 4:]  # past \r\n\r\n
+                # Keep scanning for SSH banner
+                continue
+            # Partial block: wait for more data
+            continue
+    # No SSH banner found within limit: disconnect
+    return b""
+
 async def _swallow_extra_block(reader, first_chunk, timeout=1.0):
     """Consume one late HTTP block from the client; return SSH leftovers.
 
@@ -729,7 +778,9 @@ async def _handle(cr, cw, th, tp):
                 cw.write(_tunnel_response(headers) + banner)
             await cw.drain()
             if extra:
-                bw.write(extra); await bw.drain()
+                leftover = _consume_until_ssh_banner_bytes(extra)
+                if leftover:
+                    bw.write(leftover); await bw.drain()
         else:
             bw.write(buf); await bw.drain()
         _stage = "pump"
