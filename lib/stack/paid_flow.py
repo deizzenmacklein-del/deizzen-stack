@@ -294,7 +294,15 @@ def grant_order(db, order_id, now=None):
     db.conn.execute("UPDATE bot_paid_orders SET sub_id=? WHERE id=?",
                     (sub["id"], int(row["id"])))
     db.conn.commit()
-    return {"order": get_order(db, row["id"]), "subscription": sub}
+    result = {"order": get_order(db, row["id"]), "subscription": sub}
+    try:
+        from . import referrals as rf
+        reward = rf.reward_on_grant(db, int(row["tg_id"]), int(row["id"]), now=now)
+        if reward:
+            result["reward"] = reward
+    except Exception:
+        pass
+    return result
 
 
 # ------------------------------------------------------------------ subscriptions

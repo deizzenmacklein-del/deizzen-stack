@@ -37,6 +37,8 @@ def register(suite_module):
          test_sales_dashboard_totals_history_csv_expiring),
         ("torrent_blocking_xray_ssh_suspend_warn_clear",
          test_torrent_blocking_xray_ssh_suspend_warn_clear),
+        ("referrals_capture_first_payment_reward_admin",
+         test_referrals_capture_first_payment_reward_admin),
     ]
 
 
@@ -1587,3 +1589,274 @@ def test_torrent_blocking_xray_ssh_suspend_warn_clear():
     _clear_torrent_state()
     _purge_accounts(["john", "mary", "xuser"])
     T._bot_clean_slate()
+
+
+# ------------------------------------------------------------------ feature 6
+
+def _clear_referral_state():
+    from stack.db import DB
+    db = DB()
+    try:
+        db.conn.execute("DELETE FROM bot_settings WHERE key LIKE 'referral_%'")
+        db.conn.execute("DELETE FROM bot_referrals")
+        db.conn.commit()
+    finally:
+        db.close()
+
+
+def test_referrals_capture_first_payment_reward_admin():
+    from stack.db import DB
+    from stack import referrals as rf, bot_store as bs, paid_flow as pf, account_limits as al
+    T = TS
+    T._bot_clean_slate()
+    _clear_referral_state()
+    _purge_accounts(["refalice"])
+    api = T._FakeTelegram()
+    bot = T._make_bot(api)
+    bot.config["BOT_USERNAME"] = "deizzen_test_bot"
+    assert bot._bot_username() == "deizzen_test_bot"
+    link = rf.link_for(8301, bot._bot_username())
+    assert link == "https://t.me/deizzen_test_bot?start=ref_8301", link
+    share = rf.share_url(link)
+    assert share.startswith("https://t.me/share/url?url=https%3A%2F%2Ft.me%2Fdeizzen_test_bot%3Fstart%3Dref_8301"), share
+
+    # Alice is the referrer; she joins first (new user), then gets approved.
+    bot.handle(T._bot_update(8301, "/start", first_name="Alice"))
+    T._approve_user(8301, "Alice", "alice")
+    # A user who already exists before clicking a ref link is not linked.
+    bot.handle(T._bot_update(8304, "/start", first_name="Old"))
+    bot.handle(T._bot_update(8304, "/start ref_8301", first_name="Old"))
+    # Self-invite, unknown referrer and garbage codes are ignored.
+    bot.handle(T._bot_update(8301, "/start ref_8301", first_name="Alice"))
+    bot.handle(T._bot_update(8305, "/start ref_999999", first_name="NoRef"))
+    bot.handle(T._bot_update(8305, "/start ref_abc", first_name="NoRef"))
+    db = DB()
+    try:
+        assert bs.get_user(db, 8304)["referred_by"] in (0, None)
+        assert db.conn.execute("SELECT 1 FROM bot_referrals WHERE referred_tg=?", (8304,)).fetchone() is None
+        assert db.conn.execute("SELECT 1 FROM bot_referrals WHERE referred_tg=8301").fetchone() is None
+        assert db.conn.execute("SELECT 1 FROM bot_referrals WHERE referred_tg=8305").fetchone() is None
+        assert rf.capture(db, 8301, "ref_8301", is_new=True) is False, "self invite never links"
+    finally:
+        db.close()
+
+    # Deep link: brand-new Bob starts with Alice's link -> linked once.
+    sent_before = len(api.sent)
+    bot.handle(T._bot_update(8302, "/start ref_8301", first_name="Bob"))
+    assert "Welcome" in api.last_text() or "DEIZZEN" in api.last_text(), api.last_text()
+    assert len(api.sent) == sent_before + 1  # normal welcome, no extra spam
+    # Bob clicks a second link: first referrer stays.
+    bot.handle(T._bot_update(8302, "/start ref_8304", first_name="Bob"))
+    db = DB()
+    try:
+        row = db.conn.execute("SELECT * FROM bot_referrals WHERE referred_tg=8302").fetchone()
+        assert row and row["referrer_tg"] == 8301 and row["status"] == "invited", dict(row) if row else None
+        assert bs.get_user(db, 8302)["referred_by"] == 8301
+    finally:
+        db.close()
+
+    # User invite screen: text, link, stats, Share Link url button, Back.
+    bot.handle(T._bot_cb(8301, "iv", first_name="Alice"))
+    txt = api.last_text()
+    assert "🎁 INVITE A FRIEND" in txt, txt
+    assert "Get 3 free days when your friend" in txt and "makes their first payment." in txt, txt
+    assert link in txt, txt
+    assert "👥 Invited: 1 | ✅ Paid: 0" in txt and "🏆 Days earned: 0" in txt, txt
+    btns = api.markups()[-1]["inline_keyboard"]
+    assert len(btns) == 1 and len(btns[0]) == 2, btns
+    share_btn, back_btn = btns[0]
+    assert "📤 Share Link" in share_btn["text"] and share_btn.get("url") == share, share_btn
+    assert "⬅️ Back" in back_btn["text"] and back_btn.get("callback_data") == "up", back_btn
+    # Entry points: user panel and menu.
+    bot.handle(T._bot_cb(8301, "up", first_name="Alice"))
+    assert "iv" in _cb_list(api.markups()[-1]), _cb_list(api.markups()[-1])
+    bot.handle(T._bot_cb(8301, "spx", first_name="Alice"))
+    assert "iv" in _cb_list(api.markups()[-1]), _cb_list(api.markups()[-1])
+    T._assert_button_rules(api.markups()[-1], "menu with invite")
+    # Pending user cannot open the invite screen.
+    bot.handle(T._bot_cb(8305, "iv", first_name="NoRef"))
+    assert "INVITE A FRIEND" not in api.last_text(), api.last_text()
+
+    # Alice has an active paid plan + one linked SSH account before Bob pays.
+    now_dt = datetime.now(timezone.utc)
+    exp0 = now_dt + timedelta(days=10)
+    db = DB()
+    try:
+        sid = _insert_sub(db, 8301, "active", exp0, plan="1 Month", days=30, amount=450)
+        aid = T._db_ssh_account(db, "refalice", tg_id=8301, days=10)
+        db.conn.execute(
+            "INSERT INTO bot_paid_sub_accounts(account_id, sub_id, tg_id, kind, created_at) "
+            "VALUES (?,?,?,?,?)",
+            (aid, sid, 8301, "ssh", now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")))
+        db.conn.commit()
+        exp_before = db.conn.execute("SELECT expires_at FROM bot_paid_subs WHERE id=?", (sid,)).fetchone()[0]
+        acc_before = db.conn.execute("SELECT expires_at FROM accounts WHERE id=?", (aid,)).fetchone()[0]
+    finally:
+        db.close()
+
+    # Bob pays through the real flow; Alice is rewarded only at admin Confirm.
+    T._approve_user(8302, "Bob", "bob")
+    bot.handle(T._bot_cb(8302, "py:p:fl31", first_name="Bob"))
+    bot.handle(T._bot_cb(8302, "py:xv:vless:fl31", first_name="Bob"))
+    bot.handle(T._bot_cb(8302, "py:go:fl31:full:vless", first_name="Bob"))
+    bot.handle(T._bot_cb(8302, "py:paid:fl31:full:vless", first_name="Bob"))
+    bot.handle(T._bot_update(8302, "QWE12ABC3D Ksh450", first_name="Bob"))
+    bot.handle(T._bot_cb(8302, "py:sub", first_name="Bob"))
+    db = DB()
+    try:
+        oid = pf.pending_order(db, 8302)["id"]
+        assert rf.user_stats(db, 8301)["paid"] == 0
+    finally:
+        db.close()
+    # Admin says Yes, but nothing is granted (and no reward) before Confirm.
+    bot.handle(T._bot_cb(42, f"pr:g:{oid}", first_name="Deizzen"))
+    bot.handle(T._bot_cb(42, f"pr:y:{oid}", first_name="Deizzen"))
+    db = DB()
+    try:
+        assert rf.user_stats(db, 8301)["paid"] == 0
+    finally:
+        db.close()
+    with patch.object(al, "_run", return_value=(0, "", "")):
+        bot.handle(T._bot_cb(42, f"pr:c:{oid}", first_name="Deizzen"))
+    assert "Confirmed" in api.last_text(), api.last_text()
+    alice_msgs = [(t, m) for c, t, m in api.sent if str(c) == "8301"]
+    assert alice_msgs, "referrer must be notified"
+    rtxt, rmarkup = alice_msgs[-1]
+    assert rtxt == "🎉 You earned 3 free days!", rtxt
+    assert "🟢 Referrals: ON" not in rtxt
+    T._assert_button_rules(rmarkup, "referral reward notice")
+    db = DB()
+    try:
+        row = db.conn.execute("SELECT * FROM bot_referrals WHERE referred_tg=8302").fetchone()
+        assert row["status"] == "rewarded" and row["days"] == 3 and row["rewarded_at"], dict(row)
+        sub = db.conn.execute("SELECT * FROM bot_paid_subs WHERE id=?", (sid,)).fetchone()
+        exp_after = datetime.strptime(sub["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        exp_b = datetime.strptime(exp_before, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        assert abs((exp_after - exp_b).total_seconds() - 3 * 86400) < 5, (exp_before, sub["expires_at"])
+        acc_after = datetime.strptime(
+            db.conn.execute("SELECT expires_at FROM accounts WHERE id=?", (aid,)).fetchone()[0],
+            "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        acc_b = datetime.strptime(acc_before, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        assert abs((acc_after - acc_b).total_seconds() - 3 * 86400) < 5, (acc_before, acc_after)
+        assert rf.user_stats(db, 8301) == {"invited": 1, "paid": 1, "days": 3}
+        # No second reward for the same friend, even with another granted order.
+        assert rf.reward_on_grant(db, 8302, oid) is None
+        assert db.conn.execute("SELECT COUNT(*) FROM bot_referrals WHERE referred_tg=8302").fetchone()[0] == 1
+        exp_mid = sub["expires_at"]
+    finally:
+        db.close()
+    bot.handle(T._bot_cb(42, f"pr:c:{oid}", first_name="Deizzen"))
+    assert "already handled" in api.last_text(), api.last_text()
+    db = DB()
+    try:
+        assert db.conn.execute("SELECT expires_at FROM bot_paid_subs WHERE id=?", (sid,)).fetchone()[0] == exp_mid
+    finally:
+        db.close()
+
+    # Trial-like join (no paid order) never rewards: Tia joins with the link.
+    bot.handle(T._bot_update(8303, "/start ref_8301", first_name="Tia"))
+    db = DB()
+    try:
+        row = db.conn.execute("SELECT status FROM bot_referrals WHERE referred_tg=8303").fetchone()
+        assert row["status"] == "invited", dict(row)
+        assert rf.user_stats(db, 8301)["paid"] == 1, "no reward before a first payment"
+        assert rf.user_stats(db, 8301)["invited"] == 2
+    finally:
+        db.close()
+
+    # Screen now shows the new stats.
+    bot.handle(T._bot_cb(8301, "iv", first_name="Alice"))
+    txt = api.last_text()
+    assert "👥 Invited: 2 | ✅ Paid: 1" in txt and "🏆 Days earned: 3" in txt, txt
+
+    # Admin screen: status, days, counts, top referrer, callbacks, admin-only.
+    bot.handle(T._bot_cb(42, "ap", first_name="Deizzen"))
+    assert "rf" in _cb_list(api.markups()[-1]), _cb_list(api.markups()[-1])
+    T._assert_button_rules(api.markups()[-1], "admin panel with referrals")
+    bot.handle(T._bot_cb(42, "rf", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "🎁 REFERRALS" in txt and "🟢 Referrals: ON" in txt, txt
+    assert "🎁 Reward: 3 free days" in txt, txt
+    assert "👥 Invited: 2 | ✅ Paid: 1" in txt and "🏆 Days earned: 3" in txt, txt
+    assert "🥇 Top referrer: Alice (1 paid, 3 days)" in txt, txt
+    cbs = _cb_list(api.markups()[-1])
+    for want in ("rf:days", "rf:off", "rf:top", "ap"):
+        assert want in cbs, (want, cbs)
+    T._assert_button_rules(api.markups()[-1], "referrals admin screen")
+    # Change days: prompt, invalid input, valid input.
+    bot.handle(T._bot_cb(42, "rf:days", first_name="Deizzen"))
+    assert "REFERRAL REWARD DAYS" in api.last_text(), api.last_text()
+    T._assert_button_rules(api.markups()[-1], "referral days prompt")
+    bot.handle(T._bot_update(42, "0", first_name="Deizzen"))
+    assert "Send a whole number from 1 to 30" in api.last_text(), api.last_text()
+    bot.handle(T._bot_update(42, "abc", first_name="Deizzen"))
+    assert "Send a whole number from 1 to 30" in api.last_text(), api.last_text()
+    bot.handle(T._bot_update(42, "31", first_name="Deizzen"))
+    assert "Send a whole number from 1 to 30" in api.last_text(), api.last_text()
+    bot.handle(T._bot_update(42, "5", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "Reward set to 5 free days" in txt and "🎁 Reward: 5 free days" in txt, txt
+    # Back from the prompt keeps the admin screen.
+    bot.handle(T._bot_cb(42, "rf:days", first_name="Deizzen"))
+    bot.handle(T._bot_cb(42, "rf", first_name="Deizzen"))
+    assert "🎁 REFERRALS" in api.last_text(), api.last_text()
+    # Turn off: new ref clicks are not tracked; turn on: tracked again.
+    bot.handle(T._bot_cb(42, "rf:off", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "🔴 Referrals: OFF" in txt and "rf:on" in _cb_list(api.markups()[-1]), txt
+    bot.handle(T._bot_update(8306, "/start ref_8301", first_name="OffUser"))
+    bot.handle(T._bot_cb(42, "rf:on", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "🟢 Referrals: ON" in txt, txt
+    bot.handle(T._bot_update(8307, "/start ref_8301", first_name="NewUser"))
+    db = DB()
+    try:
+        assert db.conn.execute("SELECT 1 FROM bot_referrals WHERE referred_tg=8306").fetchone() is None, \
+            "no capture while referrals are OFF"
+        row = db.conn.execute("SELECT referrer_tg, status FROM bot_referrals WHERE referred_tg=8307").fetchone()
+        assert row and row["referrer_tg"] == 8301 and row["status"] == "invited"
+    finally:
+        db.close()
+    # Top referrers screen.
+    bot.handle(T._bot_cb(42, "rf:top", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "🏆 TOP REFERRERS" in txt, txt
+    assert "1. Alice — 👥 3 invited | ✅ 1 paid | 🏆 3 days" in txt, txt
+    assert "rf" in _cb_list(api.markups()[-1]) and "m:main" in _cb_list(api.markups()[-1])
+    T._assert_button_rules(api.markups()[-1], "top referrers screen")
+    # Referrer without an active plan (Old): reward is kept as a bonus plan; days = 5.
+    bot.handle(T._bot_update(8308, "/start ref_8304", first_name="BonusFriend"))
+    db = DB()
+    try:
+        row = db.conn.execute("SELECT referrer_tg, status FROM bot_referrals WHERE referred_tg=8308").fetchone()
+        assert row and row["referrer_tg"] == 8304 and row["status"] == "invited"
+        _insert_order(db, 8308, 450, datetime.now(timezone.utc), status="pending", code="CODE77777")
+        oid2 = pf.pending_order(db, 8308)["id"]
+        res = pf.grant_order(db, oid2)
+        assert res and res.get("reward"), res
+        rw = res["reward"]
+        assert rw["referrer_tg"] == 8304 and rw["days"] == 5, rw
+        assert rw["method"] == "bonus_sub", rw
+        sub = pf.get_subscription(db, 8304)
+        assert sub["status"] == "active" and sub["plan_label"] == "Referral Bonus", sub
+        assert int(sub["days_pending"]) == 5 and int(sub["amount"]) == 0, sub
+        assert pf.subscription_is_current(sub), sub
+        # The friend cannot earn a second reward, and Alice's plan is untouched.
+        _insert_order(db, 8308, 450, datetime.now(timezone.utc), status="pending", code="CODE88888")
+        oid3 = pf.pending_order(db, 8308)["id"]
+        res3 = pf.grant_order(db, oid3)
+        assert res3 and "reward" not in res3, res3
+        alice_sub = pf.get_subscription(db, 8301)
+        assert int(alice_sub["days_pending"]) == 0, alice_sub
+    finally:
+        db.close()
+    # Non-admin cannot use any referral admin action.
+    for cb in ("rf", "rf:off", "rf:on", "rf:days", "rf:top"):
+        api2 = T._FakeTelegram()
+        bot2 = T._make_bot(api2)
+        bot2.handle(T._bot_cb(8301, cb, first_name="Alice"))
+        assert "DEIZZEN only" in api2.last_text(), (cb, api2.last_text())
+    _clear_referral_state()
+    _purge_accounts(["refalice"])
+    T._bot_clean_slate()
+    _clear_referral_state()

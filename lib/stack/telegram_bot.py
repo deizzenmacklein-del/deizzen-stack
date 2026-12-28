@@ -103,7 +103,7 @@ ADMIN_CALLBACK_PREFIXES = (
     "rq", "rs", "rc", "rn", "us:", "ud:", "ua:", "pl", "aa:", "ad:",
     "af:", "sv", "so", "sw", "aj:", "bc", "ba:", "bd:", "alrt", "lg:",
     "bk", "bu:", "br:", "bf:", "mt", "aq:", "rr:", "tp:", "sp:", "sb:", "pr:",
-    "vx", "sa", "sl", "tb",
+    "vx", "sa", "sl", "tb", "rf",
 )
 ADMIN_CALLBACKS = ("ap", "soon:admin")
 OWNER_FLOWS = (
@@ -113,6 +113,7 @@ OWNER_FLOWS = (
     "admin_request_decline", "admin_add", "admin_account_speed",
     "paid_reply", "backup_time", "backup_days", "backup_days_pending",
     "backup_found", "vps_date", "alert_disk", "sales_search", "sales_msg",
+    "ref_days",
 )
 
 
@@ -1432,7 +1433,8 @@ def menu_markup(unread=0):
         [_btn("🖥️ Server Status", "ss"), _btn("💬 Support", "sp")],
         [_btn("💡 Tips & FAQ", "tf"), _btn("🔔 Notifications", "nt")],
         [_btn("⚙️ Alert Settings", "as"), _btn("👤 My Profile", "pf")],
-        [_btn("⬅️ Back", "up"), _btn("🏠 Main Menu", "m:main")],
+        [_btn("🎁 Invite a Friend", "iv"), _btn("⬅️ Back", "up")],
+        [_btn("🏠 Main Menu", "m:main")],
     ])
 
 
@@ -1706,7 +1708,7 @@ def user_panel_text(user):
 def user_panel_markup(unread=0):
     return inline([
         [_btn("🆕 Create Account", "db"), _btn("📋 Menu", "mn")],
-        [_btn("⬅️ Back", "m:main")],
+        [_btn("🎁 Invite a Friend", "iv"), _btn("⬅️ Back", "m:main")],
     ])
 
 
@@ -2148,9 +2150,9 @@ def admin_panel_markup(pending_count, renewal_count=0, topup_count=0, paid_count
         [_btn(f"💰 Paid Requests ({paid_count})", "pr:0"), _btn("🖥️ Server", "sv")],
         [_btn("🔔 Alerts", "alrt"), _btn("📢 Broadcast", "bc")],
         [_btn("💰 Sales", "sl"), _btn("🖥️ VPS Expiry", "vx")],
-        [_btn("🛡️ Torrent", "tb"), _btn("📜 Activity Log", "lg:0")],
-        [_btn("💾 Backup", "bk"), _btn("⏸️ Maintenance", "mt")],
-        [_btn("🏠 Main Menu", "m:main")],
+        [_btn("🛡️ Torrent", "tb"), _btn("🎁 Referrals", "rf")],
+        [_btn("📜 Activity Log", "lg:0"), _btn("💾 Backup", "bk")],
+        [_btn("⏸️ Maintenance", "mt"), _btn("🏠 Main Menu", "m:main")],
     ])
 
 
@@ -2474,6 +2476,7 @@ class Bot:
         db = self._db()
         try:
             from . import bot_store as bs
+            existing = bs.get_user(db, user_id)
             user = bs.upsert_user(db, user_id, first_name, username)
             is_owner = self._is_owner(user_id)
             self._ensure_start_keyboard(chat_id)
@@ -2485,6 +2488,13 @@ class Bot:
                 return
             if cmd == "/start" or text == START_KEY_TEXT:
                 self._save_state(db, chat_id, None)
+                parts = text.split()
+                if cmd == "/start" and len(parts) > 1 and parts[1].lower().startswith("ref_"):
+                    try:
+                        from . import referrals as rf
+                        rf.capture(db, user_id, parts[1], is_new=(existing is None))
+                    except Exception as exc:
+                        print(f"referral capture error: {exc!r}", file=sys.stderr, flush=True)
                 self._handle_start(db, chat_id, message_id, user, is_owner)
                 return
             # Typed input only matters inside an active flow.
@@ -2514,6 +2524,9 @@ class Bot:
                 return
             if flow == "sales_msg" and is_owner:
                 self._handle_sales_msg_text(db, chat_id, message_id, user, st, text)
+                return
+            if flow == "ref_days" and is_owner:
+                self._handle_ref_days_text(db, chat_id, message_id, user, text)
                 return
             if flow == "alert_disk" and is_owner:
                 self._handle_alert_disk_text(db, chat_id, message_id, user, text)
@@ -2703,7 +2716,7 @@ class Bot:
                          "admin_add", "admin_account_speed", "pay_msg",
                          "pay_review", "paid_reply", "backup_time", "backup_days",
                          "backup_days_pending", "backup_found", "vps_date",
-                         "alert_disk", "sales_search", "sales_msg"):
+                         "alert_disk", "sales_search", "sales_msg", "ref_days"):
                 _keep = ((_flow in ("renew", "topup") and data.startswith(("ren", "top")))
                          or (_flow == "timezone" and data.startswith("tz"))
                          or (_flow == "admin_add" and data.startswith("aa:add"))
@@ -2714,6 +2727,7 @@ class Bot:
                          or (_flow == "vps_date" and data.startswith("vx"))
                          or (_flow == "alert_disk" and data.startswith("sa"))
                          or (_flow in ("sales_search", "sales_msg") and data.startswith("sl"))
+                         or (_flow == "ref_days" and data.startswith("rf"))
                          or (_flow in ("pay_msg", "pay_review")
                              and data.startswith(("py:", "ct:")))
                          or (_flow in ("admin_change_amount", "admin_request_reply",
@@ -2743,6 +2757,11 @@ class Bot:
             elif data == "up":
                 if is_owner or status == "approved":
                     self._show(chat_id, message_id, user_panel_text(user), markup=user_panel_markup())
+                else:
+                    self._route_home(db, chat_id, message_id, user, is_owner)
+            elif data == "iv" or data.startswith("iv:"):
+                if is_owner or status == "approved":
+                    self._show_invite(db, chat_id, message_id, user)
                 else:
                     self._route_home(db, chat_id, message_id, user, is_owner)
             elif data == "spx":
@@ -2858,6 +2877,8 @@ class Bot:
                 self._handle_sales_callback(db, chat_id, message_id, user, data)
             elif data == "tb" or data.startswith("tb:"):
                 self._handle_torrent_callback(db, chat_id, message_id, user, data)
+            elif data == "rf" or data.startswith("rf:"):
+                self._handle_referrals_admin_callback(db, chat_id, message_id, user, data)
             elif data.startswith("lg:"):
                 try:
                     _pg = int(data.split(":", 1)[1])
@@ -4329,6 +4350,14 @@ class Bot:
                 self._show_admin_paid_handled(db, chat_id, message_id, order)
                 return
             sub = res["subscription"]
+            rw = res.get("reward")
+            if rw:
+                try:
+                    from . import referrals as rf
+                    self._send(rw["referrer_tg"], rf.welcome_reward(rw["days"]),
+                               markup=inline([[_btn("🏠 Main Menu", "m:main")]]))
+                except Exception:
+                    pass
             inc = pf.includes(order.get("access"), order.get("xray_proto"))
             try:
                 self._send(target["tg_id"],
@@ -9121,6 +9150,131 @@ class Bot:
             print(f"torrent startup error: {exc!r}", file=sys.stderr, flush=True)
         finally:
             db.close()
+
+    # -- referrals (feature 6) ------------------------------------------------
+    def _bot_username(self):
+        cached = getattr(self, "_username_cache", "")
+        if cached:
+            return cached
+        uname = str(self._cfg("BOT_USERNAME", "") or "").strip().lstrip("@")
+        if not uname:
+            fn = getattr(self.api, "_call", None)
+            if callable(fn):
+                try:
+                    res = fn("getMe", {})
+                    uname = str(((res or {}).get("result") or {}).get("username") or "").strip()
+                except Exception:
+                    uname = ""
+        if uname:
+            self._username_cache = uname
+        return uname
+
+    def _show_invite(self, db, chat_id, message_id, user, note=""):
+        from . import referrals as rf
+        tg = int(user["tg_id"])
+        stats = rf.user_stats(db, tg)
+        uname = self._bot_username()
+        link = rf.link_for(tg, uname)
+        txt = rf.invite_text(user.get("first_name"), tg, uname, stats,
+                             rf.reward_days(db), on=rf.is_on(db))
+        if note:
+            txt = f"{note}\n\n{txt}"
+        markup = inline([
+            [_btn("📤 Share Link", url=rf.share_url(link)), _btn("⬅️ Back", "up")],
+        ])
+        self._show(chat_id, message_id, txt, markup=markup)
+
+    def _show_referrals_admin(self, db, chat_id, message_id, note=""):
+        from . import referrals as rf
+        on = rf.is_on(db)
+        days = rf.reward_days(db)
+        tot = rf.totals(db)
+        lines = ["<b>🎁 REFERRALS</b>", ""]
+        if note:
+            lines += [note, ""]
+        lines += [
+            f"{'🟢' if on else '🔴'} Referrals: {'ON' if on else 'OFF'}",
+            f"🎁 Reward: {days} free days",
+            f"👥 Invited: {tot['invited']} | ✅ Paid: {tot['paid']}",
+            f"🏆 Days earned: {tot['days']}",
+        ]
+        top = rf.top_referrers(db, limit=1)
+        if top:
+            t = top[0]
+            lines.append(f"🥇 Top referrer: {esc(t['name'])} "
+                         f"({int(t['paid'])} paid, {int(t['days'])} days)")
+        else:
+            lines.append("🥇 Top referrer: none yet")
+        markup = inline([
+            [_btn("✏️ Change Days", "rf:days"),
+             _btn("🔴 Turn Off" if on else "🟢 Turn On", "rf:off" if on else "rf:on")],
+            [_btn("🏆 Top Referrers", "rf:top"), _btn("⬅️ Back", "ap")],
+        ])
+        self._show(chat_id, message_id, "\n".join(lines), markup=markup)
+
+    def _show_referral_top(self, db, chat_id, message_id):
+        from . import referrals as rf
+        rows = rf.top_referrers(db, limit=10)
+        lines = ["<b>🏆 TOP REFERRERS</b>", ""]
+        if not rows:
+            lines.append("No referrals yet. Share the INVITE A FRIEND link to start. 🚀")
+        else:
+            for i, r in enumerate(rows, 1):
+                lines.append(
+                    f"{i}. {esc(r['name'])} — 👥 {int(r['invited'])} invited | "
+                    f"✅ {int(r['paid'])} paid | 🏆 {int(r['days'])} days")
+        markup = inline([[_btn("⬅️ Back", "rf"), _btn("🏠 Main Menu", "m:main")]])
+        self._show(chat_id, message_id, "\n".join(lines), markup=markup)
+
+    def _handle_referrals_admin_callback(self, db, chat_id, message_id, admin, data):
+        from . import referrals as rf
+        from . import bot_store as bs
+        if data in ("rf", "rf:menu"):
+            self._show_referrals_admin(db, chat_id, message_id)
+            return
+        if data in ("rf:on", "rf:off"):
+            on = data == "rf:on"
+            rf.set_on(db, on)
+            bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.referral_toggle",
+                            "on" if on else "off")
+            note = "✅ Referrals are ON." if on else "⏸️ Referrals are OFF. No rewards are given."
+            self._show_referrals_admin(db, chat_id, message_id, note=note)
+            return
+        if data == "rf:days":
+            self._save_state(db, chat_id, {"flow": "ref_days"})
+            self._show(chat_id, message_id,
+                       "<b>✏️ REFERRAL REWARD DAYS</b>\n\n"
+                       "Send the free days a referrer earns for one paying friend (1–30). "
+                       "Example: 3",
+                       markup=inline([[_btn("⬅️ Back", "rf")]]))
+            return
+        if data == "rf:top":
+            self._show_referral_top(db, chat_id, message_id)
+            return
+        self._show_referrals_admin(db, chat_id, message_id)
+
+    def _handle_ref_days_text(self, db, chat_id, message_id, user, text):
+        from . import referrals as rf
+        from . import bot_store as bs
+        if not self._is_owner(user["tg_id"]):
+            self._save_state(db, chat_id, None)
+            self._route_home(db, chat_id, message_id, user, False)
+            return
+        try:
+            days = int(str(text).strip())
+        except (TypeError, ValueError):
+            days = 0
+        if days < 1 or days > rf.MAX_DAYS:
+            self._show(chat_id, message_id,
+                       "<b>✏️ REFERRAL REWARD DAYS</b>\n\n"
+                       "⚠️ Send a whole number from 1 to 30. Example: 3",
+                       markup=inline([[_btn("⬅️ Back", "rf")]]))
+            return
+        rf.set_reward_days(db, days)
+        self._save_state(db, chat_id, None)
+        bs.log_activity(db, f"tg:{user['tg_id']}", "bot.referral_days", str(days))
+        self._show_referrals_admin(db, chat_id, message_id,
+                                   note=f"✅ Reward set to {days} free days.")
 
     # -- sales dashboard (feature 4) -----------------------------------------
     def _sales_user_label(self, r):
