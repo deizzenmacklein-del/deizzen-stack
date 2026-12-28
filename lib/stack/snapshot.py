@@ -29,6 +29,7 @@ from . import backup_manager as bm
 KIND = "deizzen-full-snapshot"
 VERSION = "2"
 DB_ARCNAME = "var/lib/deizzen-stack/deizzen.db"
+SINGLE_FILE = "backup-latest.tar.gz"
 KEEP_FILES = 7
 TELEGRAM_DOWNLOAD_LIMIT = 20 * 1024 * 1024       # getFile limit for bots
 SIZE_WARN_BYTES = 18 * 1024 * 1024               # warn before that limit
@@ -181,9 +182,11 @@ def _db_snapshot_to(path, target_file):
         src.close()
 
 
-def create_snapshot(db=None, notes="", target_dir=None, now=None):
+def create_snapshot(db=None, notes="", target_dir=None, now=None, single=False):
     """Create one consistent full snapshot tar.gz.
 
+    With ``single=True`` the fixed file ``backup-latest.tar.gz`` is replaced
+    atomically. A failed backup leaves the previous good file untouched.
     Returns dict: filename, path, size_bytes, created_at, counts, digest,
     sha256, empty, settings.
     """
@@ -194,9 +197,24 @@ def create_snapshot(db=None, notes="", target_dir=None, now=None):
     bdir = Path(target_dir) if target_dir else bm.backups_dir()
     bdir.mkdir(parents=True, exist_ok=True)
     ts = _ts()
-    filename = f"backup-{ts}.tar.gz"
-    target = bdir / filename
+    if single:
+        filename = SINGLE_FILE
+        target = bdir / filename
+    else:
+        filename = f"backup-{ts}.tar.gz"
+        target = bdir / filename
+        if target.exists():
+            i = 1
+            while target.exists():
+                filename = f"backup-{ts}-{i}.tar.gz"
+                target = bdir / filename
+                i += 1
     tmpdir = Path(tempfile.mkdtemp(prefix="deizzen-snapshot-"))
+    write_target = target
+    if single:
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{SINGLE_FILE}.", suffix=".tmp", dir=str(bdir))
+        os.close(fd)
+        write_target = Path(tmp_name)
     try:
         snap_db = tmpdir / "deizzen.db"
         _db_snapshot_to(db.path, snap_db)
@@ -221,7 +239,7 @@ def create_snapshot(db=None, notes="", target_dir=None, now=None):
             os.chmod(snap_db, 0o600)
         except OSError:
             pass
-        with tarfile.open(target, "w:gz") as tf:
+        with tarfile.open(write_target, "w:gz") as tf:
             for name, payload in (
                     ("manifest.json", json.dumps(manifest, indent=2).encode() + b"\n"),
                     ("settings.json", json.dumps(settings, indent=2).encode() + b"\n")):
@@ -231,9 +249,15 @@ def create_snapshot(db=None, notes="", target_dir=None, now=None):
                 tf.addfile(info, io.BytesIO(payload))
             tf.add(str(snap_db), arcname=DB_ARCNAME)
         try:
-            os.chmod(target, 0o600)
+            os.chmod(write_target, 0o600)
         except OSError:
             pass
+        if single:
+            os.replace(write_target, target)
+            try:
+                os.chmod(target, 0o600)
+            except OSError:
+                pass
         return {
             "filename": filename, "path": str(target),
             "size_bytes": target.stat().st_size,
@@ -243,9 +267,14 @@ def create_snapshot(db=None, notes="", target_dir=None, now=None):
         }
     except Exception:
         try:
-            target.unlink()
+            write_target.unlink()
         except OSError:
             pass
+        if not single:
+            try:
+                target.unlink()
+            except OSError:
+                pass
         raise
     finally:
         try:
@@ -266,6 +295,32 @@ def prune_snapshots(keep=KEEP_FILES, target_dir=None):
                    key=lambda p: p.stat().st_mtime, reverse=True)
     removed = []
     for p in files[max(0, int(keep)):]:
+        try:
+            p.unlink()
+            removed.append(p.name)
+        except OSError:
+            pass
+    return removed
+
+
+def prune_single_snapshots(target_dir=None):
+    """Keep the one full backup file and remove older full snapshots.
+
+    Legacy tar backups (safety backups) are left alone; only files with the
+    full-snapshot manifest are removed.
+    """
+    bdir = Path(target_dir) if target_dir else bm.backups_dir()
+    removed = []
+    for p in bdir.glob("backup-*.tar.gz"):
+        if p.name == SINGLE_FILE:
+            continue
+        try:
+            with tarfile.open(p, "r:gz") as tf:
+                manifest = json.loads(tf.extractfile("manifest.json").read().decode())
+            if not isinstance(manifest, dict) or manifest.get("kind") != KIND:
+                continue
+        except Exception:
+            continue
         try:
             p.unlink()
             removed.append(p.name)
@@ -781,8 +836,41 @@ def _doc_from_message(msg):
     return doc
 
 
+def _edit_pinned_document(api, admin_id, msg_id, filename, raw_bytes, caption):
+    """Replace the file inside the existing pinned message (same message).
+
+    Returns the result dict when Telegram accepted the edit, else None so
+    the caller can fall back to send + pin + delete.
+    """
+    fn = getattr(api, "edit_document_message", None)
+    if not callable(fn) or not msg_id:
+        return None
+    try:
+        res = fn(int(admin_id), int(msg_id), filename, raw_bytes, caption=caption)
+    except Exception:
+        return None
+    if not isinstance(res, dict) or res.get("ok") is False:
+        return None
+    result = res.get("result") if isinstance(res.get("result"), dict) else res
+    mid = result.get("message_id") if isinstance(result, dict) else None
+    if res.get("ok") is True or mid is not None:
+        return {"message_id": mid or int(msg_id),
+                "document": _doc_from_message(res) or {"file_name": filename},
+                "edited": True}
+    return None
+
+
 def upload_and_pin(api, admin_id, filename, raw_bytes, caption, old_msg_id=None):
-    """Send the snapshot document to the admin chat and pin it (one pin)."""
+    """Keep one pinned backup: update its file in place, or replace it."""
+    if old_msg_id:
+        edited = _edit_pinned_document(api, admin_id, old_msg_id, filename,
+                                       raw_bytes, caption)
+        if edited:
+            # Keep the updated message pinned (a no-op when it already is).
+            _api_call(api, "pinChatMessage", {
+                "chat_id": int(admin_id), "message_id": edited["message_id"],
+                "disable_notification": True})
+            return edited
     result = api.send_document(int(admin_id), filename, raw_bytes, caption=caption)
     doc = _doc_from_message(result)
     msg_id = result.get("result", {}).get("message_id") if isinstance(result, dict) else None

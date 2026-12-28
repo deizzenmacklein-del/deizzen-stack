@@ -364,12 +364,32 @@ def _ensure_owner_row(conn, admin):
         return False
 
 
+def _pinned_file(client, admin):
+    """Return (file_name, message_id) of the admin chat's pinned message."""
+    chat = client.call("getChat", {"chat_id": admin})
+    pin = (chat or {}).get("pinned_message") or {}
+    doc = pin.get("document") or {}
+    return str(doc.get("file_name") or ""), pin.get("message_id")
+
+
 def _restore_from_pin(db, client, admin, state, state_file):
     """Restore a pinned backup if one exists. Returns (state, restored, count)."""
     chat = client.call("getChat", {"chat_id": admin})
     pin = (chat or {}).get("pinned_message") or {}
     doc = pin.get("document") or {}
-    if doc.get("file_name") != NAME:
+    pinned_name = str(doc.get("file_name") or "")
+    if pinned_name != NAME:
+        if pinned_name.startswith("backup-") and pinned_name.endswith(".tar.gz"):
+            # The single full backup is pinned and already contains bot_users.
+            # Mark local sync ready so bot restarts never re-check or upload
+            # a second bot-users.json file over that pin.
+            new_state = {"ready": True, "msg": state.get("msg"),
+                         "hash": digest(users(db.conn))}
+            try:
+                save_state(new_state, state_file)
+            except Exception:
+                pass
+            return new_state, False, 0
         return state, False, 0
     file_id = doc.get("file_id")
     if not file_id:
@@ -472,21 +492,34 @@ def run_sync(restore_only=False, enable_timer=False):
             new_hash = digest(rows)
             if new_hash != state.get("hash"):
                 client = TelegramClient(token)
-                old_msg = state.get("msg")
-                msg_id = _upload_document(client, admin, rows)
-                # Pin the replacement BEFORE touching the old message. If the
-                # pin call fails, the old pinned backup is still the pinned one.
-                client.call("pinChatMessage", {"chat_id": admin, "message_id": msg_id,
-                                               "disable_notification": "true"})
-                if old_msg and old_msg != msg_id:
-                    try:
-                        client.call("deleteMessage", {"chat_id": admin, "message_id": old_msg})
-                    except Exception:
-                        pass
-                state = {"ready": True, "msg": msg_id, "hash": new_hash}
-                save_state(state, state_file)
-                result["saved"] = True
-                result["message"] = f"Saved {len(rows)} users"
+                pinned_name = ""
+                try:
+                    pinned_name, _pinned_msg = _pinned_file(client, admin)
+                except Exception:
+                    pinned_name = ""
+                if pinned_name.startswith("backup-") and pinned_name.endswith(".tar.gz"):
+                    # One full backup is pinned and already contains the
+                    # bot_users table. Never upload a second file or replace
+                    # that pin with bot-users.json.
+                    state = {"ready": True, "msg": state.get("msg"), "hash": new_hash}
+                    save_state(state, state_file)
+                    result["message"] = "Full backup is pinned; users are saved inside it"
+                else:
+                    old_msg = state.get("msg")
+                    msg_id = _upload_document(client, admin, rows)
+                    # Pin the replacement BEFORE touching the old message. If the
+                    # pin call fails, the old pinned backup is still the pinned one.
+                    client.call("pinChatMessage", {"chat_id": admin, "message_id": msg_id,
+                                                   "disable_notification": "true"})
+                    if old_msg and old_msg != msg_id:
+                        try:
+                            client.call("deleteMessage", {"chat_id": admin, "message_id": old_msg})
+                        except Exception:
+                            pass
+                    state = {"ready": True, "msg": msg_id, "hash": new_hash}
+                    save_state(state, state_file)
+                    result["saved"] = True
+                    result["message"] = f"Saved {len(rows)} users"
             if enable_timer:
                 timer_ok, detail = enable_timer_systemd()
                 result["timer_enabled"] = timer_ok

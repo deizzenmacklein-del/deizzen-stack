@@ -28,14 +28,11 @@ chk "stack.conf exists"        test -f /etc/deizzen-stack/stack.conf
 chk "xray config valid"        xray -test -config /usr/local/etc/xray/config.json
 chk "nginx config valid"       nginx -t
 chk "expiry timer active"      systemctl is-active deizzen-stack-expiry.timer
-chk "bandwidth timer active"   systemctl is-active deizzen-stack-bandwidth.timer
-chk "SSH usage timer active"   systemctl is-active deizzen-stack-ssh-usage.timer
+chk "usage collector active"   systemctl is-active deizzen-stack-usage.service
 chk "expiry service file"      test -f /etc/systemd/system/deizzen-stack-expiry.service
-chk "bandwidth service file"   test -f /etc/systemd/system/deizzen-stack-bandwidth.service
-chk "SSH usage service file"   test -f /etc/systemd/system/deizzen-stack-ssh-usage.service
+chk "usage service file"       test -f /etc/systemd/system/deizzen-stack-usage.service
 chk_output "expiry worker runs" python3 /opt/deizzen-stack/lib/stack/expiry_worker.py
-chk_output "bandwidth worker runs" python3 /opt/deizzen-stack/lib/stack/bandwidth_worker.py
-chk_output "SSH usage worker runs" python3 /opt/deizzen-stack/lib/stack/ssh_usage_worker.py
+chk_output "usage worker runs" python3 /opt/deizzen-stack/lib/stack/usage_worker.py
 if [[ -x /usr/local/bin/menu && -f /etc/deizzen-stack/stack.conf ]]; then
     DOMAIN=$(awk -F= '$1=="DOMAIN" {print $2; exit}' /etc/deizzen-stack/stack.conf)
     if [[ -n "$DOMAIN" ]]; then

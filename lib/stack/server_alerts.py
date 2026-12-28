@@ -26,8 +26,7 @@ SERVICE_META = {
     "Nginx": ("nginx", "Nginx"),
     "SSH-HTTP": ("helper", "SSH-HTTP"),
     "Expiry timer": ("helper", "Expiry timer"),
-    "BW timer": ("helper", "BW timer"),
-    "SSH usage": ("helper", "SSH usage"),
+    "Usage collector": ("helper", "Usage collector"),
 }
 RESTART_UNITS = {
     "svc:OpenSSH": "ssh",
@@ -35,8 +34,7 @@ RESTART_UNITS = {
     "svc:Nginx": "nginx",
     "svc:SSH-HTTP": "deizzen-ssh-http",
     "svc:Expiry timer": "deizzen-stack-expiry.timer",
-    "svc:BW timer": "deizzen-stack-bandwidth.timer",
-    "svc:SSH usage": "deizzen-stack-ssh-usage.timer",
+    "svc:Usage collector": "deizzen-stack-usage.service",
 }
 
 
@@ -292,6 +290,10 @@ def tick(db, send, tz_name="Africa/Nairobi", now=None, checks=None):
     muted = is_muted(db, now_dt)
     clock = _clock(now_dt, tz_name)
     items = collect(db, checks=checks)
+    # Drop open alerts left by the retired minute timers; the single usage
+    # collector replaces them, so they must not stay in the alert menu.
+    for retired in ("svc:BW timer", "svc:SSH usage"):
+        state.pop(retired, None)
     events = []
     for item in items:
         aid = item["id"]

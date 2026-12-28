@@ -363,6 +363,37 @@ class TelegramAPI:
         return self._send_multipart_file("sendDocument", "document", chat_id,
                                          filename, data_bytes, caption=caption, timeout=30)
 
+    def edit_document_message(self, chat_id, message_id, filename, data_bytes, caption=None):
+        """Replace the file in an existing message (keeps one pinned backup)."""
+        import json as _json
+        import uuid as _uuid
+        boundary = "----deizzen" + _uuid.uuid4().hex
+        def _field(name, value):
+            return (f"--{boundary}\r\nContent-Disposition: form-data; "
+                    f"name=\"{name}\"\r\n\r\n{value}\r\n").encode()
+        media = {"type": "document", "media": "attach://backup", "parse_mode": "HTML"}
+        if caption:
+            media["caption"] = caption
+        body = _field("chat_id", str(chat_id))
+        body += _field("message_id", str(message_id))
+        body += _field("media", _json.dumps(media))
+        body += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                 f"name=\"backup\"; filename=\"{filename}\"\r\n"
+                 f"Content-Type: application/gzip\r\n\r\n").encode()
+        body += bytes(data_bytes) + f"\r\n--{boundary}--\r\n".encode()
+        url = f"{API_BASE}/bot{self.token}/editMessageMedia"
+        req = urllib.request.Request(
+            url, data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                return json.loads(resp.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as exc:
+            err = RuntimeError(f"telegram editMessageMedia HTTP {exc.code}")
+            err.code = exc.code
+            raise err from None
+
     def send_photo(self, chat_id, filename, png_bytes, caption=None):
         """sendPhoto via multipart upload (QR code shown whole in chat)."""
         return self._send_multipart_file("sendPhoto", "photo", chat_id, filename,
@@ -9862,8 +9893,17 @@ class Bot:
             snap["created_at"], snap["counts"], tz)
         with open(snap["path"], "rb") as fh:
             raw = fh.read()
+        old_id = None
+        try:
+            pinned = sn.find_pinned_backup(self.api, int(self.admin_id))
+            if pinned and pinned.get("message_id") is not None:
+                old_id = pinned["message_id"]
+        except Exception:
+            pinned = None
+        if old_id is None:
+            old_id = st.get("pin_msg")
         return sn.upload_and_pin(self.api, int(self.admin_id), snap["filename"], raw, cap,
-                                 old_msg_id=st.get("pin_msg"))
+                                 old_msg_id=old_id)
 
     def _show_backup_restore_list(self, db, chat_id, message_id):
         from . import snapshot as sn
@@ -9896,7 +9936,7 @@ class Bot:
         text = ("<b>⚙️ BACKUP SETTINGS</b>\n\n"
                 f"{'🟢 Auto-backup: ON' if auto_on else '🔴 Auto-backup: OFF'}\n"
                 f"🕒 Daily backup time: {esc(daily_at)} ({esc(tz)})\n"
-                "📦 Files kept: 7\n\n"
+                "📦 One backup file, updated on every backup\n\n"
                 "Auto-backup runs when data changes (checked every minute), "
                 "and once daily at your time.")
         toggle = _btn("🔴 Turn Auto OFF", "bu:auto") if auto_on else _btn("🟢 Turn Auto ON", "bu:auto")
@@ -9931,7 +9971,7 @@ class Bot:
             bs.ensure_owner(db, int(self.admin_id),
                             (admin or {}).get("first_name") or "Deizzen",
                             (admin or {}).get("username") or "")
-            snap = sn.create_snapshot(db, notes="telegram bot manual backup")
+            snap = sn.create_snapshot(db, notes="telegram bot manual backup", single=True)
         except Exception as exc:
             self._show(chat_id, message_id,
                        f"💙 Backup failed: {esc(str(exc))}\n\nOld backups were not changed 🙏",
@@ -9956,7 +9996,7 @@ class Bot:
             st["pin_file"] = snap["filename"]
             self._backup_state_save(db, st)
             try:
-                sn.prune_snapshots()
+                sn.prune_single_snapshots()
             except Exception:
                 pass
         bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.backup_export", snap["filename"])
@@ -10129,6 +10169,14 @@ class Bot:
                                       "filename": filename}
             bstate["digest"] = sn.digest(fresh)
             bstate["last_at"] = sn._now()
+            try:
+                pinned_now = sn.find_pinned_backup(self.api, int(self.admin_id))
+                if pinned_now and pinned_now.get("message_id") is not None:
+                    bstate["pin_msg"] = pinned_now["message_id"]
+                    if pinned_now.get("file_name"):
+                        bstate["pin_file"] = pinned_now["file_name"]
+            except Exception:
+                pass
             self._backup_state_save(fresh, bstate)
             res = {"restored": int(rebuild.get("restored") or 0), "failed": failed}
             if suggested > 0 and bs.get_setting(fresh, "backup_days_key", "") != key:
@@ -10214,7 +10262,11 @@ class Bot:
                                      (int(self.admin_id),)).fetchone()[0]
             if cnt["accounts"] or int(others):
                 return None
-            if self._backup_state(db).get("fresh"):
+            st = self._backup_state(db)
+            if (st.get("fresh") or st.get("last_at") or st.get("pin_msg")
+                    or st.get("last_restore")):
+                # This server already has a backup history; a restart after a
+                # backup must not look like a new VPS.
                 return None
             doc = sn.find_pinned_backup(self.api, int(self.admin_id))
             if not doc:
@@ -10312,7 +10364,7 @@ class Bot:
                     self._backup_state_save(db, st)
                 return None
             try:
-                snap = sn.create_snapshot(db, notes="automatic backup")
+                snap = sn.create_snapshot(db, notes="automatic backup", single=True)
             except Exception:
                 return None
             caption = sn.pinned_caption(snap["created_at"], snap["counts"], tz_name)
@@ -10337,7 +10389,7 @@ class Bot:
                 st["last_daily"] = today
             self._backup_state_save(db, st)
             try:
-                sn.prune_snapshots()
+                sn.prune_single_snapshots()
             except Exception:
                 pass
             bs.log_activity(db, f"tg:{self.admin_id}", "bot.backup_auto", snap["filename"])

@@ -1321,13 +1321,22 @@ def test_services_module():
         pass
 
 def test_services_has_timers():
-    from stack.services_ui import MANAGED
-    units = [u for u, _ in MANAGED]
+    from unittest.mock import patch
+    from stack import services_ui as svc
+    units = [u for u, _ in svc.MANAGED]
     assert "xray" in units
     assert "nginx" in units
     assert any("expiry.timer" in u for u in units)
-    assert any("bandwidth.timer" in u for u in units)
-    assert any("ssh-usage.timer" in u for u in units)
+    # The single 5-second usage collector replaced the retired minute timers.
+    assert "deizzen-stack-usage.service" in units
+    assert "deizzen-users-sync.timer" in units
+    assert not any("bandwidth.timer" in u or "ssh-usage.timer" in u for u in units)
+    # Healthy VPS: every unit shown in the menu is active (6 / 6).
+    with patch.object(svc, "_is_active", return_value=True), \
+         patch.object(svc, "_is_enabled", return_value=True):
+        s = svc.summary()
+    assert s["total"] == 6 and s["active"] == 6, s
+    assert all(r["active"] for r in s["rows"]), s["rows"]
 
 def test_updater_copy_and_fix_detection():
     import tempfile
@@ -7887,6 +7896,54 @@ def test_users_sync_restore_and_backup_with_fake_telegram():
         api.close()
 
 
+def test_users_sync_keeps_pinned_single_full_backup():
+    from unittest.mock import patch
+    from stack import users_sync
+    from stack.db import DB
+    api = _FakeTelegramServer()
+    try:
+        root = TEST_DIR / "users-sync-single-pin"
+        shutil.rmtree(root, ignore_errors=True)
+        root.mkdir(parents=True)
+        envp = root / "bot.env"
+        envp.write_text(f"BOT_TOKEN={api.token}\nADMIN_ID={api.ADMIN}\n")
+        dbp = root / "deizzen.db"
+        statep = root / "users-sync.json"
+        lockp = root / "sync.lock"
+        api.reset(pinned_id=501)
+        api.pinned_name = "backup-latest.tar.gz"
+        env = {"DEIZZEN_BOT_ENV": str(envp), "DEIZZEN_USERS_SYNC_DB": str(dbp),
+               "DEIZZEN_USERS_SYNC_STATE": str(statep), "DEIZZEN_USERS_SYNC_LOCK": str(lockp),
+               "DEIZZEN_USERS_SYNC_API": api.url}
+        with patch.dict(os.environ, env, clear=False):
+            # Startup gate sees the single full backup pinned: no restore, no
+            # upload and no pin change; local sync state becomes ready.
+            result = users_sync.run_sync(restore_only=True)
+            assert result["ok"] and not result["restored"], result
+            assert api.methods() == ["getChat"], api.methods()
+            assert api.pinned_id == 501 and not api.documents and not api.pins and not api.deleted
+            state = json.loads(statep.read_text())
+            assert state["ready"] is True and state["msg"] is None and state["hash"], state
+            # Users change: still no bot-users.json and no pin replacement.
+            db = DB(path=str(dbp))
+            db.conn.execute(
+                "INSERT INTO bot_users(tg_id,first_name,username,status,plan_id,joined_at,updated_at) "
+                "VALUES(7211,'Solo','solo','approved',2,'2026-01-05T00:00:00Z','2026-01-05T00:00:00Z')")
+            db.conn.commit()
+            db.close()
+            api.calls.clear()
+            result = users_sync.run_sync()
+            assert result["ok"] and not result["saved"], result
+            assert "Full backup is pinned" in result.get("message", ""), result
+            assert api.methods() == ["getChat"], api.methods()
+            assert api.pinned_id == 501 and not api.documents and not api.pins and not api.deleted
+            state2 = json.loads(statep.read_text())
+            assert state2["ready"] is True and state2["hash"] != state["hash"], state2
+            assert api.last_server_error is None, api.last_server_error
+    finally:
+        api.close()
+
+
 def test_users_sync_failed_restore_never_touches_pinned_backup():
     import sqlite3
     import subprocess as sp
@@ -9228,6 +9285,7 @@ def main():
     run("users_sync_failed_restore_keeps_backup", test_users_sync_failed_restore_never_touches_pinned_backup)
     run("users_sync_timer_conditions_installer_rerun", test_users_sync_timer_requires_bot_env_and_installer_rerun_is_safe)
     run("users_sync_startup_updater_menu", test_users_sync_startup_gate_updater_and_menu_after_install)
+    run("users_sync_keeps_pinned_single_full_backup", test_users_sync_keeps_pinned_single_full_backup)
     # Paid subscription flow (plans -> payment -> admin approval -> terms -> accounts).
     if str(Path(__file__).resolve().parent) not in sys.path:
         sys.path.insert(0, str(Path(__file__).resolve().parent))

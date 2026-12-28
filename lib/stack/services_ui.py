@@ -9,8 +9,8 @@ MANAGED = [
     ("nginx", "TLS reverse proxy"),
     ("deizzen-ssh-http", "SSH-over-HTTP relay (port 80)"),
     ("deizzen-stack-expiry.timer", "Expiry timer (15 min)"),
-    ("deizzen-stack-bandwidth.timer", "Bandwidth timer (15 min)"),
-    ("deizzen-stack-ssh-usage.timer", "SSH usage timer (1 min)"),
+    ("deizzen-stack-usage.service", "Usage collector (Xray + SSH, every 5 s)"),
+    ("deizzen-users-sync.timer", "Bot users backup (every 2 min)"),
 ]
 
 FORBIDDEN_STOP = {"ssh", "sshd", "ssh.service"}

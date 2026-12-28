@@ -26,6 +26,8 @@ def register(suite_module):
          test_backup_bot_flow_admin_only_empty_damaged),
         ("backup_auto_tick_and_pinned_found_startup",
          test_backup_auto_tick_and_pinned_found_startup),
+        ("backup_single_file_and_in_place_pin_update",
+         test_backup_single_file_and_in_place_pin_update),
         ("backup_restore_skips_bot_env_and_keeps_admin_owner",
          test_backup_restore_skips_bot_env_and_keeps_admin_owner),
         ("vps_expiry_screen_dates_admin_only",
@@ -634,6 +636,105 @@ def test_backup_auto_tick_and_pinned_found_startup():
     _purge_accounts(["bkpinned1", "bkauto1", "bkauto2", "bkauto3"])
     from stack import state as st
     _state_set(SERVER_MESSAGE="", VPS_EXPIRY="")
+
+
+def test_backup_single_file_and_in_place_pin_update():
+    from stack.db import DB
+    from stack import snapshot as sn, backup_manager as bm
+    T = TS
+
+    class PinAPI(T._FakeTelegram):
+        def __init__(self):
+            super().__init__()
+            self.pin = None
+            self.edits = []
+            self.calls = []
+            self.pending = None
+
+        def _call(self, method, payload=None, timeout=20):
+            self.calls.append(method)
+            if method == "getChat":
+                result = {"id": 42}
+                if self.pin:
+                    result["pinned_message"] = {
+                        "message_id": self.pin[0],
+                        "document": {"file_id": "F1", "file_name": self.pin[1]},
+                    }
+                return {"ok": True, "result": result}
+            if method == "pinChatMessage":
+                mid = int(payload["message_id"])
+                if self.pin is None:
+                    self.pin = (mid, self.pending[0], self.pending[1])
+                elif self.pin[0] == mid:
+                    self.pin = (mid, self.pending[0], self.pending[1])
+                return {"ok": True, "result": True}
+            if method == "deleteMessage":
+                return {"ok": True, "result": True}
+            return {"ok": True, "result": True}
+
+        def send_document(self, chat_id, filename, data_bytes, caption=None):
+            self.documents.append((chat_id, filename, len(data_bytes or b""), caption))
+            mid = 700 + len(self.documents)
+            self.pending = (filename, data_bytes)
+            return {"ok": True, "result": {"message_id": mid,
+                                           "document": {"file_name": filename}}}
+
+        def edit_document_message(self, chat_id, message_id, filename, data_bytes, caption=None):
+            self.edits.append((int(message_id), filename, len(data_bytes or b"")))
+            self.pin = (int(message_id), filename, data_bytes)
+            self.pending = (filename, data_bytes)
+            return {"ok": True, "result": {"message_id": int(message_id),
+                                           "document": {"file_name": filename}}}
+
+    T._bot_clean_slate()
+    _clear_backup_settings()
+    _cleanup_backups()
+    api = PinAPI()
+    bot = T._make_bot(api)
+    try:
+        db = DB()
+        T._db_ssh_account(db, "bksingle1", days=10, password="pw-single")
+        db.close()
+        # Manual backup creates one fixed file and pins it.
+        bot.handle(T._bot_cb(42, "bu:now", first_name="Deizzen"))
+        assert "Backup sent" in api.last_text(), api.last_text()
+        files = [p.name for p in bm.backups_dir().glob("backup-*.tar.gz")]
+        assert files == [sn.SINGLE_FILE], files
+        assert len(api.documents) == 1 and api.documents[0][1] == sn.SINGLE_FILE
+        assert api.pin and api.pin[0] == 701 and api.pin[1] == sn.SINGLE_FILE
+        db = DB()
+        st = bot._backup_state(db)
+        assert st.get("pin_msg") == 701 and st.get("last_at"), st
+        db.close()
+        # Next backup overwrites the same file and edits the same pinned
+        # message; it must not send or pin a new file.
+        db = DB()
+        T._db_ssh_account(db, "bksingle2", days=10, password="pw-single2")
+        db.close()
+        snap2 = bot._tick_auto_backup()
+        assert snap2 and snap2["filename"] == sn.SINGLE_FILE, snap2
+        assert len(api.documents) == 1, "second backup sent a new file"
+        assert api.edits and api.edits[-1][0] == 701 and api.edits[-1][1] == sn.SINGLE_FILE, api.edits
+        files = [p.name for p in bm.backups_dir().glob("backup-*.tar.gz")]
+        assert files == [sn.SINGLE_FILE], files
+        ok, detail, meta = sn.verify_snapshot(bm.backups_dir() / sn.SINGLE_FILE)
+        assert ok and meta.get("notes") == "automatic backup", detail
+        assert meta.get("counts", {}).get("ssh") == 2, meta.get("counts")
+        assert api.pin[0] == 701 and api.pin[1] == sn.SINGLE_FILE
+        # After a backup, a bot restart must not show BACKUP FOUND again,
+        # even when the server has no accounts yet (admin only).
+        db = DB()
+        db.conn.execute("DELETE FROM accounts")
+        db.conn.commit()
+        db.close()
+        sent_before = len(api.sent)
+        assert bot.startup_backup_check() is None
+        assert len(api.sent) == sent_before, "restart showed a backup prompt"
+    finally:
+        _cleanup_backups()
+        _clear_backup_settings()
+        _purge_accounts(["bksingle1", "bksingle2"])
+        T._bot_clean_slate()
 
 
 def test_backup_restore_skips_bot_env_and_keeps_admin_owner():

@@ -58,7 +58,7 @@ def _restart_all():
 
 def _pause_all():
     _clear(); w = ui.box_w()
-    print(f"  {ui.L}⚠ This will STOP xray, nginx, ssh-http, and both timers.{ui.R}")
+    print(f"  {ui.L}⚠ This will STOP xray, nginx, ssh-http, the usage collector, and the timers.{ui.R}")
     print(f"  {ui.L}SSH stays running — you won't lose access.{ui.R}")
     try:
         c = input(f"  {ui.C}Continue? [y/N]: {ui.R}").strip().lower()
