@@ -905,11 +905,11 @@ def trial_xray_markup():
 def trial_limit_text(first_name="there"):
     name = esc(first_name or "there")
     return (f"<b>🎁 You've used your trial accounts, {name}.</b>\n"
-            "Subscribe to Standard to create more.")
+            "Tap 💳 View Plans to subscribe and create more.")
 
 
 def trial_limit_markup(back="up"):
-    return inline([[_btn("⭐ Subscribe", "sub"), _btn("⬅️ Back", back)]])
+    return inline([[_btn("💳 View Plans", "py"), _btn("⬅️ Back", back)]])
 
 
 def _caps_name(first_name="there"):
@@ -1255,8 +1255,8 @@ def contact_text(post=False):
             "💬 Chat here in the bot\n"
             f"✈️ Telegram: <a href=\"{pf.CONTACT_TELEGRAM}\">{pf.CONTACT_HANDLE}</a>\n"
             f"🟢 WhatsApp: <a href=\"{pf.CONTACT_WHATSAPP}\">{pf.CONTACT_PHONE}</a>\n"
-            f"☎️ Call: <a href=\"tel:{pf.CONTACT_PHONE}\">{pf.CONTACT_PHONE}</a>\n"
-            f"✉️ SMS: <a href=\"sms:{pf.CONTACT_PHONE}\">{pf.CONTACT_PHONE}</a>")
+            f"☎️ Call: {pf.CONTACT_PHONE}\n"
+            f"✉️ SMS: {pf.CONTACT_PHONE}")
 
 
 def contact_markup(post, token):
@@ -1343,24 +1343,6 @@ def admin_paid_reply_prompt_text(user):
     name = esc((user or {}).get("first_name") or "the user")
     return (f"<b>💬 Reply to {name}</b>\n\n"
             "Type your answer below. It goes to the user right away ✍️")
-
-
-def subscribe_sent_text(first_name="there"):
-    name = esc(first_name or "there")
-    return (f"<b>⭐ Standard subscription request sent, {name}!</b>\n\n"
-            "DEIZZEN will check it and reply soon.")
-
-
-def subscribe_pending_text(first_name="there"):
-    name = esc(first_name or "there")
-    return (f"<b>⭐ Standard request already waiting, {name}</b>\n\n"
-            "DEIZZEN will approve or decline it soon.")
-
-
-def subscribe_already_text(first_name="there"):
-    name = esc(first_name or "there")
-    return (f"<b>⭐ You're already on Standard, {name}!</b>\n\n"
-            "Your plan allows 2 accounts per user.")
 
 
 def subscribe_result_text(first_name="there", approved=True):
@@ -2579,7 +2561,8 @@ class Bot:
                 self._handle_support_text(db, chat_id, message_id, user, text)
                 return
             if flow == "renew":
-                self._handle_renew_text(db, chat_id, message_id, user, st, text)
+                self._save_state(db, chat_id, None)
+                self._show_paid_plans(db, chat_id, message_id, user, is_owner)
                 return
             if flow == "topup":
                 self._handle_topup_text(db, chat_id, message_id, user, st, text)
@@ -2779,15 +2762,19 @@ class Bot:
                     self._show(chat_id, message_id, menu_text(user.get("first_name")), markup=menu_markup())
                 else:
                     self._route_home(db, chat_id, message_id, user, is_owner)
-            elif data in ("rt", "ren", "top"):
+            elif data == "top":
                 if is_owner or status == "approved":
                     self._save_state(db, chat_id, None)
-                    if data == "ren":
-                        self._show_renew_list(db, chat_id, message_id, user)
-                    elif data == "top":
-                        self._show_topup_list(db, chat_id, message_id, user)
-                    else:
-                        self._show_renew_list(db, chat_id, message_id, user)
+                    self._show_topup_list(db, chat_id, message_id, user)
+                else:
+                    self._route_home(db, chat_id, message_id, user, is_owner)
+            elif data in ("rt", "ren") or data.startswith(("ren:", "rt:")):
+                # Renew opens the new paid plans and payment flow. Old renewal
+                # buttons from earlier messages land here too and never create
+                # an old renewal request.
+                if is_owner or status == "approved":
+                    self._save_state(db, chat_id, None)
+                    self._show_paid_plans(db, chat_id, message_id, user, is_owner)
                 else:
                     self._route_home(db, chat_id, message_id, user, is_owner)
             elif data == "tz" or data.startswith("tz:"):
@@ -2867,7 +2854,8 @@ class Bot:
             elif data.startswith("sv") or data.startswith("so") or data.startswith("sw"):
                 self._handle_server_callback(db, chat_id, message_id, user, data)
             elif data == "sub":
-                self._handle_subscribe(db, chat_id, message_id, user)
+                # Old Subscribe button from earlier messages opens the plans.
+                self._show_paid_plans(db, chat_id, message_id, user, is_owner)
             elif data == "tr" or data.startswith("tr:"):
                 self._handle_trial_callback(db, chat_id, message_id, user, is_owner, data)
             elif data.startswith("sb:"):
@@ -3333,56 +3321,9 @@ class Bot:
             return
         self._show_trial_home(db, chat_id, message_id, user)
 
-    def _handle_subscribe(self, db, chat_id, message_id, user):
-        from . import bot_store as bs
-        is_owner = self._is_owner(user["tg_id"])
-        if not self._can_create(user, is_owner):
-            self._route_home(db, chat_id, message_id, user, is_owner)
-            return
-        first = (user.get("first_name") if user else "") or "there"
-        plan = _plan_for(db, user) or {}
-        back = inline([[_btn("👤 My Profile", "pf"), _btn("⬅️ Back", "up")]])
-        if (plan.get("name") or "").lower() == "standard" or is_owner:
-            self._show(chat_id, message_id, subscribe_already_text(first), markup=back)
-            return
-        pending = bs.pending_subscription(db, user["tg_id"])
-        if pending:
-            self._show(chat_id, message_id, subscribe_pending_text(first), markup=back)
-            return
-        sub = bs.create_subscription(db, user["tg_id"])
-        tst = bs.trial_state(db, user["tg_id"])
-        lines = [
-            "<b>📨 Standard subscription request</b>", "",
-            f"👤 User: {esc(_user_label(user))} · <code>{user['tg_id']}</code>",
-            "📦 Plan: Standard",
-            "📂 Accounts: 2 per user",
-        ]
-        if tst.get("ends_at"):
-            tz_name = self._user_tz_name(db, user)
-            lines.append(f"⏳ Trial ends: {esc(_fmt_local_datetime(tst['ends_at'], tz_name))} "
-                         f"({esc(tz_name)})")
-        admin_markup = inline([
-            [_btn("✅ Approve", f"sb:a:{sub['id']}"), _btn("🚫 Decline", f"sb:d:{sub['id']}")],
-            [_btn("🛡️ Admin Panel", "ap")],
-        ])
-        delivered = True
-        try:
-            self._send(int(self.admin_id), "\n".join(lines), markup=admin_markup)
-        except Exception:
-            delivered = False
-        try:
-            bs.notify(db, int(self.admin_id), "subscription_request",
-                      f"⭐ Standard request from {_user_label(user)} ({user['tg_id']})")
-        except Exception:
-            pass
-        bs.log_activity(db, f"tg:{user['tg_id']}", "bot.subscribe_request", str(sub["id"]))
-        note = subscribe_sent_text(first) if delivered else (
-            f"<b>⭐ Standard subscription request saved, {esc(first)}</b>\n\n"
-            "DEIZZEN will see it soon.")
-        self._show(chat_id, message_id, note,
-                   markup=inline([[_btn("👤 My Profile", "pf"), _btn("🏠 Main Menu", "m:main")]]))
-
     def _handle_subscription_callback(self, db, chat_id, message_id, admin, data):
+        # Legacy only: resolves old pending Standard requests from old admin
+        # messages. New requests cannot be created; users never reach this.
         from . import bot_store as bs
         parts = data.split(":")
         if len(parts) != 3 or parts[1] not in ("a", "d"):
@@ -4964,37 +4905,6 @@ class Bot:
         self._show(chat_id, message_id, "\n".join(lines).rstrip(), markup=inline(rows))
 
     # -- separate Renew and Top Up flows -----------------------------------
-    def _show_renew_list(self, db, chat_id, message_id, user):
-        from . import bot_store as bs
-        include_terminal = self._is_owner(user["tg_id"])
-        accts = self._visible_accounts(db, user, include_terminal=include_terminal)
-        first = (user.get("first_name") or "") or "there"
-        name = esc(first)
-        if not accts:
-            self._show(chat_id, message_id,
-                       "<b>🗓️ Renew</b>\n\n"
-                       f"You don't have any accounts yet, {name} 🌱 Tap 🆕 Create Account and I'll help you get started 😊",
-                       markup=inline([[_btn("🆕 Create Account", "db"), _btn("⬅️ Back", "mn")],
-                                      [_btn("🏠 Main Menu", "m:main")]]))
-            return
-        tz_name = self._user_tz_name(db, user)
-        lines = ["<b>🗓️ Renew</b>", "",
-                 f"Pick the account to renew, {name} 😊 You choose the days, then DEIZZEN checks it ✅", ""]
-        rows = []
-        for a in accts:
-            proto = PROTO_TITLE.get(a["protocol"], a["protocol"].upper())
-            _exp, left = _days_left(a.get("expires_at"), tz_name)
-            lines.append(f"{self._acct_status_dot(a)} {esc(a['username'])} · {esc(proto)} · "
-                         f"{esc(_fmt_days(left))} left · expires {esc(_fmt_date(a.get('expires_at'), tz_name))}")
-            if bs.pending_renewal(db, a["id"]):
-                rows.append([_btn(f"⌛ {a['username']} · pending", f"ac:{a['id']}"),
-                             _btn(f"📄 {a['username']}", f"ac:{a['id']}")])
-            else:
-                rows.append([_btn(f"🗓️ {a['username']} · {proto}", f"ren:a:{a['id']}"),
-                             _btn(f"📄 {a['username']}", f"ac:{a['id']}")])
-        rows.append([_btn("⬅️ Back", "mn"), _btn("🏠 Main Menu", "m:main")])
-        self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
-
     def _show_topup_list(self, db, chat_id, message_id, user):
         from . import bot_store as bs
         include_terminal = self._is_owner(user["tg_id"])
@@ -5029,68 +4939,6 @@ class Bot:
 
     def _request_account(self, db, user, raw_id):
         return self._owned_account(db, user, raw_id, include_terminal=self._is_owner(user["tg_id"]))
-
-    def _show_renew_days_prompt(self, db, chat_id, message_id, user, row, note=None, error=None):
-        aid = int(row["id"])
-        first = (user.get("first_name") or "") or "there"
-        cur_st = self._load_state(db, chat_id) or {}
-        keep_msg = cur_st.get("message") if cur_st.get("flow") == "renew" else ""
-        self._save_state(db, chat_id, {"flow": "renew", "step": "days",
-                                       "account_id": aid, "message": keep_msg or ""})
-        lines = [f"<b>🗓️ Renew {esc(row['username'])}</b>", ""]
-        if note:
-            lines += [note, ""]
-        if error:
-            lines += [error, ""]
-        lines += ["How many days do you want to ask for?", "",
-                  "Tap 7 or 30 days, or tap ✏️ Type days and send a number ✍️"]
-        rows = [
-            [_btn("⏱️ 7 days", f"ren:d:{aid}:7"), _btn("⏱️ 30 days", f"ren:d:{aid}:30")],
-            [_btn("✏️ Type days", f"ren:o:{aid}"), _btn("❌ Cancel", "ren:c")],
-            [_btn("⬅️ Back", "ren"), _btn("🏠 Main Menu", "m:main")],
-        ]
-        self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
-
-    def _show_renew_message_prompt(self, db, chat_id, message_id, user, row, days, note=None, error=None):
-        aid = int(row["id"])
-        self._save_state(db, chat_id, {"flow": "renew", "step": "message",
-                                       "account_id": aid, "days": int(days), "message": ""})
-        lines = ["<b>💬 Message for DEIZZEN (optional)</b>", ""]
-        if note:
-            lines += [note, ""]
-        if error:
-            lines += [error, ""]
-        lines += [f"Account: <code>{esc(row['username'])}</code>",
-                  f"Asking for: <code>{int(days)} days</code>", "",
-                  "Type a short message, or tap ⏭️ Skip ✍️"]
-        rows = [
-            [_btn("⏭️ Skip", "ren:skip"), _btn("❌ Cancel", "ren:c")],
-            [_btn("⬅️ Back", f"ren:a:{aid}"), _btn("🏠 Main Menu", "m:main")],
-        ]
-        self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
-
-    def _show_renew_review(self, db, chat_id, message_id, user, st):
-        row = self._request_account(db, user, st.get("account_id"))
-        if not row:
-            self._save_state(db, chat_id, None)
-            self._show_renew_list(db, chat_id, message_id, user)
-            return
-        tz_name = self._user_tz_name(db, user)
-        days = int(st.get("days") or 0)
-        message = str(st.get("message") or "").strip()
-        self._save_state(db, chat_id, {"flow": "renew", "step": "review",
-                                       "account_id": row["id"], "days": days, "message": message})
-        proto = PROTO_TITLE.get(row["protocol"], str(row["protocol"]).upper())
-        msg_txt = f'"{message}"' if message else "—"
-        lines = ["<b>🗓️ Renewal request</b>", "",
-                 f"Account: <code>{esc(row['username'])}</code> ({esc(proto)}) · expires {esc(_fmt_date(row.get('expires_at'), tz_name))}",
-                 f"Asking for: <code>{days} days</code>",
-                 f"Message: <code>{esc(msg_txt)}</code>"]
-        rows = [
-            [_btn("📤 Send Request", "ren:send"), _btn("✏️ Edit", "ren:edit")],
-            [_btn("❌ Cancel", "ren:c")],
-        ]
-        self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
 
     def _show_topup_gb_prompt(self, db, chat_id, message_id, user, row, note=None, error=None):
         from . import bot_store as bs
@@ -5167,14 +5015,14 @@ class Bot:
 
     def _handle_user_request_callback(self, db, chat_id, message_id, user, data):
         from . import bot_store as bs
+        if data in ("ren", "rt") or data.startswith(("ren:", "rt:")):
+            self._save_state(db, chat_id, None)
+            self._show_paid_plans(db, chat_id, message_id, user, self._is_owner(user["tg_id"]))
+            return
         include_terminal = self._is_owner(user["tg_id"])
         first = (user.get("first_name") or "") or "there"
         name = esc(first)
         parts = data.split(":")
-        if data == "ren":
-            self._save_state(db, chat_id, None)
-            self._show_renew_list(db, chat_id, message_id, user)
-            return
         if data == "top":
             self._save_state(db, chat_id, None)
             self._show_topup_list(db, chat_id, message_id, user)
@@ -5183,105 +5031,6 @@ class Bot:
         action = parts[1] if len(parts) > 1 else ""
         arg = parts[2] if len(parts) > 2 else ""
         extra = parts[3] if len(parts) > 3 else ""
-        if kind == "ren":
-            if action == "a":
-                row = self._request_account(db, user, arg)
-                if not row:
-                    self._save_state(db, chat_id, None)
-                    self._show_renew_list(db, chat_id, message_id, user)
-                    return
-                if bs.pending_renewal(db, row["id"]):
-                    self._save_state(db, chat_id, None)
-                    self._show(chat_id, message_id,
-                               f"<b>⌛ Already requested</b>\n\nNo worries, {name}! 🤗 Your renewal for "
-                               f"<code>{esc(row['username'])}</code> is already waiting for DEIZZEN ✨",
-                               markup=inline([[_btn("⬅️ Back", "ren"), _btn("🏠 Main Menu", "m:main")]]))
-                    return
-                days = int(extra) if extra.isdigit() and int(extra) > 0 else None
-                if days and action == "d":
-                    self._show_renew_message_prompt(db, chat_id, message_id, user, row, days)
-                else:
-                    self._show_renew_days_prompt(db, chat_id, message_id, user, row)
-                return
-            if action == "d":
-                row = self._request_account(db, user, arg)
-                if not row or not extra.isdigit() or int(extra) < 1:
-                    self._show_renew_list(db, chat_id, message_id, user)
-                    return
-                self._show_renew_message_prompt(db, chat_id, message_id, user, row, int(extra))
-                return
-            if action == "o":
-                row = self._request_account(db, user, arg)
-                if not row:
-                    self._show_renew_list(db, chat_id, message_id, user)
-                    return
-                self._save_state(db, chat_id, {"flow": "renew", "step": "days_input",
-                                               "account_id": row["id"], "message": ""})
-                self._show(chat_id, message_id,
-                           f"<b>✏️ Type days for {esc(row['username'])}</b>\n\n"
-                           "Send a whole number of days above 0, for example: 14 ✍️",
-                           markup=inline([[_btn("⬅️ Back", f"ren:a:{row['id']}"), _btn("❌ Cancel", "ren:c")],
-                                          [_btn("🏠 Main Menu", "m:main")]]))
-                return
-            if action == "skip":
-                st = self._load_state(db, chat_id) or {}
-                if st.get("flow") != "renew" or st.get("step") != "message":
-                    self._show_renew_list(db, chat_id, message_id, user)
-                    return
-                st["message"] = ""
-                self._show_renew_review(db, chat_id, message_id, user, st)
-                return
-            if action == "edit":
-                st = self._load_state(db, chat_id) or {}
-                row = self._request_account(db, user, st.get("account_id"))
-                if not row:
-                    self._show_renew_list(db, chat_id, message_id, user)
-                    return
-                self._show_renew_days_prompt(db, chat_id, message_id, user, row,
-                                             note=f"Current pick: <code>{int(st.get('days') or 0)} days</code> ✏️")
-                return
-            if action == "c":
-                self._save_state(db, chat_id, None)
-                self._show_renew_list(db, chat_id, message_id, user)
-                return
-            if action == "send":
-                st = self._load_state(db, chat_id) or {}
-                if st.get("flow") != "renew" or st.get("step") != "review":
-                    self._show_renew_list(db, chat_id, message_id, user)
-                    return
-                row = self._request_account(db, user, st.get("account_id"))
-                days = int(st.get("days") or 0)
-                message = str(st.get("message") or "").strip()[:300]
-                if not row or days < 1:
-                    self._save_state(db, chat_id, None)
-                    self._show_renew_list(db, chat_id, message_id, user)
-                    return
-                if bs.pending_renewal(db, row["id"]):
-                    self._save_state(db, chat_id, None)
-                    self._show(chat_id, message_id,
-                               f"<b>⌛ Already requested</b>\n\nNo worries, {name}! 🤗 Your renewal for "
-                               f"<code>{esc(row['username'])}</code> is already waiting for DEIZZEN ✨",
-                               markup=inline([[_btn("⬅️ Back", "ren"), _btn("🏠 Main Menu", "m:main")]]))
-                    return
-                req = bs.create_renewal(db, user["tg_id"], row["id"], days, message=message)
-                rid = req["id"] if req else 0
-                bs.log_activity(db, f"tg:{user['tg_id']}", "bot.renewal_request", str(row["username"]))
-                self._save_state(db, chat_id, None)
-                self._notify_admin(
-                    f"<b>🗓️ Renewal request</b>\n👤 {esc(_user_label(user))} · <code>{user['tg_id']}</code>\n"
-                    f"👤 {esc(row['username'])} ({esc(row['protocol'].upper())}) · +{days} days\n"
-                    f"💬 {esc(message or '—')}",
-                    markup=inline([[_btn("👤 Review Renewal", f"rr:v:{rid}")],
-                                   [_btn("🛡️ Admin Panel", "ap")]]))
-                self._show(chat_id, message_id,
-                           f"<b>✅ Renewal request sent</b>\n\n"
-                           f"All set, {name}! 🎉 I asked DEIZZEN to add {days} days to "
-                           f"<code>{esc(row['username'])}</code> ✨ We'll message you here as soon as it's checked 🤝",
-                           markup=inline([[_btn("📂 My Accounts", "ma"), _btn("🗓️ Renew", "ren")],
-                                          [_btn("🏠 Main Menu", "m:main")]]))
-                return
-            self._show_renew_list(db, chat_id, message_id, user)
-            return
         # Top-up callbacks
         if action == "a":
             row = self._request_account(db, user, arg)
@@ -5347,35 +5096,6 @@ class Bot:
                                       [_btn("🏠 Main Menu", "m:main")]]))
             return
         self._show_topup_list(db, chat_id, message_id, user)
-
-    def _handle_renew_text(self, db, chat_id, message_id, user, st, text):
-        if not self._can_create(user, self._is_owner(user["tg_id"])):
-            self._save_state(db, chat_id, None)
-            self._route_home(db, chat_id, message_id, user, self._is_owner(user["tg_id"]))
-            return
-        row = self._request_account(db, user, st.get("account_id"))
-        if not row:
-            self._save_state(db, chat_id, None)
-            self._show_renew_list(db, chat_id, message_id, user)
-            return
-        step = st.get("step") or "days"
-        first = (user.get("first_name") or "") or "there"
-        if step in ("days", "days_input"):
-            days = _parse_days_answer(text)
-            if days is None or days > 3650:
-                self._show_renew_days_prompt(
-                    db, chat_id, message_id, user, row,
-                    error="<b>💙 Oops — let's try that again</b>\n\n"
-                          f"No worries, {esc(first)}! Please send a whole number of days above 0 — for example: 14 😊")
-                return
-            self._show_renew_message_prompt(db, chat_id, message_id, user, row, days)
-            return
-        if step == "message":
-            message = str(text or "").strip()[:300]
-            st["message"] = message
-            self._show_renew_review(db, chat_id, message_id, user, st)
-            return
-        self._show_renew_list(db, chat_id, message_id, user)
 
     def _handle_topup_text(self, db, chat_id, message_id, user, st, text):
         is_owner = self._is_owner(user["tg_id"])

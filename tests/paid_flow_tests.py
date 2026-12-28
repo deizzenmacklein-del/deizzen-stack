@@ -23,6 +23,8 @@ def register(suite_module):
         ("paid_flow_reminders_once_restart_timezone", test_paid_flow_reminders_once_restart_timezone),
         ("paid_flow_contact_and_inbot_chat", test_paid_flow_contact_and_inbot_chat),
         ("paid_flow_backup_restore", test_paid_flow_backup_restore),
+        ("paid_flow_no_user_button_old_standard_request",
+         test_paid_flow_no_user_button_reaches_old_standard_request),
     ]
 
 
@@ -1061,8 +1063,8 @@ def test_paid_flow_contact_and_inbot_chat():
         "💬 Chat here in the bot\n"
         f'✈️ Telegram: <a href="{pf.CONTACT_TELEGRAM}">{pf.CONTACT_HANDLE}</a>\n'
         f'🟢 WhatsApp: <a href="{pf.CONTACT_WHATSAPP}">{pf.CONTACT_PHONE}</a>\n'
-        f'☎️ Call: <a href="tel:{pf.CONTACT_PHONE}">{pf.CONTACT_PHONE}</a>\n'
-        f'✉️ SMS: <a href="sms:{pf.CONTACT_PHONE}">{pf.CONTACT_PHONE}</a>')
+        f'☎️ Call: {pf.CONTACT_PHONE}\n'
+        f'✉️ SMS: {pf.CONTACT_PHONE}')
     post_text = (
         "<b>⏳ TAKING A LITTLE LONG?</b>\n\n"
         "We're sorry for the wait 🙏 Your payment\n"
@@ -1071,10 +1073,17 @@ def test_paid_flow_contact_and_inbot_chat():
         "💬 Chat here in the bot\n"
         f'✈️ Telegram: <a href="{pf.CONTACT_TELEGRAM}">{pf.CONTACT_HANDLE}</a>\n'
         f'🟢 WhatsApp: <a href="{pf.CONTACT_WHATSAPP}">{pf.CONTACT_PHONE}</a>\n'
-        f'☎️ Call: <a href="tel:{pf.CONTACT_PHONE}">{pf.CONTACT_PHONE}</a>\n'
-        f'✉️ SMS: <a href="sms:{pf.CONTACT_PHONE}">{pf.CONTACT_PHONE}</a>')
+        f'☎️ Call: {pf.CONTACT_PHONE}\n'
+        f'✉️ SMS: {pf.CONTACT_PHONE}')
     assert "https://t.me/deizzen" in pre_text and "https://wa.me/254114489522" in pre_text
-    assert "tel:+254114489522" in pre_text and "sms:+254114489522" in pre_text
+    # Telegram does not reliably open tel:/sms: links from message text, so
+    # the Call and SMS numbers are plain text (no anchors).
+    assert (f"☎️ Call: {pf.CONTACT_PHONE}" in pre_text
+            and f"✉️ SMS: {pf.CONTACT_PHONE}" in pre_text)
+    assert "tel:" not in pre_text and "sm" + "s:" not in pre_text
+    assert (f"☎️ Call: {pf.CONTACT_PHONE}" in post_text
+            and f"✉️ SMS: {pf.CONTACT_PHONE}" in post_text)
+    assert "tel:" not in post_text and "sm" + "s:" not in post_text
     try:
         # Before payment: payment screen -> Contact Admin -> Back to payment.
         bot.handle(T._bot_cb(tg, "py:go:fl31:full:vless", first_name="John"))
@@ -1143,6 +1152,120 @@ def test_paid_flow_contact_and_inbot_chat():
             db.close()
     finally:
         T._bot_clean_slate()
+
+
+# ---------------------------------------------------------------- test 9
+
+def test_paid_flow_no_user_button_reaches_old_standard_request():
+    # Every user Subscribe/View Plans/Renew button opens the new plans screen
+    # or is refused. No user button or old callback creates an old Standard
+    # subscription request or an old renewal request. Admin-only manual grant
+    # buttons stay refused for normal users.
+    import inspect
+    from stack.db import DB
+    from stack import bot_store as bs
+    from stack import paid_flow as pf
+    from stack import telegram_bot as tb
+    T = TS
+    T._bot_clean_slate()
+    api = T._FakeTelegram()
+    bot = T._make_bot(api)
+    tg = 9921
+    T._approve_via_handlers(bot, api, tg, "John", "john")
+    db = DB()
+    try:
+        # Put the approved user on the trial limit screen (both slots used).
+        now = datetime.now(timezone.utc)
+        ends = (now + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        bs.grant_trial(db, tg)
+        db.conn.execute(
+            "UPDATE bot_users SET trial_ssh_used=1, trial_xray_used=1, "
+            "trial_started_at=?, trial_ends_at=? WHERE tg_id=?",
+            (_iso(now), ends, tg))
+        db.conn.execute("DELETE FROM operations WHERE action LIKE 'bot.%'")
+        db.conn.execute("DELETE FROM bot_notifications WHERE tg_id IN (?,?)", (tg, 42))
+        db.conn.commit()
+    finally:
+        db.close()
+    # The old Standard request handler is gone.
+    assert not hasattr(bot, "_handle_subscribe")
+    assert "Standard subscription request" not in inspect.getsource(tb)
+    # Screen scan: no user markup has a "sub" or "sb:" button.
+    flat = []
+    for name, fn in inspect.getmembers(tb, inspect.isfunction):
+        if not name.endswith("_markup") or name.startswith("admin_"):
+            continue
+        sig = inspect.signature(fn)
+        if any(p.default is inspect.Parameter.empty for p in sig.parameters.values()):
+            continue
+        try:
+            markup = fn()
+        except Exception:
+            continue
+        for row in (markup.get("inline_keyboard", []) if isinstance(markup, dict) else []):
+            for b in row:
+                flat.append((name, b.get("text", ""), b.get("callback_data")))
+    for extra_name, extra in (("main_markup", tb.main_markup(False)),
+                              ("main_markup_owner", tb.main_markup(True)),
+                              ("welcome_approved", tb.welcome_markup("approved")),
+                              ("welcome_pending", tb.welcome_markup("pending"))):
+        for row in extra.get("inline_keyboard", []):
+            for b in row:
+                flat.append((extra_name, b.get("text", ""), b.get("callback_data")))
+    assert len(flat) > 20, len(flat)
+    bad = [(n, t, c) for n, t, c in flat
+           if c == "sub" or (c or "").startswith("sb:") or "Subscribe to Standard" in t]
+    assert bad == [], bad
+    # Trial limit screen: wording is new and its forward button opens plans.
+    limit_text = tb.trial_limit_text("John")
+    assert "Tap 💳 View Plans to subscribe and create more." in limit_text
+    assert "Subscribe to Standard" not in limit_text
+    limit_btns = T._paid_btns(tb.trial_limit_markup())
+    assert [(b["text"], b.get("callback_data")) for b in limit_btns] == [
+        ("💳 View Plans", "py"), ("⬅️ Back", "up")]
+    bot.handle(T._bot_cb(tg, "db", first_name="John"))
+    assert "You've used your trial accounts" in api.last_text(), api.last_text()
+    assert T._last_callbacks(api) == ["py", "up"], T._last_callbacks(api)
+    bot.handle(T._bot_cb(tg, "py", first_name="John"))
+    assert "DEIZZEN SUBSCRIPTION PLANS" in api.last_text(), api.last_text()
+    # Renew opens the new plans and reaches the payment screen.
+    bot.handle(T._bot_cb(tg, "ren", first_name="John"))
+    assert "DEIZZEN SUBSCRIPTION PLANS" in api.last_text(), api.last_text()
+    bot.handle(T._bot_cb(tg, "py:p:fl31", first_name="John"))
+    assert "Which Xray type would you like?" in api.last_text(), api.last_text()
+    bot.handle(T._bot_cb(tg, "py:xv:vless:fl31", first_name="John"))
+    assert ("YOUR ORDER" in api.last_text() and "1 Month (31 days)" in api.last_text()
+            and "Ksh 450" in api.last_text()), api.last_text()
+    bot.handle(T._bot_cb(tg, "py:go:fl31:full:vless", first_name="John"))
+    assert "PAY VIA M-PESA" in api.last_text(), api.last_text()
+    # Every old user callback also lands on the new plans screen and creates
+    # no old Standard or renewal request (and never a pending order).
+    for cb in ("sub", "ren", "rt", "ren:a:1", "ren:a:99999", "ren:d:1:30",
+               "ren:o:1", "ren:edit", "ren:skip", "ren:send", "ren:c", "ren:latest"):
+        bot.handle(T._bot_cb(tg, cb, first_name="John"))
+        assert "DEIZZEN SUBSCRIPTION PLANS" in api.last_text(), (cb, api.last_text())
+        T._assert_button_rules(api.markups()[-1], f"plans {cb}")
+    # Manual admin grant buttons are admin-only.
+    for cb in ("pr:g:1", "pr:r:1", "rr:a:1", "rr:d:1", "tp:a:1", "sb:a:1", "sb:d:1",
+               "ad:ren:1"):
+        bot.handle(T._bot_cb(tg, cb, first_name="John"))
+        assert "DEIZZEN only" in api.last_text(), (cb, api.last_text())
+    db = DB()
+    try:
+        assert bs.pending_subscription(db, tg) is None
+        assert db.conn.execute("SELECT COUNT(*) FROM bot_subscriptions WHERE tg_id=?",
+                               (tg,)).fetchone()[0] == 0
+        assert bs.list_pending_renewals(db) == []
+        assert pf.pending_order(db, tg) is None
+        assert db.conn.execute("SELECT COUNT(*) FROM bot_notifications WHERE kind='subscription_request'"
+                               ).fetchone()[0] == 0
+        assert db.conn.execute("SELECT COUNT(*) FROM operations WHERE action IN "
+                               "('bot.subscribe_request','bot.renewal_request')").fetchone()[0] == 0
+    finally:
+        db.close()
+    assert not any("Standard subscription request" in t for _c, t, _m in api.sent)
+    assert not any("Renewal request" in t for _c, t, _m in api.sent)
+    T._bot_clean_slate()
 
 
 # ---------------------------------------------------------------- test 8

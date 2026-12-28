@@ -2527,13 +2527,13 @@ def test_telegram_bot_phase3_my_accounts_profile_notifications():
 
 
 def test_telegram_bot_phase3_renewal_flow():
-    # Renewal: user requests -> owner notified -> owner approves ->
-    # days added + user notified; decline path too; non-admin replay
-    # of the decision buttons is refused.
+    # User Renew now opens the new paid plans; the old renewal request cannot
+    # be created from any user button. Admin-only review of a legacy pending
+    # request still works (approve adds days, decline does not); non-admin
+    # replay of the decision buttons is refused.
     from stack.db import DB
     from stack import xray_accounts as xa
     from stack import bot_store as bs
-    from datetime import datetime, timezone, timedelta
     _bot_clean_slate()
     _approve_user(4201, "Ren", "ren")
     db = DB()
@@ -2546,24 +2546,20 @@ def test_telegram_bot_phase3_renewal_flow():
         db.close()
     api = _FakeTelegram()
     bot = _make_bot(api)
-    # Renew flow: pick account -> 30 days -> message -> review -> Send.
-    bot.handle(_bot_cb(4201, f"ren:a:{rid}", first_name="Ren"))
-    assert "Renew renacct1" in api.last_text(), api.last_text()
-    bot.handle(_bot_cb(4201, f"ren:d:{rid}:30", first_name="Ren"))
-    assert "Message for DEIZZEN (optional)" in api.last_text(), api.last_text()
-    bot.handle(_bot_cb(4201, "ren:skip", first_name="Ren"))
-    assert "Renewal request" in api.last_text() and "30 days" in api.last_text(), api.last_text()
-    bot.handle(_bot_cb(4201, "ren:send", first_name="Ren"))
-    assert "Renewal request sent" in api.last_text(), api.last_text()
-    assert any("Renewal request" in t for _c, t, _m in api.sent), api.sent
-    # Second tap: already pending, still one pending row.
-    bot.handle(_bot_cb(4201, f"ren:a:{rid}", first_name="Ren"))
-    assert "Already requested" in api.last_text(), api.last_text()
+    # Old renew buttons and callbacks open the new plans and make no request.
+    for cb in ("ren", f"ren:a:{rid}", f"ren:d:{rid}:30", f"ren:o:{rid}",
+               "ren:edit", "ren:skip", "ren:send", "ren:c", "rt"):
+        bot.handle(_bot_cb(4201, cb, first_name="Ren"))
+        text = api.last_text()
+        assert "DEIZZEN SUBSCRIPTION PLANS" in text, (cb, text)
+        _assert_button_rules(api.markups()[-1], f"renew opens plans {cb}")
     db = DB()
     try:
-        pending = bs.list_pending_renewals(db)
-        assert len(pending) == 1 and pending[0]["days"] == 30, pending
-        renewal_id = pending[0]["id"]
+        assert bs.list_pending_renewals(db) == []
+        assert not any("Renewal request" in t for _c, t, _m in api.sent), [t for _c, t, _m in api.sent]
+        # A legacy pending request (made before this update) is still reviewed
+        # and granted by the admin only.
+        renewal_id = bs.create_renewal(db, 4201, rid, 30)["id"]
     finally:
         db.close()
     # Non-admin replaying the approve button: refused, nothing changes.
@@ -2586,7 +2582,7 @@ def test_telegram_bot_phase3_renewal_flow():
         assert bs.pending_renewal(db, rid) is None
         notes = [n["text"] for n in bs.recent_notifications(db, 4201)]
         assert any("renewal" in n.lower() and "approved" in n.lower() for n in notes), notes
-        # Decline path: new request, owner declines (optional reason skipped), expiry unchanged.
+        # Decline path: new legacy request, owner declines (optional reason skipped), expiry unchanged.
         bs.create_renewal(db, 4201, rid, 30)
         pending2 = bs.pending_renewal(db, rid)
     finally:
@@ -3594,63 +3590,41 @@ def test_telegram_bot_renew_topup_flow():
     cbs = _last_callbacks(api)
     assert "ren" in cbs and "top" in cbs and "rt" not in cbs, cbs
     _assert_button_rules(api.markups()[-1], "user menu")
-    # Renew list: own accounts only.
+    # Renew opens the new paid plans and payment flow, never the old request.
     bot.handle(_bot_cb(8001, "ren", first_name="Tina"))
     text = api.last_text()
-    assert "<b>🗓️ Renew</b>" in text and "tinaacct1" in text and "tinafree1" in text, text
-    assert "otheracct2" not in text, text
-    _assert_button_rules(api.markups()[-1], "renew list")
+    assert "DEIZZEN SUBSCRIPTION PLANS" in text and "Ksh 450" in text, text
+    _assert_button_rules(api.markups()[-1], "renew plans")
     cbs = _last_callbacks(api)
-    assert f"ren:a:{aid}" in cbs and f"ren:a:{oid}" not in cbs and "rt" not in cbs, cbs
-    # Another user's account cannot be renewed by replay.
-    bot.handle(_bot_cb(8001, f"ren:a:{oid}", first_name="Tina"))
-    assert "otheracct2" not in api.last_text() and "Renew" in api.last_text(), api.last_text()
-    # Renew: account -> 30 days -> typed message -> review (sample layout).
-    bot.handle(_bot_cb(8001, f"ren:a:{aid}", first_name="Tina"))
-    assert "Renew tinaacct1" in api.last_text(), api.last_text()
-    assert _last_rows(api) == [["⏱️ 7 days", "⏱️ 30 days"], ["✏️ Type days", "❌ Cancel"],
-                               ["⬅️ Back", "🏠 Main Menu"]], _last_rows(api)
-    _assert_button_rules(api.markups()[-1], "renew days")
-    bot.handle(_bot_cb(8001, f"ren:d:{aid}:30", first_name="Tina"))
-    assert "Message for DEIZZEN (optional)" in api.last_text() and "30 days" in api.last_text(), api.last_text()
-    assert _last_rows(api) == [["⏭️ Skip", "❌ Cancel"], ["⬅️ Back", "🏠 Main Menu"]], _last_rows(api)
-    _assert_button_rules(api.markups()[-1], "renew message")
-    bot.handle(_bot_update(8001, "Please extend, I travel next week", first_name="Tina"))
+    assert "py:p:fl31" in cbs and not any(c.startswith("ren:") for c in cbs), cbs
+    bot.handle(_bot_cb(8001, "py:p:fl31", first_name="Tina"))
+    assert "Which Xray type would you like?" in api.last_text() and "Ksh 450" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(8001, "py:xv:vless:fl31", first_name="Tina"))
     text = api.last_text()
-    assert "<b>🗓️ Renewal request</b>" in text, text
-    assert "Account: <code>tinaacct1</code> (VLESS) · expires " in text, text
-    assert "Asking for: <code>30 days</code>" in text, text
-    assert 'Message: <code>"Please extend, I travel next week"</code>' in text, text
-    assert _last_rows(api) == [["📤 Send Request", "✏️ Edit"], ["❌ Cancel"]], _last_rows(api)
-    _assert_button_rules(api.markups()[-1], "renew review")
-    # Edit -> days prompt; pick 30, Skip clears the message.
-    bot.handle(_bot_cb(8001, "ren:edit", first_name="Tina"))
-    assert "Renew tinaacct1" in api.last_text(), api.last_text()
-    bot.handle(_bot_cb(8001, f"ren:d:{aid}:30", first_name="Tina"))
-    bot.handle(_bot_cb(8001, "ren:skip", first_name="Tina"))
-    assert "Message: <code>—</code>" in api.last_text(), api.last_text()
-    # Custom typed days: invalid refused kindly, then 30 accepted + message.
-    bot.handle(_bot_cb(8001, "ren:edit", first_name="Tina"))
-    bot.handle(_bot_cb(8001, f"ren:o:{aid}", first_name="Tina"))
-    assert "Type days for tinaacct1" in api.last_text(), api.last_text()
-    _assert_button_rules(api.markups()[-1], "renew type days")
-    bot.handle(_bot_update(8001, "0", first_name="Tina"))
-    assert "Oops" in api.last_text() and "whole number of days" in api.last_text(), api.last_text()
-    bot.handle(_bot_update(8001, "30", first_name="Tina"))
-    bot.handle(_bot_update(8001, "Please extend, I travel next week", first_name="Tina"))
-    bot.handle(_bot_cb(8001, "ren:send", first_name="Tina"))
-    assert "Renewal request sent" in api.last_text(), api.last_text()
+    assert ("YOUR ORDER" in text and "1 Month (31 days)" in text
+            and "SSH + VLESS" in text and "Ksh 450" in text), text
+    bot.handle(_bot_cb(8001, "py:go:fl31:full:vless", first_name="Tina"))
+    assert "PAY VIA M-PESA" in api.last_text() and "Ksh 450" in api.last_text(), api.last_text()
+    # Old renewal callbacks from earlier messages open the plans too. They
+    # never create a renewal request or show another user's account.
+    for cb in (f"ren:a:{aid}", f"ren:a:{oid}", f"ren:d:{aid}:30", f"ren:o:{aid}",
+               "ren:edit", "ren:skip", "ren:send", "ren:c", "rt"):
+        bot.handle(_bot_cb(8001, cb, first_name="Tina"))
+        text = api.last_text()
+        assert "DEIZZEN SUBSCRIPTION PLANS" in text, (cb, text)
+        assert "otheracct2" not in text, (cb, text)
+        _assert_button_rules(api.markups()[-1], f"renew legacy {cb}")
     db = DB()
     try:
-        pending = bs.list_pending_renewals(db)
-        assert len(pending) == 1 and pending[0]["account_id"] == aid, pending
-        assert pending[0]["days"] == 30 and pending[0]["message"] == "Please extend, I travel next week", pending
-        renewal_id = pending[0]["id"]
+        assert bs.list_pending_renewals(db) == []
+        assert not any("Renewal request" in t for _c, t, _m in api.sent), [t for _c, t, _m in api.sent]
+        # A legacy pending renewal (made before this update) is still shown
+        # to and decided by the admin only.
+        req = bs.create_renewal(db, 8001, aid, 30, message="Please extend, I travel next week")
+        renewal_id = req["id"]
+        before = db.conn.execute("SELECT expires_at FROM accounts WHERE id=?", (aid,)).fetchone()[0]
     finally:
         db.close()
-    # Second tap: already pending, still one row.
-    bot.handle(_bot_cb(8001, f"ren:a:{aid}", first_name="Tina"))
-    assert "Already requested" in api.last_text(), api.last_text()
     # Top Up list: own accounts only, no Renew callbacks.
     bot.handle(_bot_cb(8001, "top", first_name="Tina"))
     text = api.last_text()
@@ -5348,7 +5322,12 @@ def test_telegram_bot_user_panel_menu_navigation():
         bot.handle(_bot_cb(8901, item, first_name="Mia"))
         assert api.last_text() != tb.menu_text("Mia"), item
         cbs = _last_callbacks(api)
-        assert "mn" in cbs, (item, cbs)
+        if item == "ren":
+            # Renew opens the new paid plans; its Back goes to the Main Menu.
+            assert "DEIZZEN SUBSCRIPTION PLANS" in api.last_text(), api.last_text()
+            assert "m:main" in cbs, cbs
+        else:
+            assert "mn" in cbs, (item, cbs)
         _assert_button_rules(api.markups()[-1], f"menu item {item}")
         bot.handle(_bot_cb(8901, "mn", first_name="Mia"))
         assert api.last_text() == "<b>📋 Your Menu ✨</b>", (item, api.last_text())
@@ -6986,8 +6965,9 @@ def test_trial_entitlement_and_trial_account_creation():
             bot.handle(_bot_cb(tg, "db", first_name="John"))
             limit_text = api.last_text()
             assert "🎁 You've used your trial accounts, John." in limit_text, limit_text
-            assert "Subscribe to Standard to create more." in limit_text, limit_text
-            assert _last_callbacks(api) == ["sub", "up"], _last_callbacks(api)
+            assert "Tap 💳 View Plans to subscribe and create more." in limit_text, limit_text
+            assert "Subscribe to Standard" not in limit_text, limit_text
+            assert _last_callbacks(api) == ["py", "up"], _last_callbacks(api)
             _assert_button_rules(api.markups()[-1], "trial limit")
             bot.handle(_bot_cb(tg, "tr:ssh", first_name="John"))
             assert "You've used your trial accounts" in api.last_text(), api.last_text()
@@ -7105,7 +7085,10 @@ def test_trial_12h_reminder_and_exact_end():
         db.close()
 
 
-def test_standard_subscription_request_approve_and_decline():
+def test_standard_users_keep_working_without_old_request():
+    # The old Standard subscription request is gone. Old Subscribe buttons
+    # open the new paid plans; existing Standard plan users keep their
+    # dashboard and can still create accounts through the normal wizard.
     from stack.db import DB
     from stack import bot_store as bs
     _bot_clean_slate()
@@ -7116,66 +7099,48 @@ def test_standard_subscription_request_approve_and_decline():
     db = DB()
     try:
         u = bs.get_user(db, tg)
-        assert bs.get_plan(db, plan_id=u["plan_id"])["name"] == "Trial"
+        assert bs.get_plan(db, plan_id=u["plan_id"])["name"] == "Trial", u
         std = bs.get_plan(db, name="Standard")
         assert std["max_accounts"] == 2, std
-        bot.handle(_bot_cb(tg, "sub", first_name="Nora"))
-        sent_text = api.last_text()
-        assert "Standard subscription request sent" in sent_text, sent_text
-        for bad in ("$", "price", "payment"):
-            assert bad not in sent_text.lower(), sent_text
-        admin_reqs = [(t, m) for c, t, m in api.sent if str(c) == "42" and "Standard subscription request" in t]
-        assert admin_reqs, [(c, t) for c, t, _m in api.sent]
-        atext, amarkup = admin_reqs[-1]
-        assert "Nora" in atext and "Plan: Standard" in atext and "2 per user" in atext, atext
-        for bad in ("$", "price", "payment"):
-            assert bad not in atext.lower(), atext
-        cbs = [b.get("callback_data") for row in amarkup["inline_keyboard"] for b in row]
-        assert any(x.startswith("sb:a:") for x in cbs) and any(x.startswith("sb:d:") for x in cbs), cbs
-        _assert_button_rules(amarkup, "subscription admin request")
-        sub = bs.pending_subscription(db, tg)
-        assert sub and sub["status"] == "pending", sub
-        # Duplicate tap while pending sends no second admin request.
-        bot.handle(_bot_cb(tg, "sub", first_name="Nora"))
-        assert "already waiting" in api.last_text(), api.last_text()
-        req_count = len([1 for c, t, _m in api.sent if str(c) == "42" and "Standard subscription request" in t])
-        assert req_count == 1, req_count
-        # Admin approves: plan becomes Standard, user is told, no payment asked.
-        bot.handle(_bot_cb(42, f"sb:a:{sub['id']}", first_name="Deizzen"))
-        db2 = DB()
-        try:
-            u2 = bs.get_user(db2, tg)
-            assert bs.get_plan(db2, plan_id=u2["plan_id"])["name"] == "Standard", u2
-            assert bs.get_subscription(db2, sub["id"])["status"] == "approved"
-        finally:
-            db2.close()
-        approved_msgs = [(t, m) for c, t, m in api.sent if str(c) == str(tg) and "Welcome to Standard" in t]
-        assert len(approved_msgs) == 1, approved_msgs
-        assert "2 accounts per user" in approved_msgs[0][0], approved_msgs[0][0]
-        for bad in ("$", "price", "payment"):
-            assert bad not in approved_msgs[0][0].lower(), approved_msgs[0][0]
-        assert "Standard approved" in api.last_text(), api.last_text()
-        _assert_button_rules(api.markups()[-1], "subscription admin result")
-        bot.handle(_bot_cb(tg, "db", first_name="Nora"))
-        assert "Your free trial" not in api.last_text(), api.last_text()
-        bot.handle(_bot_cb(tg, "sub", first_name="Nora"))
-        assert "already on Standard" in api.last_text(), api.last_text()
-        # Second user: decline leaves plan unchanged and tells the user.
-        tg2 = 9731
-        _approve_via_handlers(bot, api, tg2, "Omar", "omar")
-        bot.handle(_bot_cb(tg2, "sub", first_name="Omar"))
-        sub2 = bs.pending_subscription(db, tg2)
-        assert sub2 and sub2["status"] == "pending"
-        bot.handle(_bot_cb(42, f"sb:d:{sub2['id']}", first_name="Deizzen"))
-        u3 = bs.get_user(db, tg2)
-        assert bs.get_plan(db, plan_id=u3["plan_id"])["name"] == "Trial", u3
-        assert bs.get_subscription(db, sub2["id"])["status"] == "declined"
-        dec_msgs = [(t, m) for c, t, m in api.sent if str(c) == str(tg2) and "Standard request declined" in t]
-        assert len(dec_msgs) == 1, dec_msgs
-        assert "Standard declined" in api.last_text(), api.last_text()
-        assert "Payment" not in dec_msgs[0][0], dec_msgs[0][0]
     finally:
         db.close()
+    for cb in ("sub", "py"):
+        bot.handle(_bot_cb(tg, cb, first_name="Nora"))
+        text = api.last_text()
+        assert "DEIZZEN SUBSCRIPTION PLANS" in text, (cb, text)
+        _assert_button_rules(api.markups()[-1], f"plans from {cb}")
+    db = DB()
+    try:
+        assert bs.pending_subscription(db, tg) is None
+        assert db.conn.execute("SELECT COUNT(*) FROM bot_subscriptions WHERE tg_id=?",
+                               (tg,)).fetchone()[0] == 0
+        assert db.conn.execute("SELECT COUNT(*) FROM bot_notifications WHERE kind='subscription_request'"
+                               ).fetchone()[0] == 0
+        assert db.conn.execute("SELECT COUNT(*) FROM operations WHERE action='bot.subscribe_request'"
+                               ).fetchone()[0] == 0
+    finally:
+        db.close()
+    assert not any("Standard subscription request" in t for _c, t, _m in api.sent)
+    # Old Standard admin buttons are admin-only; a user replay is refused.
+    bot.handle(_bot_cb(tg, "sb:a:1", first_name="Nora"))
+    assert "DEIZZEN only" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(tg, "sb:d:1", first_name="Nora"))
+    assert "DEIZZEN only" in api.last_text(), api.last_text()
+    # Existing Standard user: dashboard and old account wizard still work.
+    tg2 = 9731
+    _approve_user(tg2, "Omar", "omar")
+    db = DB()
+    try:
+        bs.set_user_plan(db, tg2, bs.get_plan(db, name="Standard")["id"])
+        assert bs.get_plan(db, plan_id=bs.get_user(db, tg2)["plan_id"])["name"] == "Standard"
+    finally:
+        db.close()
+    bot.handle(_bot_cb(tg2, "db", first_name="Omar"))
+    assert "Create an account" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(tg2, "c:vless", first_name="Omar"))
+    assert "username" in api.last_text().lower(), api.last_text()
+    bot.handle(_bot_cb(tg2, "sub", first_name="Omar"))
+    assert "DEIZZEN SUBSCRIPTION PLANS" in api.last_text(), api.last_text()
 
 
 def test_admin_add_delete_monitor_accounts_all_protocols():
@@ -9217,7 +9182,7 @@ def main():
     run("installer_verify_fastsshd_regressions", test_installer_verify_and_fast_sshd_regressions)
     run("trial_entitlement_accounts", test_trial_entitlement_and_trial_account_creation)
     run("trial_12h_reminder_exact_end", test_trial_12h_reminder_and_exact_end)
-    run("standard_subscription_flow", test_standard_subscription_request_approve_and_decline)
+    run("standard_users_keep_working_no_old_request", test_standard_users_keep_working_without_old_request)
     run("admin_add_delete_monitor_accounts", test_admin_add_delete_monitor_accounts_all_protocols)
     run("plan_speed_per_account_profile", test_plan_speed_per_account_and_profile_xray_hiding)
     run("ssh_speed_chain_relay_e2e", test_ssh_speed_chain_collector_map_and_relay_e2e)
