@@ -103,7 +103,7 @@ ADMIN_CALLBACK_PREFIXES = (
     "rq", "rs", "rc", "rn", "us:", "ud:", "ua:", "pl", "aa:", "ad:",
     "af:", "sv", "so", "sw", "aj:", "bc", "ba:", "bd:", "alrt", "lg:",
     "bk", "bu:", "br:", "bf:", "mt", "aq:", "rr:", "tp:", "sp:", "sb:", "pr:",
-    "vx", "sa",
+    "vx", "sa", "sl",
 )
 ADMIN_CALLBACKS = ("ap", "soon:admin")
 OWNER_FLOWS = (
@@ -112,7 +112,7 @@ OWNER_FLOWS = (
     "support_reply", "admin_change_amount", "admin_request_reply",
     "admin_request_decline", "admin_add", "admin_account_speed",
     "paid_reply", "backup_time", "backup_days", "backup_days_pending",
-    "backup_found", "vps_date", "alert_disk",
+    "backup_found", "vps_date", "alert_disk", "sales_search", "sales_msg",
 )
 
 
@@ -2147,9 +2147,9 @@ def admin_panel_markup(pending_count, renewal_count=0, topup_count=0, paid_count
         [_btn(f"🗓️ Renewals ({renewal_count})", "rn:0"), _btn(f"➕ Top Ups ({topup_count})", "tp:0")],
         [_btn(f"💰 Paid Requests ({paid_count})", "pr:0"), _btn("🖥️ Server", "sv")],
         [_btn("🔔 Alerts", "alrt"), _btn("📢 Broadcast", "bc")],
+        [_btn("💰 Sales", "sl"), _btn("🖥️ VPS Expiry", "vx")],
         [_btn("📜 Activity Log", "lg:0"), _btn("💾 Backup", "bk")],
-        [_btn("🖥️ VPS Expiry", "vx"), _btn("⏸️ Maintenance", "mt")],
-        [_btn("🏠 Main Menu", "m:main")],
+        [_btn("⏸️ Maintenance", "mt"), _btn("🏠 Main Menu", "m:main")],
     ])
 
 
@@ -2508,6 +2508,12 @@ class Bot:
             if flow == "paid_reply" and is_owner:
                 self._handle_paid_reply_text(db, chat_id, message_id, user, st, text)
                 return
+            if flow == "sales_search" and is_owner:
+                self._handle_sales_search_text(db, chat_id, message_id, user, text)
+                return
+            if flow == "sales_msg" and is_owner:
+                self._handle_sales_msg_text(db, chat_id, message_id, user, st, text)
+                return
             if flow == "alert_disk" and is_owner:
                 self._handle_alert_disk_text(db, chat_id, message_id, user, text)
                 return
@@ -2696,7 +2702,7 @@ class Bot:
                          "admin_add", "admin_account_speed", "pay_msg",
                          "pay_review", "paid_reply", "backup_time", "backup_days",
                          "backup_days_pending", "backup_found", "vps_date",
-                         "alert_disk"):
+                         "alert_disk", "sales_search", "sales_msg"):
                 _keep = ((_flow in ("renew", "topup") and data.startswith(("ren", "top")))
                          or (_flow == "timezone" and data.startswith("tz"))
                          or (_flow == "admin_add" and data.startswith("aa:add"))
@@ -2706,6 +2712,7 @@ class Bot:
                              and data.startswith(("bk", "bu:", "br:", "bf:")))
                          or (_flow == "vps_date" and data.startswith("vx"))
                          or (_flow == "alert_disk" and data.startswith("sa"))
+                         or (_flow in ("sales_search", "sales_msg") and data.startswith("sl"))
                          or (_flow in ("pay_msg", "pay_review")
                              and data.startswith(("py:", "ct:")))
                          or (_flow in ("admin_change_amount", "admin_request_reply",
@@ -2846,6 +2853,8 @@ class Bot:
                 self._show_alerts(db, chat_id, message_id)
             elif data == "sa" or data.startswith("sa:"):
                 self._handle_server_alert_callback(db, chat_id, message_id, user, data)
+            elif data == "sl" or data.startswith("sl:"):
+                self._handle_sales_callback(db, chat_id, message_id, user, data)
             elif data.startswith("lg:"):
                 try:
                     _pg = int(data.split(":", 1)[1])
@@ -8894,6 +8903,305 @@ class Bot:
             buttons.append(nav)
         buttons.append([_btn("⬅️ Back", "ap"), _btn("🏠 Main Menu", "m:main")])
         self._show(chat_id, message_id, "\n".join(lines), markup=inline(buttons))
+
+    # -- sales dashboard (feature 4) -----------------------------------------
+    def _sales_user_label(self, r):
+        name = r.get("first_name") or "User"
+        uname = (r.get("username") or "").strip()
+        return f"{name} (@{uname})" if uname else name
+
+    def _sales_row_line(self, r, tz):
+        from . import sales as sl, snapshot as sn
+        when = sn.short_admin_time(r.get("granted_at"), tz)
+        return (f"🧾 {when} · {esc(self._sales_user_label(r))} · "
+                f"{esc(r.get('plan_label') or '')} · {sl.money(r.get('amount'))}")
+
+    def _show_sales(self, db, chat_id, message_id):
+        from . import sales as sl
+        t = sl.totals(db, self._admin_tz_name(db))
+        text = ("<b>💰 SALES</b>\n"
+                f"📅 Today: {sl.money(t['today'])}\n"
+                f"🗓️ This month: {sl.money(t['month'])}\n"
+                f"👥 Active subscribers: {t['active']}\n"
+                f"⏰ Expiring in 3 days: {t['expiring']}")
+        self._show(chat_id, message_id, text,
+                   markup=inline([[_btn("🧾 History", "sl:h"), _btn("⏰ Expiring", "sl:e")],
+                                  [_btn("⬅️ Back", "ap")]]))
+
+    def _show_sales_history(self, db, chat_id, message_id, page=0):
+        from . import sales as sl
+        tz = self._admin_tz_name(db)
+        h = sl.history(db, tz, page=page)
+        lines = ["<b>🧾 SALES HISTORY</b>", ""]
+        if not h["rows"]:
+            lines.append("No approved payments yet 💰")
+        for r in h["rows"]:
+            lines.append(self._sales_row_line(r, tz))
+        if h["total"]:
+            lines.append("")
+            lines.append(f"📄 Page {h['page'] + 1}/{h['pages']} · {h['total']} payments")
+        btns = []
+        if h["pages"] > 1:
+            if h["page"] > 0:
+                btns.append(_btn("◀️ Prev", f"sl:h:{h['page'] - 1}"))
+            if h["page"] < h["pages"] - 1:
+                btns.append(_btn("▶️ Next", f"sl:h:{h['page'] + 1}"))
+        btns += [_btn("🔎 Search", "sl:s"), _btn("📅 By Month", "sl:m"),
+                 _btn("⬇️ Export CSV", "sl:csv"),
+                 _btn("⬅️ Back", "sl"), _btn("🏠 Main Menu", "m:main")]
+        self._show(chat_id, message_id, "\n".join(lines), markup=inline([btns]))
+
+    def _show_sales_search_prompt(self, db, chat_id, message_id):
+        self._save_state(db, chat_id, {"flow": "sales_search"})
+        self._show(chat_id, message_id,
+                   "<b>🔎 SEARCH SALES</b>\n\n"
+                   "Type a name, username, Telegram ID, plan or payment code.",
+                   markup=inline([[_btn("⬅️ Back", "sl:h")]]))
+
+    def _handle_sales_search_text(self, db, chat_id, message_id, user, text):
+        from . import sales as sl
+        tz = self._admin_tz_name(db)
+        q = (text or "").strip()
+        if not q:
+            self._show(chat_id, message_id,
+                       "<b>🔎 SEARCH SALES</b>\n\n"
+                       "Please type a name, username, ID, plan or code.",
+                       markup=inline([[_btn("⬅️ Back", "sl:h")]]))
+            return
+        res = sl.history(db, tz, search=q, per_page=10)
+        lines = ["<b>🔎 SALES SEARCH</b>", "",
+                 f"🔎 Search: {esc(q)} · {res['total']} found", ""]
+        if not res["rows"]:
+            lines.append("No matching approved payments.")
+        for r in res["rows"]:
+            lines.append(self._sales_row_line(r, tz))
+        self._save_state(db, chat_id, None)
+        self._show(chat_id, message_id, "\n".join(lines),
+                   markup=inline([[_btn("🔎 Search Again", "sl:s"), _btn("📅 By Month", "sl:m")],
+                                  [_btn("⬅️ Back", "sl:h"), _btn("🏠 Main Menu", "m:main")]]))
+
+    def _show_sales_months(self, db, chat_id, message_id):
+        from . import sales as sl
+        tz = self._admin_tz_name(db)
+        months = sl.months(db, tz)
+        lines = ["<b>📅 SALES BY MONTH</b>", ""]
+        btns = []
+        if not months:
+            lines.append("No approved payments yet 💰")
+        for m in months:
+            lines.append(f"🗓️ {m['label']}: {sl.money(m['total'])} ({m['count']} payments)")
+            btns.append(_btn(f"📅 {m['label']} — {sl.money(m['total'])}", f"sl:mo:{m['month']}"))
+        btns += [_btn("⬅️ Back", "sl:h"), _btn("🏠 Main Menu", "m:main")]
+        self._show(chat_id, message_id, "\n".join(lines), markup=inline([btns]))
+
+    def _show_sales_month(self, db, chat_id, message_id, month, page=0):
+        from . import sales as sl
+        tz = self._admin_tz_name(db)
+        if not sl.month_bounds_for(month, tz):
+            self._show_sales_months(db, chat_id, message_id)
+            return
+        info = sl.month_info(db, month, tz)
+        h = sl.history(db, tz, month=month, page=page, per_page=8)
+        lines = [f"<b>🗓️ {esc(info['label'])}</b>", "",
+                 f"💰 Total: {sl.money(info['total'])} · {info['count']} payments", ""]
+        if not h["rows"]:
+            lines.append("No approved payments in this month.")
+        for r in h["rows"]:
+            lines.append(self._sales_row_line(r, tz))
+        if h["pages"] > 1:
+            lines.append("")
+            lines.append(f"📄 Page {h['page'] + 1}/{h['pages']}")
+        btns = []
+        if h["pages"] > 1:
+            if h["page"] > 0:
+                btns.append(_btn("◀️ Prev", f"sl:mo:{month}:{h['page'] - 1}"))
+            if h["page"] < h["pages"] - 1:
+                btns.append(_btn("▶️ Next", f"sl:mo:{month}:{h['page'] + 1}"))
+        btns += [_btn("⬇️ Export CSV", f"sl:csv:{month}"), _btn("⬅️ Back", "sl:m"),
+                 _btn("🏠 Main Menu", "m:main")]
+        self._show(chat_id, message_id, "\n".join(lines), markup=inline([btns]))
+
+    def _export_sales_csv(self, db, chat_id, message_id, month=None):
+        from . import sales as sl, bot_store as bs
+        tz = self._admin_tz_name(db)
+        name = sl.csv_filename(month)
+        sent = False
+        try:
+            raw = sl.csv_bytes(db, tz, month=month)
+            self.api.send_document(int(self.admin_id), name, raw,
+                                   caption="💰 Sales export — approved payments only.")
+            sent = True
+        except Exception:
+            sent = False
+        bs.log_activity(db, f"tg:{self.admin_id}", "bot.sales_csv", name,
+                        "sent" if sent else "failed")
+        back = f"sl:mo:{month}" if month else "sl:h"
+        if sent:
+            text = f"<b>✅ CSV EXPORT SENT</b>\n\n📄 {esc(name)}\n👤 Sent only to you."
+        else:
+            text = "<b>💙 CSV EXPORT FAILED</b>\n\nCould not send the file to Telegram."
+        self._show(chat_id, message_id, text,
+                   markup=inline([[_btn("⬅️ Back", back), _btn("🏠 Main Menu", "m:main")]]))
+
+    def _show_sales_expiring(self, db, chat_id, message_id):
+        from . import sales as sl, snapshot as sn
+        tz = self._admin_tz_name(db)
+        rows = sl.expiring(db, tz, days=3)
+        lines = ["<b>⏰ EXPIRING IN 3 DAYS</b>", ""]
+        btns = []
+        if not rows:
+            lines.append("🎉 No subscribers expiring in the next 3 days.")
+        for r in rows:
+            name = (r.get("first_name") or "User")[:12]
+            when = sn.short_admin_time(r.get("expires_at"), tz)
+            lines.append(f"👤 {esc(self._sales_user_label(r))} · "
+                         f"{esc(r.get('plan_label') or '')} · {esc(when)} · "
+                         f"{int(r['days_left'])}d left")
+            btns += [_btn(f"🔔 Remind {name}", f"sl:rem:{r['sub_id']}"),
+                     _btn(f"💬 Message {name}", f"sl:msg:{r['sub_id']}")]
+        btns += [_btn("⬅️ Back", "sl"), _btn("🏠 Main Menu", "m:main")]
+        self._show(chat_id, message_id, "\n".join(lines), markup=inline([btns]))
+
+    def _sales_remind(self, db, chat_id, message_id, admin, sub_id):
+        from . import sales as sl, bot_store as bs, paid_flow as pf, snapshot as sn
+        tz = self._admin_tz_name(db)
+        try:
+            sub = pf.get_subscription_by_id(db, int(sub_id))
+        except (TypeError, ValueError):
+            sub = None
+        user = bs.get_user(db, int(sub["tg_id"])) if sub else None
+        if not sub or not user or (sub.get("status") or "") != "active":
+            self._show(chat_id, message_id,
+                       "<b>⚠️ NOT ACTIVE</b>\n\nThis subscription is not active any more.",
+                       markup=inline([[_btn("⬅️ Back", "sl:e"), _btn("🏠 Main Menu", "m:main")]]))
+            return
+        name = user.get("first_name") or "there"
+        exp = sl._parse(sub.get("expires_at"))
+        secs = (exp - datetime.now(timezone.utc)).total_seconds() if exp else 0
+        days = max(0, int((secs + 86399) // 86400))
+        when = sn.short_admin_time(sub.get("expires_at"), tz)
+        text = ("<b>⏰ YOUR PLAN ENDS SOON</b>\n\n"
+                f"👋 Hi {esc(name)}, your {esc(sub.get('plan_label') or 'plan')} plan ends in "
+                f"{days} {'day' if days == 1 else 'days'} ({esc(when)}).\n"
+                "Tap Renew Now to stay connected 🌍")
+        try:
+            self._send(int(user["tg_id"]), text, markup=paid_12h_markup())
+            sent = True
+        except Exception:
+            sent = False
+        bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.sales_remind", str(sub_id),
+                        "sent" if sent else "failed")
+        if sent:
+            out = f"<b>🔔 REMINDER SENT</b>\n\n✅ Reminder sent to {esc(name)}."
+        else:
+            out = f"<b>💙 REMINDER FAILED</b>\n\nCould not message {esc(name)}."
+        self._show(chat_id, message_id, out,
+                   markup=inline([[_btn("⬅️ Back", "sl:e"), _btn("🏠 Main Menu", "m:main")]]))
+
+    def _sales_msg_prompt(self, db, chat_id, message_id, admin, sub_id):
+        from . import bot_store as bs, paid_flow as pf
+        try:
+            sub = pf.get_subscription_by_id(db, int(sub_id))
+        except (TypeError, ValueError):
+            sub = None
+        user = bs.get_user(db, int(sub["tg_id"])) if sub else None
+        if not sub or not user:
+            self._show(chat_id, message_id, "<b>⚠️ NOT FOUND</b>",
+                       markup=inline([[_btn("⬅️ Back", "sl:e")]]))
+            return
+        self._save_state(db, chat_id, {"flow": "sales_msg", "sub_id": int(sub["id"])})
+        name = user.get("first_name") or "User"
+        self._show(chat_id, message_id,
+                   f"<b>💬 MESSAGE TO {esc(name)}</b>\n\nType the message you want to send:",
+                   markup=inline([[_btn("⬅️ Back", "sl:e")]]))
+
+    def _handle_sales_msg_text(self, db, chat_id, message_id, user, st, text):
+        from . import bot_store as bs, paid_flow as pf
+        body = (text or "").strip()
+        if not body:
+            self._show(chat_id, message_id,
+                       "<b>💬 MESSAGE</b>\n\nPlease type the message text.",
+                       markup=inline([[_btn("⬅️ Back", "sl:e")]]))
+            return
+        try:
+            sub = pf.get_subscription_by_id(db, int(st.get("sub_id") or 0))
+        except (TypeError, ValueError):
+            sub = None
+        target = bs.get_user(db, int(sub["tg_id"])) if sub else None
+        if not sub or not target:
+            self._save_state(db, chat_id, None)
+            self._show(chat_id, message_id, "<b>⚠️ NOT FOUND</b>",
+                       markup=inline([[_btn("⬅️ Back", "sl:e")]]))
+            return
+        name = target.get("first_name") or "there"
+        try:
+            self._send(int(target["tg_id"]),
+                       f"<b>📩 MESSAGE FROM DEIZZEN</b>\n\n{esc(body)}",
+                       markup=inline([[_btn("💳 View Plans", "py"),
+                                      _btn("📞 Contact Admin", "ct:0:main")]]))
+            sent = True
+        except Exception:
+            sent = False
+        bs.log_activity(db, f"tg:{user['tg_id']}", "bot.sales_message", str(sub["id"]),
+                        "sent" if sent else "failed")
+        self._save_state(db, chat_id, None)
+        if sent:
+            out = f"<b>✅ MESSAGE SENT</b>\n\n✅ Message sent to {esc(name)}."
+        else:
+            out = f"<b>💙 MESSAGE FAILED</b>\n\nCould not message {esc(name)}."
+        self._show(chat_id, message_id, out,
+                   markup=inline([[_btn("⬅️ Back", "sl:e"), _btn("🏠 Main Menu", "m:main")]]))
+
+    def _handle_sales_callback(self, db, chat_id, message_id, admin, data):
+        if data == "sl":
+            self._save_state(db, chat_id, None)
+            self._show_sales(db, chat_id, message_id)
+            return
+        if data == "sl:h" or data.startswith("sl:h:"):
+            page = 0
+            if data.startswith("sl:h:"):
+                try:
+                    page = int(data.split(":", 2)[2])
+                except ValueError:
+                    page = 0
+            self._save_state(db, chat_id, None)
+            self._show_sales_history(db, chat_id, message_id, page)
+            return
+        if data == "sl:s":
+            self._show_sales_search_prompt(db, chat_id, message_id)
+            return
+        if data == "sl:m":
+            self._save_state(db, chat_id, None)
+            self._show_sales_months(db, chat_id, message_id)
+            return
+        if data.startswith("sl:mo:"):
+            parts = data.split(":")
+            month = parts[2] if len(parts) > 2 else ""
+            page = 0
+            if len(parts) > 3:
+                try:
+                    page = int(parts[3])
+                except ValueError:
+                    page = 0
+            self._show_sales_month(db, chat_id, message_id, month, page)
+            return
+        if data == "sl:csv":
+            self._export_sales_csv(db, chat_id, message_id)
+            return
+        if data.startswith("sl:csv:"):
+            self._export_sales_csv(db, chat_id, message_id, data.split(":", 2)[2])
+            return
+        if data == "sl:e":
+            self._save_state(db, chat_id, None)
+            self._show_sales_expiring(db, chat_id, message_id)
+            return
+        if data.startswith("sl:rem:"):
+            self._sales_remind(db, chat_id, message_id, admin, data.split(":", 2)[2])
+            return
+        if data.startswith("sl:msg:"):
+            self._sales_msg_prompt(db, chat_id, message_id, admin, data.split(":", 2)[2])
+            return
+        self._show_sales(db, chat_id, message_id)
 
     # -- server alerts (feature 3) -------------------------------------------
     def _tick_service_alerts(self, now=None):

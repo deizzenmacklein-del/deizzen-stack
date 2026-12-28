@@ -33,6 +33,8 @@ def register(suite_module):
          test_server_alerts_dedupe_reminder_recovery_sources),
         ("server_alerts_restart_admin_only_screens",
          test_server_alerts_restart_admin_only_screens),
+        ("sales_dashboard_totals_history_csv_expiring",
+         test_sales_dashboard_totals_history_csv_expiring),
     ]
 
 
@@ -1125,4 +1127,190 @@ def test_server_alerts_restart_admin_only_screens():
     assert "All OK" in api.last_text(), api.last_text()
     _clear_alert_state()
     _clear_backup_settings()
+    T._bot_clean_slate()
+
+
+# ------------------------------------------------------------------ feature 4
+
+def _insert_order(db, tg_id, amount, when, plan="1 Month", days=31, status="granted",
+                  code="CODE00001"):
+    ts = when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    db.conn.execute(
+        "INSERT INTO bot_paid_orders (tg_id, plan_key, plan_label, days, amount, access, "
+        "xray_proto, message, code_norm, status, created_at, decided_at, granted_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (tg_id, "fl31", plan, days, amount, "ssh", "", f"{code} Ksh{amount}", code, status,
+         ts, ts, ts if status == "granted" else None))
+    db.conn.commit()
+
+
+def _insert_sub(db, tg_id, status, expires_at, plan="1 Month", days=30, amount=450):
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    exp = expires_at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if expires_at else None
+    cur = db.conn.execute(
+        "INSERT INTO bot_paid_subs (tg_id, status, plan_key, plan_label, days, amount, access, "
+        "created_at, updated_at, expires_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (tg_id, status, "fl31", plan, days, amount, "ssh", ts, ts, exp))
+    db.conn.commit()
+    return cur.lastrowid
+
+
+def _btn_texts_of(markup):
+    return [b["text"] for row in (markup or {}).get("inline_keyboard", []) for b in row]
+
+
+def test_sales_dashboard_totals_history_csv_expiring():
+    import csv as csv_mod
+    import io
+    from stack.db import DB
+    from stack import sales as sl, bot_store as bs
+    T = TS
+    T._bot_clean_slate()
+    _approve = T._approve_user
+    _approve(8101, "John", "john")
+    _approve(8102, "Mary", "mary")
+    now = datetime.now(timezone.utc)
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    prev_month_time = month_start - timedelta(hours=2)
+    this_month_far = today_start + timedelta(minutes=1)  # still inside today's bounds
+    db = DB()
+    _insert_order(db, 8101, 450, this_month_far, code="SALES00001")
+    _insert_order(db, 8102, 350, this_month_far, code="SALES00002")
+    _insert_order(db, 8101, 450, prev_month_time, code="SALES00003")
+    _insert_order(db, 8102, 999, this_month_far, status="pending", code="SALES00004")
+    _insert_order(db, 8101, 777, this_month_far, status="rejected", code="SALES00005")
+    sub_john = _insert_sub(db, 8101, "active", now + timedelta(days=2))
+    _insert_sub(db, 8102, "active", now + timedelta(days=20))
+    _insert_sub(db, 8103, "expired", now - timedelta(days=2))
+    _insert_sub(db, 8104, "active", now - timedelta(days=1))
+    db.close()
+    api = T._FakeTelegram()
+    bot = T._make_bot(api)
+    # admin panel has Sales; screen shows today/month/active/expiring
+    bot.handle(T._bot_cb(42, "ap", first_name="Deizzen"))
+    assert "sl" in _cb_list(api.markups()[-1]), _cb_list(api.markups()[-1])
+    bot.handle(T._bot_cb(42, "sl", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "💰 SALES" in txt and "Today: Ksh 800" in txt and "This month: Ksh 800" in txt, txt
+    assert "Active subscribers: 2" in txt and "Expiring in 3 days: 1" in txt, txt
+    cbs = _cb_list(api.markups()[-1])
+    assert "sl:h" in cbs and "sl:e" in cbs and "ap" in cbs, cbs
+    T._assert_button_rules(api.markups()[-1], "sales dashboard")
+    # History: approved payments only (pending and rejected excluded)
+    bot.handle(T._bot_cb(42, "sl:h", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "SALES HISTORY" in txt and "John" in txt and "Mary" in txt, txt
+    assert "1 Month" in txt and "Ksh 450" in txt and "3 payments" in txt, txt
+    assert "Ksh 999" not in txt and "Ksh 777" not in txt, txt
+    cbs = _cb_list(api.markups()[-1])
+    for want in ("sl:s", "sl:m", "sl:csv", "sl", "m:main"):
+        assert want in cbs, (want, cbs)
+    T._assert_button_rules(api.markups()[-1], "sales history")
+    # Search by name, then by a query with no match
+    bot.handle(T._bot_cb(42, "sl:s", first_name="Deizzen"))
+    assert "SEARCH SALES" in api.last_text(), api.last_text()
+    bot.handle(T._bot_update(42, "mary", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "SALES SEARCH" in txt and "1 found" in txt and "Mary" in txt, txt
+    assert "John" not in txt, txt
+    bot.handle(T._bot_cb(42, "sl:s", first_name="Deizzen"))
+    bot.handle(T._bot_update(42, "john", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "2 found" in txt and "John" in txt, txt
+    bot.handle(T._bot_cb(42, "sl:s", first_name="Deizzen"))
+    bot.handle(T._bot_update(42, "nobody-here", first_name="Deizzen"))
+    assert "0 found" in api.last_text() and "No matching" in api.last_text(), api.last_text()
+    # By Month: this month and the previous month
+    cur_month = now.strftime("%Y-%m")
+    prev_month = prev_month_time.strftime("%Y-%m")
+    bot.handle(T._bot_cb(42, "sl:m", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "SALES BY MONTH" in txt and "Ksh 800" in txt and "Ksh 450" in txt, txt
+    assert f"sl:mo:{cur_month}" in _cb_list(api.markups()[-1])
+    assert f"sl:mo:{prev_month}" in _cb_list(api.markups()[-1])
+    T._assert_button_rules(api.markups()[-1], "sales months")
+    bot.handle(T._bot_cb(42, f"sl:mo:{prev_month}", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "Total: Ksh 450" in txt and "1 payments" in txt and "John" in txt, txt
+    assert f"sl:csv:{prev_month}" in _cb_list(api.markups()[-1])
+    T._assert_button_rules(api.markups()[-1], "sales month")
+    # Export CSV (all) goes only to the admin and holds approved payments only
+    bot.handle(T._bot_cb(42, "sl:csv", first_name="Deizzen"))
+    assert "CSV EXPORT SENT" in api.last_text(), api.last_text()
+    chat_id, fname, size, caption = api.documents[-1]
+    assert str(chat_id) == "42" and fname == "sales.csv" and size > 0, api.documents[-1]
+    # month export
+    bot.handle(T._bot_cb(42, f"sl:csv:{prev_month}", first_name="Deizzen"))
+    chat_id, fname, size, caption = api.documents[-1]
+    assert fname == f"sales-{prev_month}.csv" and str(chat_id) == "42", api.documents[-1]
+    # CSV content + formula injection protection
+    db = DB()
+    bs.upsert_user(db, 8105, "=SUM(A1)", "+evil")
+    _insert_order(db, 8105, 100, this_month_far, code="SALES00006")
+    db.conn.execute("UPDATE bot_users SET first_name=? WHERE tg_id=8105", ("=SUM(A1)",))
+    db.conn.commit()
+    raw = sl.csv_bytes(db, "UTC")
+    db.close()
+    rows = list(csv_mod.reader(io.StringIO(raw.decode("utf-8-sig"))))
+    assert rows[0][0] == "Date" and "Amount (Ksh)" in rows[0], rows[0]
+    assert len(rows) == 5, rows  # header + 4 approved payments
+    flat = [c for r in rows[1:] for c in r]
+    assert any(r[1] == "'=SUM(A1)" for r in rows[1:]), rows[1:]
+    assert any(r[2] == "'+evil" for r in rows[1:]), rows[1:]
+    for r in rows[1:]:
+        for c in r:
+            assert not (c[:1] in ("=", "+", "-", "@")), f"unsafe CSV cell: {c!r}"
+    # Expiring in 3 days list with Remind and Message buttons
+    bot.handle(T._bot_cb(42, "sl:e", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "EXPIRING IN 3 DAYS" in txt and "John" in txt, txt
+    assert "Mary" not in txt, txt
+    cbs = _cb_list(api.markups()[-1])
+    assert f"sl:rem:{sub_john}" in cbs and f"sl:msg:{sub_john}" in cbs, cbs
+    T._assert_button_rules(api.markups()[-1], "sales expiring")
+    # Remind sends the user a reminder with renew buttons
+    before_sent = len(api.sent)
+    bot.handle(T._bot_cb(42, f"sl:rem:{sub_john}", first_name="Deizzen"))
+    assert "REMINDER SENT" in api.last_text() and "John" in api.last_text(), api.last_text()
+    user_msgs = [(t, m) for c, t, m in api.sent if str(c) == "8101"]
+    assert user_msgs and "YOUR PLAN ENDS SOON" in user_msgs[-1][0], user_msgs
+    assert "py" in _cb_list(user_msgs[-1][1]), user_msgs[-1][1]
+    assert len(api.sent) == before_sent + 1
+    # Message sends a custom text to that subscriber
+    bot.handle(T._bot_cb(42, f"sl:msg:{sub_john}", first_name="Deizzen"))
+    assert "MESSAGE TO John" in api.last_text(), api.last_text()
+    bot.handle(T._bot_update(42, "Please renew today to stay online", first_name="Deizzen"))
+    assert "MESSAGE SENT" in api.last_text(), api.last_text()
+    user_msgs = [(t, m) for c, t, m in api.sent if str(c) == "8101"]
+    assert "MESSAGE FROM DEIZZEN" in user_msgs[-1][0] and "Please renew today" in user_msgs[-1][0]
+    # inactive subscription: no reminder
+    db = DB()
+    old_sub = _insert_sub(db, 8106, "expired", now - timedelta(days=1))
+    db.close()
+    bot.handle(T._bot_cb(42, f"sl:rem:{old_sub}", first_name="Deizzen"))
+    assert "NOT ACTIVE" in api.last_text(), api.last_text()
+    # non-admin is refused on every sales action
+    docs_before = len(api.documents)
+    sent_before = len(api.sent)
+    for cb in ("sl", "sl:h", "sl:s", "sl:m", f"sl:mo:{cur_month}", "sl:csv", "sl:e",
+               f"sl:rem:{sub_john}", f"sl:msg:{sub_john}"):
+        api2 = T._FakeTelegram()
+        bot2 = T._make_bot(api2)
+        bot2.handle(T._bot_cb(7004, cb, first_name="Eve"))
+        assert "DEIZZEN only" in api2.last_text(), (cb, api2.last_text())
+    assert len(api.documents) == docs_before and len(api.sent) == sent_before
+    # empty state
+    T._bot_clean_slate()
+    api3 = T._FakeTelegram()
+    bot3 = T._make_bot(api3)
+    bot3.handle(T._bot_cb(42, "sl", first_name="Deizzen"))
+    txt = api3.last_text()
+    assert "Today: Ksh 0" in txt and "This month: Ksh 0" in txt and "Expiring in 3 days: 0" in txt, txt
+    bot3.handle(T._bot_cb(42, "sl:h", first_name="Deizzen"))
+    assert "No approved payments yet" in api3.last_text(), api3.last_text()
+    bot3.handle(T._bot_cb(42, "sl:e", first_name="Deizzen"))
+    assert "No subscribers expiring" in api3.last_text(), api3.last_text()
+    # money format with thousands separator
+    assert sl.money(6450) == "Ksh 6,450" and sl.money(800) == "Ksh 800"
     T._bot_clean_slate()
