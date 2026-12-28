@@ -103,6 +103,7 @@ ADMIN_CALLBACK_PREFIXES = (
     "rq", "rs", "rc", "rn", "us:", "ud:", "ua:", "pl", "aa:", "ad:",
     "af:", "sv", "so", "sw", "aj:", "bc", "ba:", "bd:", "alrt", "lg:",
     "bk", "bu:", "br:", "bf:", "mt", "aq:", "rr:", "tp:", "sp:", "sb:", "pr:",
+    "vx",
 )
 ADMIN_CALLBACKS = ("ap", "soon:admin")
 OWNER_FLOWS = (
@@ -111,7 +112,7 @@ OWNER_FLOWS = (
     "support_reply", "admin_change_amount", "admin_request_reply",
     "admin_request_decline", "admin_add", "admin_account_speed",
     "paid_reply", "backup_time", "backup_days", "backup_days_pending",
-    "backup_found",
+    "backup_found", "vps_date",
 )
 
 
@@ -2147,7 +2148,8 @@ def admin_panel_markup(pending_count, renewal_count=0, topup_count=0, paid_count
         [_btn(f"💰 Paid Requests ({paid_count})", "pr:0"), _btn("🖥️ Server", "sv")],
         [_btn("🔔 Alerts", "alrt"), _btn("📢 Broadcast", "bc")],
         [_btn("📜 Activity Log", "lg:0"), _btn("💾 Backup", "bk")],
-        [_btn("⏸️ Maintenance", "mt"), _btn("🏠 Main Menu", "m:main")],
+        [_btn("🖥️ VPS Expiry", "vx"), _btn("⏸️ Maintenance", "mt")],
+        [_btn("🏠 Main Menu", "m:main")],
     ])
 
 
@@ -2506,6 +2508,9 @@ class Bot:
             if flow == "paid_reply" and is_owner:
                 self._handle_paid_reply_text(db, chat_id, message_id, user, st, text)
                 return
+            if flow == "vps_date" and is_owner:
+                self._handle_vps_date_text(db, chat_id, message_id, user, st, text)
+                return
             if flow == "backup_time" and is_owner:
                 self._handle_backup_time_text(db, chat_id, message_id, user, text)
                 return
@@ -2687,7 +2692,7 @@ class Bot:
                          "admin_request_reply", "admin_request_decline",
                          "admin_add", "admin_account_speed", "pay_msg",
                          "pay_review", "paid_reply", "backup_time", "backup_days",
-                         "backup_days_pending", "backup_found"):
+                         "backup_days_pending", "backup_found", "vps_date"):
                 _keep = ((_flow in ("renew", "topup") and data.startswith(("ren", "top")))
                          or (_flow == "timezone" and data.startswith("tz"))
                          or (_flow == "admin_add" and data.startswith("aa:add"))
@@ -2695,6 +2700,7 @@ class Bot:
                          or (_flow in ("backup_time", "backup_days", "backup_days_pending",
                                        "backup_found")
                              and data.startswith(("bk", "bu:", "br:", "bf:")))
+                         or (_flow == "vps_date" and data.startswith("vx"))
                          or (_flow in ("pay_msg", "pay_review")
                              and data.startswith(("py:", "ct:")))
                          or (_flow in ("admin_change_amount", "admin_request_reply",
@@ -2839,6 +2845,8 @@ class Bot:
                 except ValueError:
                     _pg = 0
                 self._show_activity_log(db, chat_id, message_id, _pg)
+            elif data == "vx" or data.startswith("vx:"):
+                self._handle_vps_callback(db, chat_id, message_id, user, data)
             elif data == "bk" or data.startswith(("bu:", "br:", "bf:")):
                 self._handle_backup(db, chat_id, message_id, user, data)
             elif data == "mt":
@@ -4318,9 +4326,18 @@ class Bot:
                 pass
             bs.log_activity(db, f"tg:{user['tg_id']}", "bot.paid_grant", str(oid),
                             f"plan={order['plan_key']} days={order['days']}")
-            self._show(chat_id, message_id,
-                       f"<b>✅ Confirmed</b>\n\n{esc(name)} now has "
-                       f"{esc(order['plan_label'])} ({int(order['days'])} days) of {esc(inc)}.",
+            warn = ""
+            try:
+                from . import vps_expiry as vx
+                warn = vx.grant_warning(db, sub.get("expires_at"), self._admin_tz_name(db),
+                                        days_pending=sub.get("days_pending") or order["days"])
+            except Exception:
+                warn = ""
+            done_txt = (f"<b>✅ Confirmed</b>\n\n{esc(name)} now has "
+                        f"{esc(order['plan_label'])} ({int(order['days'])} days) of {esc(inc)}.")
+            if warn:
+                done_txt += f"\n\n{esc(warn)}"
+            self._show(chat_id, message_id, done_txt,
                        markup=inline([[_btn("🛡️ Admin Panel", "ap"),
                                       _btn("🏠 Main Menu", "m:main")]]))
             return
@@ -8887,6 +8904,139 @@ class Bot:
         buttons.append([_btn("⬅️ Back", "ap"), _btn("🏠 Main Menu", "m:main")])
         self._show(chat_id, message_id, "\n".join(lines), markup=inline(buttons))
 
+    # -- VPS expiry (feature 2) ----------------------------------------------
+    def _show_vps_expiry(self, db, chat_id, message_id, note=""):
+        from . import vps_expiry as vx
+        iso = vx.get_expiry()
+        text = vx.screen_text(iso, self._admin_tz_name(db))
+        if note:
+            text = note + "\n\n" + text
+        markup = inline([
+            [_btn("✏️ Set Date", "vx:date"), _btn("➕ Add 1 Month", "vx:add")],
+            [_btn("⬅️ Back", "ap")],
+        ])
+        self._show(chat_id, message_id, text, markup=markup)
+
+    def _vps_reminder_markup(self):
+        return inline([[_btn("✅ I've Renewed", "vx:renew"), _btn("⏰ Remind Later", "vx:later")]])
+
+    def _tick_vps_expiry(self, now=None):
+        from . import vps_expiry as vx, bot_store as bs, snapshot as sn
+        db = self._db()
+        try:
+            tz = self._admin_tz_name(db)
+            iso = vx.get_expiry()
+            if iso:
+                due = vx.reminder_due(db, iso, tz, now=now)
+                if not due:
+                    return None
+                text = vx.reminder_text(iso, due["days"], db, tz, now=now)
+                self._send(int(self.admin_id), text, markup=self._vps_reminder_markup())
+                vx.mark_reminded(db, due["key"])
+                return due
+            # No date set: ask once a day (only after the bot has data).
+            others = db.conn.execute(
+                "SELECT COUNT(*) FROM bot_users WHERE tg_id != ?",
+                (int(self.admin_id),)).fetchone()[0]
+            if sn.counts(db)["accounts"] == 0 and int(others) == 0:
+                return None
+            if not vx.no_date_due(db, tz, now=now):
+                return None
+            self._send(int(self.admin_id), vx.nodate_text(),
+                       markup=inline([[_btn("✏️ Set Date", "vx:date"),
+                                      _btn("⏰ Remind Later", "vx:later")]]))
+            vx.mark_nodate(db, tz, now=now)
+            return {"no_date": True}
+        finally:
+            db.close()
+
+    def _handle_vps_callback(self, db, chat_id, message_id, admin, data):
+        from . import vps_expiry as vx, bot_store as bs
+        tz = self._admin_tz_name(db)
+        if data in ("vx", "vx:back"):
+            self._save_state(db, chat_id, None)
+            self._show_vps_expiry(db, chat_id, message_id)
+            return
+        if data in ("vx:date", "vx:renew", "vx:change"):
+            mode = "renew" if data == "vx:renew" else "set"
+            self._save_state(db, chat_id, {"flow": "vps_date", "mode": mode})
+            title = "🔄 RENEW VPS" if mode == "renew" else "✏️ SET VPS EXPIRY DATE"
+            self._show(chat_id, message_id,
+                       f"<b>{title}</b>\n\n"
+                       "Type the date as DD/MM/YYYY, for example 27/01/2027.\n"
+                       f"Your time zone: <code>{esc(tz)}</code>",
+                       markup=inline([[_btn("⬅️ Back", "vx")]]))
+            return
+        if data == "vx:add":
+            try:
+                new_iso = vx.add_one_month_to_expiry(today=vx.today_local(tz))
+            except Exception as exc:
+                self._show(chat_id, message_id, f"💙 Could not add a month: {esc(str(exc))}",
+                           markup=inline([[_btn("⬅️ Back", "vx")]]))
+                return
+            bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.vps_add_month", new_iso)
+            self._save_state(db, chat_id, None)
+            self._show_vps_expiry(db, chat_id, message_id,
+                                  note=f"✅ 1 month added — new date: {vx.format_short(new_iso)}")
+            return
+        if data == "vx:save":
+            st = self._load_state(db, chat_id) or {}
+            pending = st.get("pending") or ""
+            if st.get("flow") != "vps_date" or not vx.parse_iso(pending):
+                self._save_state(db, chat_id, None)
+                self._show_vps_expiry(db, chat_id, message_id)
+                return
+            new_iso = vx.set_expiry(pending)
+            mode = st.get("mode") or "set"
+            self._save_state(db, chat_id, None)
+            bs.log_activity(db, f"tg:{admin['tg_id']}",
+                            "bot.vps_renewed" if mode == "renew" else "bot.vps_date",
+                            new_iso)
+            self._show_vps_expiry(db, chat_id, message_id,
+                                  note=f"✅ Saved — VPS expires: {vx.format_short(new_iso)}")
+            return
+        if data == "vx:later":
+            vx.snooze(db)
+            self._show(chat_id, message_id,
+                       "<b>⏰ REMINDER SNOOZED</b>\n\n"
+                       "OK, I will remind you again in a few hours.",
+                       markup=inline([[_btn("🖥️ VPS Expiry", "vx"), _btn("⬅️ Back", "ap")]]))
+            return
+        self._save_state(db, chat_id, None)
+        self._show_vps_expiry(db, chat_id, message_id)
+
+    def _handle_vps_date_text(self, db, chat_id, message_id, user, st, text):
+        from . import vps_expiry as vx
+        tz = self._admin_tz_name(db)
+        mode = st.get("mode") or "set"
+        title = "🔄 RENEW VPS" if mode == "renew" else "✏️ SET VPS EXPIRY DATE"
+        prompt_markup = inline([[_btn("⬅️ Back", "vx")]])
+        d = vx.parse_dmy(text)
+        if not d:
+            self._show(chat_id, message_id,
+                       f"<b>{title}</b>\n\n"
+                       "That date is not valid. Type it as DD/MM/YYYY, for example 27/01/2027.",
+                       markup=prompt_markup)
+            return
+        today = vx.today_local(tz)
+        if d < today:
+            self._show(chat_id, message_id,
+                       f"<b>{title}</b>\n\n"
+                       "That date is in the past. Type a date from today or later.",
+                       markup=prompt_markup)
+            return
+        iso = d.isoformat()
+        left = (d - today).days
+        self._save_state(db, chat_id, {"flow": "vps_date", "mode": mode, "pending": iso})
+        self._show(chat_id, message_id,
+                   "<b>⚠️ SAVE THIS DATE?</b>\n\n"
+                   f"📅 VPS expires: {vx.format_long(iso)}\n"
+                   f"⏳ {vx.days_left_text(left)}\n\n"
+                   "Save or change?",
+                   markup=inline([[_btn("✅ Save", "vx:save"), _btn("✏️ Change", "vx:change")],
+                                  [_btn("❌ Cancel", "vx")]]))
+        return
+
     # -- backup & restore (full snapshots, feature 1) ------------------------
     def _admin_tz_name(self, db):
         from . import bot_store as bs
@@ -9605,6 +9755,7 @@ class Bot:
                 try:
                     self._tick_reminders()
                     self._tick_service_alerts()
+                    self._tick_vps_expiry()
                 except Exception as exc:
                     print(f"telegram reminder error: {exc!r}", file=sys.stderr, flush=True)
                 try:

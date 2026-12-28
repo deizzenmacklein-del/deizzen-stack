@@ -25,6 +25,10 @@ def register(suite_module):
          test_backup_bot_flow_admin_only_empty_damaged),
         ("backup_auto_tick_and_pinned_found_startup",
          test_backup_auto_tick_and_pinned_found_startup),
+        ("vps_expiry_screen_dates_admin_only",
+         test_vps_expiry_screen_dates_admin_only),
+        ("vps_expiry_reminders_snooze_nodate_grant_warning",
+         test_vps_expiry_reminders_snooze_nodate_grant_warning),
     ]
 
 
@@ -610,3 +614,223 @@ def test_backup_auto_tick_and_pinned_found_startup():
     _purge_accounts(["bkpinned1", "bkauto1", "bkauto2", "bkauto3"])
     from stack import state as st
     _state_set(SERVER_MESSAGE="", VPS_EXPIRY="")
+
+
+# ------------------------------------------------------------------ feature 2
+
+def _clear_vps_state():
+    from stack.db import DB
+    from stack import vps_expiry as vx
+    db = DB()
+    try:
+        db.conn.execute("DELETE FROM bot_settings WHERE key LIKE 'vps_%'")
+        db.conn.commit()
+    finally:
+        db.close()
+    vx.clear_expiry()
+
+
+def _cb_list(markup):
+    out = []
+    for row in (markup or {}).get("inline_keyboard", []):
+        for b in row:
+            if "callback_data" in b:
+                out.append(b["callback_data"])
+    return out
+
+
+def test_vps_expiry_screen_dates_admin_only():
+    from stack.db import DB
+    from stack import vps_expiry as vx
+    T = TS
+    T._bot_clean_slate()
+    _clear_vps_state()
+    today = vx.today_local("UTC")
+    api = T._FakeTelegram()
+    bot = T._make_bot(api)
+    # admin panel has the VPS Expiry button
+    bot.handle(T._bot_cb(42, "ap", first_name="Deizzen"))
+    assert "vx" in _cb_list(api.markups()[-1]), _cb_list(api.markups()[-1])
+    T._assert_button_rules(api.markups()[-1], "admin panel")
+    bot.handle(T._bot_cb(42, "vx", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "VPS EXPIRY" in txt and "Not set" in txt and "Reminders: ON" in txt, txt
+    cbs = _cb_list(api.markups()[-1])
+    assert "vx:date" in cbs and "vx:add" in cbs and "ap" in cbs, cbs
+    T._assert_button_rules(api.markups()[-1], "vps screen")
+    # Set Date: prompt, invalid, past, valid -> confirm -> change -> save
+    bot.handle(T._bot_cb(42, "vx:date", first_name="Deizzen"))
+    assert "DD/MM/YYYY" in api.last_text(), api.last_text()
+    bot.handle(T._bot_update(42, "31/02/2027", first_name="Deizzen"))
+    assert "not valid" in api.last_text(), api.last_text()
+    bot.handle(T._bot_update(42, "01/01/2020", first_name="Deizzen"))
+    assert "in the past" in api.last_text(), api.last_text()
+    target = today + timedelta(days=30)
+    typed = target.strftime("%d/%m/%Y")
+    bot.handle(T._bot_update(42, typed, first_name="Deizzen"))
+    txt = api.last_text()
+    assert "SAVE THIS DATE?" in txt and "30 days left" in txt, txt
+    assert vx.format_long(target.isoformat()) in txt, txt
+    cbs = _cb_list(api.markups()[-1])
+    assert "vx:save" in cbs and "vx:change" in cbs, cbs
+    T._assert_button_rules(api.markups()[-1], "vps confirm")
+    # nothing saved before Save
+    assert vx.get_expiry() == ""
+    bot.handle(T._bot_cb(42, "vx:change", first_name="Deizzen"))
+    assert "DD/MM/YYYY" in api.last_text()
+    bot.handle(T._bot_update(42, typed, first_name="Deizzen"))
+    bot.handle(T._bot_cb(42, "vx:save", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "Saved" in txt and "VPS EXPIRY" in txt, txt
+    assert "30 days left" in txt, txt
+    assert vx.format_short(target.isoformat()) in txt
+    assert vx.get_expiry() == target.isoformat(), vx.get_expiry()
+    # Add 1 Month moves the saved date one month ahead
+    bot.handle(T._bot_cb(42, "vx:add", first_name="Deizzen"))
+    want = vx.add_one_month(target).isoformat()
+    assert vx.get_expiry() == want, (vx.get_expiry(), want)
+    assert "1 month added" in api.last_text() and vx.format_short(want) in api.last_text()
+    # non-admin cannot open or change anything
+    saved_before = vx.get_expiry()
+    for cb in ("ap", "vx", "vx:date", "vx:add", "vx:save", "vx:renew", "vx:later"):
+        api2 = T._FakeTelegram()
+        bot2 = T._make_bot(api2)
+        bot2.handle(T._bot_cb(7001, cb, first_name="Eve"))
+        assert "DEIZZEN only" in api2.last_text(), (cb, api2.last_text())
+    assert vx.get_expiry() == saved_before
+    # non-admin typing a date in the admin's flow does not save
+    bot.handle(T._bot_cb(42, "vx:date", first_name="Deizzen"))
+    bot.handle(T._bot_update(7001, (today + timedelta(days=50)).strftime("%d/%m/%Y"),
+                             first_name="Eve"))
+    assert "DEIZZEN only" in api.last_text() or "Welcome" in api.last_text(), api.last_text()
+    assert vx.get_expiry() == saved_before
+    bot.handle(T._bot_cb(42, "vx", first_name="Deizzen"))
+    _clear_vps_state()
+
+
+def test_vps_expiry_reminders_snooze_nodate_grant_warning():
+    from stack.db import DB
+    from stack import vps_expiry as vx, bot_store as bs, paid_flow as pf
+    T = TS
+    T._bot_clean_slate()
+    _clear_vps_state()
+    api = T._FakeTelegram()
+    bot = T._make_bot(api)
+    today = vx.today_local("UTC")
+    fixed = datetime.combine(today, datetime.min.time(), tzinfo=timezone.utc) + timedelta(hours=10)
+    # 7, 3, 1, 0 day reminders, once each, at the admin's time zone (UTC here)
+    iso7 = (today + timedelta(days=7)).isoformat()
+    assert vx.set_expiry(iso7) == iso7
+    # a last backup + paid user show up in the reminder
+    db = DB()
+    bot._backup_state_save(db, {"last_at": fixed.strftime("%Y-%m-%dT%H:%M:%SZ")})
+    now_iso = fixed.strftime("%Y-%m-%dT%H:%M:%SZ")
+    exp_iso = (fixed + timedelta(days=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    db.conn.execute(
+        "INSERT INTO bot_paid_subs (tg_id, status, plan_key, plan_label, days, amount, "
+        "access, created_at, updated_at, expires_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (7701, "active", "fl31", "1 Month", 30, 450, "ssh", now_iso, now_iso, exp_iso))
+    db.conn.commit()
+    db.close()
+    due = bot._tick_vps_expiry(now=fixed)
+    assert due and due["days"] == 7, due
+    sent_chat, sent_txt, sent_markup = api.sent[-1]
+    assert str(sent_chat) == "42"
+    assert "VPS EXPIRES IN 7 DAYS" in sent_txt, sent_txt
+    assert vx.format_long(iso7) in sent_txt, sent_txt
+    assert "Last backup: today" in sent_txt and "✅" in sent_txt, sent_txt
+    assert "1 paid user depends on this server." in sent_txt, sent_txt
+    assert _cb_list(sent_markup) == ["vx:renew", "vx:later"], sent_markup
+    T._assert_button_rules(sent_markup, "vps reminder")
+    assert bot._tick_vps_expiry(now=fixed) is None, "no duplicate 7-day notice"
+    assert bot._tick_vps_expiry(now=fixed + timedelta(hours=5)) is None
+    due3 = bot._tick_vps_expiry(now=fixed + timedelta(days=4))
+    assert due3 and due3["days"] == 3, due3
+    assert "VPS EXPIRES IN 3 DAYS" in api.last_text(), api.last_text()
+    assert bot._tick_vps_expiry(now=fixed + timedelta(days=4)) is None
+    due1 = bot._tick_vps_expiry(now=fixed + timedelta(days=6))
+    assert due1 and due1["days"] == 1, due1
+    assert "VPS EXPIRES IN 1 DAY" in api.last_text()
+    bot._tick_vps_expiry(now=fixed + timedelta(days=6))
+    assert "VPS EXPIRES IN 1 DAY" in api.last_text()
+    due0 = bot._tick_vps_expiry(now=fixed + timedelta(days=7, hours=1))
+    assert due0 and due0["days"] == 0, due0
+    assert "VPS EXPIRES TODAY" in api.last_text(), api.last_text()
+    assert bot._tick_vps_expiry(now=fixed + timedelta(days=7, hours=1)) is None
+    assert bot._tick_vps_expiry(now=fixed + timedelta(days=8)) is None, "no notice after expiry day"
+    # once per day: a restart does not repeat any of the notices
+    sent_count = len(api.sent)
+    bot2 = T._make_bot(T._FakeTelegram())
+    assert bot2._tick_vps_expiry(now=fixed + timedelta(days=7, hours=1)) is None
+    assert len(api.sent) == sent_count
+    # Remind Later snoozes 6 hours, then the same reminder comes back once
+    iso3 = (today + timedelta(days=3)).isoformat()
+    vx.set_expiry(iso3)
+    db = DB()
+    due = bot._tick_vps_expiry(now=fixed + timedelta(days=30))
+    assert due is None
+    db.close()
+    # fresh date T+3 with a fresh "now" at 10:00 on that day? expiry is 3 days from today,
+    # so days_left is 3 at fixed and 2 at fixed+1d.
+    bot.handle(T._bot_cb(42, "vx:later", first_name="Deizzen"))
+    assert "SNOOZED" in api.last_text(), api.last_text()
+    db = DB()
+    assert bs.get_setting(db, "vps_snooze", ""), "snooze stored"
+    db.close()
+    # reset snooze relative to fixed clock to test expiry of snooze
+    db = DB()
+    vx.snooze(db, hours=6, now=fixed)
+    db.close()
+    assert bot._tick_vps_expiry(now=fixed + timedelta(hours=1)) is None, "snoozed"
+    due = bot._tick_vps_expiry(now=fixed + timedelta(hours=7))
+    assert due and due["days"] == 3, due
+    assert "VPS EXPIRES IN 3 DAYS" in api.last_text()
+    assert bot._tick_vps_expiry(now=fixed + timedelta(hours=7)) is None
+    # I've Renewed asks for the new date, saves it, old date keys are left behind
+    bot.handle(T._bot_cb(42, "vx:renew", first_name="Deizzen"))
+    assert "DD/MM/YYYY" in api.last_text(), api.last_text()
+    new_date = today + timedelta(days=40)
+    bot.handle(T._bot_update(42, new_date.strftime("%d/%m/%Y"), first_name="Deizzen"))
+    assert "SAVE THIS DATE?" in api.last_text(), api.last_text()
+    bot.handle(T._bot_cb(42, "vx:save", first_name="Deizzen"))
+    assert vx.get_expiry() == new_date.isoformat()
+    assert "VPS EXPIRY" in api.last_text() and "Saved" in api.last_text()
+    db = DB()
+    kinds = [str(r[0]) for r in db.conn.execute("SELECT action FROM operations")]
+    db.close()
+    assert any("vps_renewed" in k for k in kinds), kinds
+    # no date set (for example after a restore): ask once a day
+    _clear_vps_state()
+    T._approve_user(7201, "Nora", "nora")
+    res = bot._tick_vps_expiry(now=fixed)
+    assert res and res.get("no_date"), res
+    assert "VPS EXPIRY DATE NOT SET" in api.last_text(), api.last_text()
+    assert "vx:date" in _cb_list(api.markups()[-1])
+    assert bot._tick_vps_expiry(now=fixed + timedelta(hours=2)) is None, "once a day"
+    res2 = bot._tick_vps_expiry(now=fixed + timedelta(days=1))
+    assert res2 and res2.get("no_date"), res2
+    # grant warning when the plan runs past the VPS expiry date
+    vx.set_expiry((today + timedelta(days=10)).isoformat())
+    T._approve_user(9401, "Gwen", "gwen")
+    _clear_backup_settings()
+    db = DB()
+    db.conn.execute("DELETE FROM bot_paid_orders")
+    db.conn.commit()
+    order, created, err = pf.submit_order(db, 9401, "fl31", "full", "vless",
+                                          "ZZ9GRANT01 Ksh 450")
+    assert order and created, (order, created, err)
+    oid = order["id"]
+    db.close()
+    # before confirmation the warning is not there; the admin's confirm shows it
+    bot.handle(T._bot_cb(42, f"pr:c:{oid}", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "Confirmed" in txt and "VPS expires" in txt and "past it" in txt, txt
+    # warning helper itself: no warning when the plan ends before the VPS date
+    vx.set_expiry((today + timedelta(days=90)).isoformat())
+    db = DB()
+    assert vx.grant_warning(db, "", "UTC", days_pending=31) == ""
+    vx.set_expiry((today + timedelta(days=5)).isoformat())
+    assert vx.grant_warning(db, "", "UTC", days_pending=31).startswith("⚠️ VPS expires")
+    db.close()
+    _clear_vps_state()
+    T._bot_clean_slate()
