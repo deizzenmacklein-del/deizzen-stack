@@ -206,7 +206,7 @@ def act_diagnostics(w):
         rc, out, _ = _run(["systemctl", "is-active", unit])
         st = out.strip() or "inactive"
         dot = "🟢" if st == "active" else "🔴"
-        col = ui.G if st == "active" else ui.L
+        col = ui.C if st == "active" else ui.L
         lines.append(ui.row(f"{dot} {ui.L}{label:<14}{ui.R} {col}{st}{ui.R}", w))
     conf = state.load()
     dom = conf.get("DOMAIN")
@@ -272,7 +272,7 @@ def act_http_custom(w):
     rc, out, _ = _run(["systemctl", "is-active", "deizzen-stack-bridge"])
     st = out.strip() or "inactive"
     dot = "🟢" if st == "active" else "🔴"
-    col = ui.G if st == "active" else ui.L
+    col = ui.C if st == "active" else ui.L
     lines.append(ui.row(f"{dot} {ui.L}bridge service{ui.R} : {col}{st}{ui.R}", w))
     rc, out, _ = _run(["ss", "-tlnp"])
     on80 = bool(re.search(r":80\s", out))
@@ -351,7 +351,7 @@ def act_services(w):
         rc, out, _ = _run(["systemctl", "is-active", unit])
         st = out.strip() or "inactive"
         dot = "🟢" if st == "active" else "🔴"
-        col = ui.G if st == "active" else ui.L
+        col = ui.C if st == "active" else ui.L
         lines.append(ui.row(f"{dot} {ui.L}{label:<20}{ui.R} {col}{st}{ui.R}", w))
     lines.append(ui.box_bot(w))
     return lines
@@ -454,7 +454,7 @@ def act_http_custom(w):
     rc, out, _ = _run(["systemctl", "is-active", "deizzen-stack-bridge"])
     st = out.strip() or "inactive"
     dot = "🟢" if st == "active" else "🔴"
-    col = ui.G if st == "active" else ui.L
+    col = ui.C if st == "active" else ui.L
     lines.append(ui.row(f"{dot} {ui.L}bridge service{ui.R} : {col}{st}{ui.R}", w))
     rc, out, _ = _run(["ss", "-tlnp"])
     on_ws = bool(re.search(r":%s\s" % re.escape(ws_port), out))
@@ -482,7 +482,7 @@ def act_http_custom(w):
             break
     st = "active" if active_unit else "inactive"
     dot = "🟢" if active_unit else "🔴"
-    col = ui.G if active_unit else ui.L
+    col = ui.C if active_unit else ui.L
     label = active_unit or "deizzen-stack-bridge"
     lines.append(ui.row(f"{dot} {ui.L}bridge service{ui.R} : {col}{st}{ui.R}", w))
     lines.append(ui.row(f"  {ui.L}unit{ui.R} : {ui.C}{label}{ui.R}", w))
@@ -520,7 +520,7 @@ def act_http_custom(w):
             break
     st = "active" if active_unit else "inactive"
     dot = "🟢" if active_unit else "🔴"
-    col = ui.G if active_unit else ui.L
+    col = ui.C if active_unit else ui.L
     label = active_unit or "deizzen-stack-relay"
     lines.append(ui.row(f"{dot} {ui.L}relay service{ui.R} : {col}{st}{ui.R}", w))
     lines.append(ui.row(f"  {ui.L}unit{ui.R} : {ui.C}{label}{ui.R}", w))
@@ -551,7 +551,7 @@ def act_services(w):
         rc, out, _ = _run(["systemctl", "is-active", unit])
         st = out.strip() or "inactive"
         dot = "🟢" if st == "active" else "🔴"
-        col = ui.G if st == "active" else ui.L
+        col = ui.C if st == "active" else ui.L
         lines.append(ui.row(f"{dot} {ui.L}{label:<20}{ui.R} {col}{st}{ui.R}", w))
     lines.append(ui.box_bot(w))
     return lines
@@ -565,7 +565,7 @@ def act_diagnostics(w):
         rc, out, _ = _run(["systemctl", "is-active", unit])
         st = out.strip() or "inactive"
         dot = "🟢" if st == "active" else "🔴"
-        col = ui.G if st == "active" else ui.L
+        col = ui.C if st == "active" else ui.L
         lines.append(ui.row(f"{dot} {ui.L}{label:<14}{ui.R} {col}{st}{ui.R}", w))
     conf = state.load()
     dom = conf.get("DOMAIN")
@@ -595,7 +595,7 @@ def act_http_custom(w):
             break
     st = "active" if active_unit else "inactive"
     dot = "🟢" if active_unit else "🔴"
-    col = ui.G if active_unit else ui.L
+    col = ui.C if active_unit else ui.L
     label = active_unit or "deizzen-ssh-http"
     lines.append(ui.row(f"{dot} {ui.L}Deizzen SSH-HTTP{ui.R} : {col}{st}{ui.R}", w))
     lines.append(ui.row(f"  {ui.L}unit{ui.R} : {ui.C}{label}{ui.R}", w))
@@ -626,7 +626,7 @@ def act_services(w):
         rc, out, _ = _run(["systemctl", "is-active", unit])
         st = out.strip() or "inactive"
         dot = "🟢" if st == "active" else "🔴"
-        col = ui.G if st == "active" else ui.L
+        col = ui.C if st == "active" else ui.L
         lines.append(ui.row(f"{dot} {ui.L}{label:<20}{ui.R} {col}{st}{ui.R}", w))
     lines.append(ui.box_bot(w))
     return lines
@@ -640,7 +640,7 @@ def act_diagnostics(w):
         rc, out, err = _run(["systemctl", "is-active", unit])
         st = out.strip() or "inactive"
         dot = "🟢" if rc == 0 and st == "active" else "🔴"
-        col = ui.G if rc == 0 and st == "active" else ui.L
+        col = ui.C if rc == 0 and st == "active" else ui.L
         lines.append(ui.row(f"{dot} {ui.L}{label:<18}{ui.R} {col}{st}{ui.R}", w))
 
     conf = state.load()
@@ -952,11 +952,11 @@ def act_services(w):
         lines.append(ui.divider(w))
         for r in rows:
             dot = "🟢" if r["active"] else "🔴"
-            col = ui.G if r["active"] else ui.L
+            col = ui.C if r["active"] else ui.L
             lines.append(ui.row(
                 f"  {dot} {ui.V}{r['unit']:<28}{ui.R} {col}{'active' if r['active'] else 'inactive'}{ui.R}", w))
         lines.append(ui.divider(w))
-        lines.append(ui.row(f"{ui.L}Interactive: press 17 from menu → full control{ui.R}", w))
+        lines.append(ui.row(f"{ui.L}Interactive: press L, then 17 for full service control{ui.R}", w))
     except Exception as e:
         lines.append(ui.row(f"{ui.L}error: {e}{ui.R}", w))
     lines.append(ui.box_bot(w))
@@ -975,7 +975,6 @@ def act_speedtest(w):
 def act_limit(w):
     lines = ui.section("🚦 BANDWIDTH LIMITS", w)
     lines.append(ui.row(f"{ui.L}Use: menu limit list | set <user> <kbps> | clear{ui.R}", w))
-    lines.append(ui.row(f"{ui.L}Or press 21 in the interactive menu{ui.R}", w))
     lines.append(ui.box_bot(w))
     return lines
 
@@ -1002,7 +1001,7 @@ def act_http_custom(w):
             break
     st = "active" if active_unit else "inactive"
     dot = "🟢" if active_unit else "🔴"
-    col = ui.G if active_unit else ui.L
+    col = ui.C if active_unit else ui.L
     label = active_unit or "deizzen-ssh-http"
     lines.append(ui.row(f"{dot} {ui.L}Deizzen SSH-HTTP{ui.R} : {col}{st}{ui.R}", w))
     lines.append(ui.row(f"  {ui.L}unit{ui.R} : {ui.C}{label}{ui.R}", w))

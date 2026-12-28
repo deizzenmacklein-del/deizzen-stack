@@ -276,4 +276,4 @@ def interactive_config():
         elif choice in ("2", "02"): _set_one()
         elif choice in ("3", "03"): _edit_all()
         else:
-            print(f"  {ui.L}Unknown option{ui.R}"); _wait()
+            print(f"  {ui.L}Unknown option.{ui.R}"); _wait()

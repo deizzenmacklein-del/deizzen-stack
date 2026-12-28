@@ -473,7 +473,7 @@ def dispatch(argv):
     a = p.parse_args(argv)
 
     w = ui.box_w()
-    print("\n".join(ui.section("🚀 DEIZZEN STACK ┃ 🔄 UPDATE", w)))
+    print("\n".join(ui.section("🚀 DEIZZEN STACK  ┃ 🔄 UPDATE", w)))
     print(ui.row("🔍 Checking the latest Deizzen Stack release…", w))
     print(ui.row("📦 Config, accounts and certificates stay untouched.", w))
     print(ui.divider(w))

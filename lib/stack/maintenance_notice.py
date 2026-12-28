@@ -40,6 +40,11 @@ def ensure_tables(db):
         "tg_id INTEGER NOT NULL, status TEXT NOT NULL DEFAULT '', "
         "detail TEXT NOT NULL DEFAULT '', sent_at TEXT, "
         "PRIMARY KEY (notice_id, kind, tg_id))")
+    cols = [r[1] for r in db.conn.execute("PRAGMA table_info(bot_maintenance_notices)")]
+    if cols and "auto_maint" not in cols:
+        db.conn.execute(
+            "ALTER TABLE bot_maintenance_notices "
+            "ADD COLUMN auto_maint INTEGER NOT NULL DEFAULT 0")
     db.conn.commit()
 
 
@@ -114,16 +119,31 @@ def format_when(start_at, tz_name="Africa/Nairobi", now=None):
 
 # ------------------------------------------------------------------ storage
 
-def create_notice(db, audience, start_at, duration_min, message, now=None):
-    """Store a pending notice (awaiting admin confirmation). Returns its id."""
+def create_notice(db, audience, start_at, duration_min, message, now=None, auto_maint=False):
+    """Store a pending notice (awaiting admin confirmation). Returns its id.
+
+    ``auto_maint`` marks a maintenance start notice: when it is sent, the
+    bot turns maintenance ON so users are told before anything is paused.
+    """
     ensure_tables(db)
     ts = _now(now)
     cur = db.conn.execute(
         "INSERT INTO bot_maintenance_notices(audience, start_at, duration_min, message, "
-        "status, created_at, sent, failed, back_sent) VALUES (?,?,?,?, 'pending', ?, 0, 0, 0)",
-        (audience, _now(start_at), int(duration_min), message, ts))
+        "status, created_at, sent, failed, back_sent, auto_maint) "
+        "VALUES (?,?,?,?, 'pending', ?, 0, 0, 0, ?)",
+        (audience, _now(start_at), int(duration_min), message, ts,
+         1 if auto_maint else 0))
     db.conn.commit()
     return cur.lastrowid
+
+
+def recent_notices(db, limit=5):
+    """Newest notices first for the maintenance history screen."""
+    ensure_tables(db)
+    rows = db.conn.execute(
+        "SELECT * FROM bot_maintenance_notices ORDER BY id DESC LIMIT ?",
+        (max(1, int(limit)),)).fetchall()
+    return [dict(r) for r in rows]
 
 
 def get_notice(db, notice_id):
@@ -180,12 +200,30 @@ def interrupted_sends(db):
     return [dict(r) for r in rows]
 
 
+def latest_scheduled_auto(db):
+    """Earliest scheduled notice that will turn maintenance ON."""
+    ensure_tables(db)
+    row = db.conn.execute(
+        "SELECT * FROM bot_maintenance_notices WHERE status='scheduled' "
+        "AND auto_maint=1 ORDER BY start_at, id LIMIT 1").fetchone()
+    return dict(row) if row else None
+
+
 def latest_sent_without_back(db):
     ensure_tables(db)
     row = db.conn.execute(
         "SELECT * FROM bot_maintenance_notices WHERE status='sent' AND back_sent=0 "
-        "ORDER BY id DESC LIMIT 1").fetchone()
+        "AND sent > 0 ORDER BY id DESC LIMIT 1").fetchone()
     return dict(row) if row else None
+
+
+def mark_back_done(db, notice_id):
+    """Mark a sent notice as having its back-online message handled."""
+    ensure_tables(db)
+    db.conn.execute(
+        "UPDATE bot_maintenance_notices SET back_sent=2 WHERE id=? AND status='sent'",
+        (int(notice_id),))
+    db.conn.commit()
 
 
 def claim_back(db, notice_id):

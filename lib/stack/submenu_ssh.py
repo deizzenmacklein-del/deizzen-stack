@@ -51,7 +51,7 @@ def show_main():
     finally:
         db.close()
     lines.append(ui.row(
-        f"{ui.L}Active {ui.G}{active}{ui.L}   Expired {ui.R}{expired}"
+        f"{ui.L}Active {ui.C}{active}{ui.L}   Expired {ui.R}{expired}"
         f"{ui.L}   Deleted {ui.R}{deleted}{ui.L}   Total {ui.C}{total}{ui.R}", w))
     lines.append(ui.divider(w))
     items = [

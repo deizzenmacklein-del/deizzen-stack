@@ -46,6 +46,8 @@ def register(suite_module):
          test_referrals_capture_first_payment_reward_admin),
         ("maintenance_notice_send_schedule_cancel_backonline",
          test_maintenance_notice_send_schedule_cancel_backonline),
+        ("maintenance_control_notify_schedule_history",
+         test_maintenance_control_notify_schedule_history),
     ]
 
 
@@ -2076,6 +2078,134 @@ def _user_texts(api, tg, needle):
     return [t for c, t, _m in api.sent if str(c) == str(tg) and needle in t]
 
 
+def test_maintenance_control_notify_schedule_history():
+    from stack.db import DB
+    from stack import maintenance_notice as mn
+    T = TS
+    T._bot_clean_slate()
+    _clear_notice_state()
+    api = T._FakeTelegram()
+    bot = T._make_bot(api)
+    T._approve_user(8411, "Amy", "amy")
+    T._approve_user(8412, "Bob", "bob")
+
+    def maint_on():
+        db = DB()
+        try:
+            from stack import bot_store as bs
+            return bs.maintenance_on(db)
+        finally:
+            db.close()
+
+    # Notify Everyone + Turn ON: notice goes out first, then maintenance is ON.
+    bot.handle(T._bot_cb(42, "mt", first_name="Deizzen"))
+    bot.handle(T._bot_cb(42, "mt:on", first_name="Deizzen"))
+    with patch("time.sleep", side_effect=lambda s: None):
+        bot.handle(T._bot_cb(42, "mt:go:all", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "MAINTENANCE IS ON" in txt and "Notice sent: 2" in txt and "Failed: 0" in txt, txt
+    cbs = _cb_list(api.markups()[-1])
+    assert "mt" in cbs and "m:main" in cbs and any(c.startswith("mnt:bo:") for c in cbs), cbs
+    T._assert_button_rules(api.markups()[-1], "notify and turn on report")
+    assert maint_on()
+    for tg in (8411, 8412):
+        assert _user_texts(api, tg, "Maintenance starts now") == [mn.notice_text(30)], tg
+    db = DB()
+    try:
+        row = mn.recent_notices(db, 1)[0]
+        nid = int(row["id"])
+        assert row["status"] == "sent" and int(row["auto_maint"]) == 1, row
+        assert int(row["sent"]) == 2 and int(row["failed"]) == 0, row
+    finally:
+        db.close()
+
+    # History shows the sent notice and that it turned maintenance ON.
+    bot.handle(T._bot_cb(42, "mt:hist", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "NOTICE HISTORY" in txt and f"#{nid}" in txt and "turns ON" in txt, txt
+    cbs = _cb_list(api.markups()[-1])
+    assert "mt" in cbs and "m:main" in cbs, cbs
+    T._assert_button_rules(api.markups()[-1], "notice history")
+
+    # Turn OFF + Back Online: confirm first, then OFF and users are told.
+    bot.handle(T._bot_cb(42, "mt:off:notify", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "TURN OFF + BACK ONLINE NOTICE" in txt and "sent to 2 users" in txt, txt
+    assert maint_on(), "confirm screen must not turn maintenance OFF yet"
+    cbs = _cb_list(api.markups()[-1])
+    assert "mt:off:go" in cbs and "mt" in cbs, cbs
+    T._assert_button_rules(api.markups()[-1], "turn off confirm")
+    bot.handle(T._bot_cb(42, "mt:off:go", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "MAINTENANCE IS OFF" in txt and "Back-online notice sent: 2" in txt, txt
+    assert not maint_on()
+    for tg in (8411, 8412):
+        assert _user_texts(api, tg, "We're Back Online!") == [mn.BACK_TEXT], tg
+
+    # If every notice fails, maintenance stays OFF and the admin sees why.
+    orig_send = api.send_message
+
+    def block_all(chat_id, text, reply_markup=None, parse_mode="HTML"):
+        if "Maintenance starts now" in text:
+            raise RuntimeError("Forbidden: bot was blocked by the user")
+        return orig_send(chat_id, text, reply_markup=reply_markup, parse_mode=parse_mode)
+
+    bot.handle(T._bot_cb(42, "mt:on", first_name="Deizzen"))
+    with patch.object(api, "send_message", side_effect=block_all), \
+         patch("time.sleep", side_effect=lambda s: None):
+        bot.handle(T._bot_cb(42, "mt:go:all", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "NOTICE NOT SENT" in txt and "MAINTENANCE STAYS OFF" in txt, txt
+    assert "Failed: 2" in txt, txt
+    assert not maint_on(), "maintenance must stay OFF when nobody was notified"
+    assert len(_user_texts(api, 8411, "Maintenance starts now")) == 1
+
+    # Schedule + Turn ON: notice is scheduled, maintenance stays OFF until sent.
+    bot.handle(T._bot_cb(42, "mt:sched", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "Maintenance will turn ON when this notice is sent" in txt, txt
+    assert "ap" not in _cb_list(api.markups()[-1]), "scheduled flow must go back to Maintenance"
+    bot.handle(T._bot_cb(42, "mnt:d:30", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "Who should get this notice?" in txt and "turn ON" in txt, txt
+    bot.handle(T._bot_cb(42, "mnt:a:active", first_name="Deizzen"))
+    assert "turn ON" in api.last_text(), api.last_text()
+    bot.handle(T._bot_cb(42, "mnt:w:sched", first_name="Deizzen"))
+    assert "turn ON" in api.last_text(), api.last_text()
+    bot.handle(T._bot_update(42, "23:15", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "PREVIEW" in txt and "Maintenance turns ON when this notice is sent" in txt, txt
+    send_btn = [b for row in api.markups()[-1]["inline_keyboard"] for b in row][0]
+    sid = int(send_btn["callback_data"].split(":")[-1])
+    bot.handle(T._bot_cb(42, f"mnt:send:{sid}", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "NOTICE SCHEDULED" in txt and "Maintenance will turn ON" in txt, txt
+    assert not maint_on(), "scheduled notice must not turn maintenance ON early"
+    db = DB()
+    try:
+        row = mn.get_notice(db, sid)
+        assert row["status"] == "scheduled" and int(row["auto_maint"]) == 1, row
+        due = mn._parse(row["start_at"])
+    finally:
+        db.close()
+    with patch("time.sleep", side_effect=lambda s: None):
+        assert bot._tick_maintenance_notices(now=due - timedelta(minutes=1)) == []
+    assert not maint_on()
+    api_after = T._FakeTelegram()
+    bot2 = T._make_bot(api_after)
+    with patch("time.sleep", side_effect=lambda s: None):
+        reps = bot2._tick_maintenance_notices(now=due + timedelta(seconds=5))
+    assert len(reps) == 1 and reps[0].get("sent") == 2, reps
+    assert maint_on(), "scheduled auto notice must turn maintenance ON when sent"
+    for tg in (8411, 8412):
+        assert _user_texts(api_after, tg, "Scheduled maintenance at 23:15"), tg
+    admin_msgs = [t for c, t, _m in api_after.sent if str(c) == "42"]
+    assert admin_msgs and "SCHEDULED NOTICE SENT" in admin_msgs[-1], admin_msgs
+    assert "Maintenance is now ON" in admin_msgs[-1], admin_msgs
+    _clear_notice_state()
+    T._bot_clean_slate()
+
+
 def test_maintenance_notice_send_schedule_cancel_backonline():
     from stack.db import DB
     from stack import maintenance_notice as mn
@@ -2096,21 +2226,51 @@ def test_maintenance_notice_send_schedule_cancel_backonline():
         db.close()
 
     # Admin-only: normal users cannot see or trigger any notice action.
-    for cb in ("mnt", "mnt:d:30", "mnt:w:now", "mnt:send:1", "mnt:cancel:1",
+    for cb in ("mt", "mt:on", "mt:go:none", "mt:off", "mt:hist",
+               "mnt", "mnt:d:30", "mnt:w:now", "mnt:send:1", "mnt:cancel:1",
                "mnt:bo:1", "mnt:bo:1:yes"):
         api2 = T._FakeTelegram()
         bot2 = T._make_bot(api2)
         bot2.handle(T._bot_cb(8401, cb, first_name="Ann"))
         assert "DEIZZEN only" in api2.last_text(), (cb, api2.last_text())
 
-    # Existing maintenance on/off screen stays and links to the notice screen.
+    # Maintenance Control: tapping mt opens a safe menu and never toggles.
     bot.handle(T._bot_cb(42, "mt", first_name="Deizzen"))
     txt = api.last_text()
-    assert "Maintenance is ON" in txt, txt
+    assert "🛠️ MAINTENANCE CONTROL" in txt and "Status: ▶️ OFF" in txt, txt
     cbs = _cb_list(api.markups()[-1])
-    assert "mt" in cbs and "mnt" in cbs and "ap" in cbs, cbs
-    T._assert_button_rules(api.markups()[-1], "maintenance screen")
+    for want in ("mt:on", "mt:go:none", "mnt", "mt:sched", "mt:hist", "ap"):
+        assert want in cbs, (want, cbs)
+    T._assert_button_rules(api.markups()[-1], "maintenance control off")
     bot.handle(T._bot_cb(42, "mt", first_name="Deizzen"))
+    db = DB()
+    try:
+        from stack import bot_store as bs
+        assert not bs.maintenance_on(db), "mt must not toggle maintenance"
+    finally:
+        db.close()
+    # Turn ON screen: confirm first, explicit no-notice option, then ON.
+    bot.handle(T._bot_cb(42, "mt:on", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "TURN MAINTENANCE ON" in txt and "Nothing changes until you confirm" in txt, txt
+    cbs = _cb_list(api.markups()[-1])
+    for want in ("mt:go:all", "mt:go:active", "mt:go:none", "mt:sched", "mt"):
+        assert want in cbs, (want, cbs)
+    T._assert_button_rules(api.markups()[-1], "maintenance turn on screen")
+    bot.handle(T._bot_cb(42, "mt:go:none", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "MAINTENANCE CONTROL" in txt and "Maintenance is ON" in txt, txt
+    cbs = _cb_list(api.markups()[-1])
+    for want in ("mt:off", "mt:off:notify", "mt:hist", "ap"):
+        assert want in cbs, (want, cbs)
+    T._assert_button_rules(api.markups()[-1], "maintenance control on")
+    db = DB()
+    try:
+        from stack import bot_store as bs
+        assert bs.maintenance_on(db)
+    finally:
+        db.close()
+    bot.handle(T._bot_cb(42, "mt:off", first_name="Deizzen"))
     assert "Maintenance is OFF" in api.last_text(), api.last_text()
     db = DB()
     try:

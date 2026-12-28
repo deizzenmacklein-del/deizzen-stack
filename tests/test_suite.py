@@ -1337,6 +1337,23 @@ def test_services_has_timers():
         s = svc.summary()
     assert s["total"] == 6 and s["active"] == 6, s
     assert all(r["active"] for r in s["rows"]), s["rows"]
+    # System Services main menu uses the shared box helpers and the blue
+    # palette: every border line has the same width, and no green text.
+    import contextlib
+    import io
+    import re
+    from stack import submenu_services, ui
+    with patch.object(svc, "list_services", return_value=s["rows"]):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            submenu_services.show_main()
+    out = buf.getvalue()
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", out)
+    widths = {ui.vlen(line.lstrip()) for line in plain.splitlines()
+              if line.lstrip().startswith(("┏", "┃", "┣", "┗"))}
+    assert widths and len(widths) == 1, widths
+    assert ui.H in out and ui.C in out and ui.G not in out
+    assert "06" in plain and "Back" in plain
 
 def test_updater_copy_and_fix_detection():
     import tempfile
@@ -2964,8 +2981,44 @@ def test_telegram_bot_phase5_maintenance():
     api = _FakeTelegram()
     bot = _make_bot(api)
     bot.handle(_bot_cb(42, "ap", first_name="Deizzen"))
+    # Tapping Maintenance opens a control menu. Nothing changes at once.
     bot.handle(_bot_cb(42, "mt", first_name="Deizzen"))
-    assert "Maintenance is ON" in api.last_text(), api.last_text()
+    txt = api.last_text()
+    assert "MAINTENANCE CONTROL" in txt and "Status: ▶️ OFF" in txt, txt
+    cbs = _last_callbacks(api)
+    assert "mt:on" in cbs and "mt:go:none" in cbs and "mnt" in cbs and "ap" in cbs, cbs
+    _assert_button_rules(api.markups()[-1], "maintenance control")
+    db = DB()
+    try:
+        assert not bs.maintenance_on(db)
+    finally:
+        db.close()
+    # Repeated taps never toggle maintenance by accident.
+    bot.handle(_bot_cb(42, "mt", first_name="Deizzen"))
+    db = DB()
+    try:
+        assert not bs.maintenance_on(db)
+    finally:
+        db.close()
+    # Turn ON screen lists notice choices; still OFF until confirmed.
+    bot.handle(_bot_cb(42, "mt:on", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "TURN MAINTENANCE ON" in txt, txt
+    cbs = _last_callbacks(api)
+    assert "mt:go:all" in cbs and "mt:go:active" in cbs and "mt:go:none" in cbs, cbs
+    _assert_button_rules(api.markups()[-1], "turn maintenance on")
+    db = DB()
+    try:
+        assert not bs.maintenance_on(db)
+    finally:
+        db.close()
+    # Explicit ON without notice turns maintenance ON.
+    bot.handle(_bot_cb(42, "mt:go:none", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "MAINTENANCE CONTROL" in txt and "Maintenance is ON" in txt, txt
+    cbs = _last_callbacks(api)
+    assert "mt:off" in cbs and "mt:off:notify" in cbs, cbs
+    _assert_button_rules(api.markups()[-1], "maintenance on control")
     db = DB()
     try:
         assert bs.maintenance_on(db)
@@ -2996,7 +3049,7 @@ def test_telegram_bot_phase5_maintenance():
     finally:
         db.close()
     # Owner turns it off; requests work again.
-    bot.handle(_bot_cb(42, "mt", first_name="Deizzen"))
+    bot.handle(_bot_cb(42, "mt:off", first_name="Deizzen"))
     assert "Maintenance is OFF" in api.last_text(), api.last_text()
     db = DB()
     try:
@@ -8426,6 +8479,14 @@ def test_server_message_file_paste_validation_restore_and_menu():
         out = buf.getvalue()
         for label in ("Enter new", "Edit", "Preview", "Clear"):
             assert label in out, (label, out)
+        # Server Message menu: one box width, blue palette, no green text
+        # and no fixed-width legacy border lines.
+        plain = re.sub(r"\x1b\[[0-9;]*m", "", out)
+        widths = {ui.vlen(line.lstrip()) for line in plain.splitlines()
+                  if line.lstrip().startswith(("┏", "┃", "┣", "┗"))}
+        assert widths and len(widths) == 1, widths
+        assert ui.H in out and ui.C in out and ui.G not in out
+        assert "SERVER MESSAGE ACTIONS" in plain and "01" in plain
         assert banner.get_message() == "  line1  \n  line2"
     finally:
         with patch.object(banner, "_apply_ssh", return_value={"banner_file": "x"}):

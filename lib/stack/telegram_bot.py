@@ -2994,8 +2994,8 @@ class Bot:
                 self._handle_vps_callback(db, chat_id, message_id, user, data)
             elif data == "bk" or data.startswith(("bu:", "br:", "bf:")):
                 self._handle_backup(db, chat_id, message_id, user, data)
-            elif data == "mt":
-                self._handle_maintenance(db, chat_id, message_id, user)
+            elif data == "mt" or data.startswith("mt:"):
+                self._handle_maintenance(db, chat_id, message_id, user, data)
             elif data == "mnt" or data.startswith("mnt:"):
                 self._handle_notice_callback(db, chat_id, message_id, user, data)
             elif data.startswith("soon"):
@@ -10553,39 +10553,243 @@ class Bot:
             return
         self._finish_backup_days(db, chat_id, message_id, st, days)
 
-    def _handle_maintenance(self, db, chat_id, message_id, admin):
+    # -- maintenance control (safe: nothing changes without confirmation) -----
+    def _maintenance_home(self, db, chat_id, message_id, note=""):
         from . import bot_store as bs
-        if bs.maintenance_on(db):
-            bs.set_setting(db, "maintenance", "0")
-            bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.maintenance_off")
-            text = ("<b>▶️ Maintenance is OFF.</b>\n\nNew accounts and access requests are open again 🎉 "
-                    "Existing connections were never interrupted ✨")
-            btn = _btn("⏸️ Turn Maintenance On", "mt")
+        from . import maintenance_notice as mn
+        on = bs.maintenance_on(db)
+        lines = ["<b>🛠️ MAINTENANCE CONTROL</b>", ""]
+        if note:
+            lines += [note, ""]
+        lines.append("Status: ⏸️ ON" if on else "Status: ▶️ OFF")
+        if on:
+            lines.append("New access requests and new accounts are paused for users.")
+            lines.append("Existing connections keep working. The owner is exempt.")
         else:
+            lines.append("New access requests and new accounts are open.")
+        sched = mn.scheduled_notices(db)
+        if sched:
+            r = sched[0]
+            tag = " — turns maintenance ON" if int(r.get("auto_maint") or 0) else ""
+            lines += ["", f"⏳ Scheduled notice: {mn.format_when(r['start_at'], self._admin_tz_name(db))} "
+                          f"({mn.duration_label(r['duration_min'])}){tag}"]
+        if mn.latest_sent_without_back(db):
+            lines += ["", "📢 The last notice has no back-online message yet."]
+        lines += ["", "Pick an option below. Nothing changes until you confirm."]
+        if on:
+            rows = [
+                [_btn("▶️ Turn OFF Only", "mt:off"), _btn("✅ Turn OFF + Back Online", "mt:off:notify")],
+                [_btn("📢 Send Notice Only", "mnt"), _btn("🕘 Schedule + Turn ON", "mt:sched")],
+                [_btn("📜 Notice History", "mt:hist"), _btn("🛠️ Refresh", "mt")],
+                [_btn("⬅️ Back", "ap"), _btn("🏠 Main Menu", "m:main")],
+            ]
+        else:
+            rows = [
+                [_btn("🛠️ Turn ON + Notify Users", "mt:on"), _btn("🔕 Turn ON Without Notice", "mt:go:none")],
+                [_btn("📢 Send Notice Only", "mnt"), _btn("🕘 Schedule + Turn ON", "mt:sched")],
+                [_btn("📜 Notice History", "mt:hist"), _btn("🛠️ Refresh", "mt")],
+                [_btn("⬅️ Back", "ap"), _btn("🏠 Main Menu", "m:main")],
+            ]
+        self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
+
+    def _maintenance_on_screen(self, db, chat_id, message_id):
+        lines = ["<b>🛠️ TURN MAINTENANCE ON</b>", "",
+                 "When maintenance is ON:",
+                 "⏸️ New access requests are paused.",
+                 "⏸️ New account creation is paused for users.",
+                 "✅ Existing accounts and connections keep working.",
+                 "👑 The owner is exempt.", "",
+                 "Choose who gets a notice first. Nothing changes until you confirm."]
+        markup = inline([
+            [_btn("👥 Notify Everyone + Turn ON", "mt:go:all"),
+             _btn("🟢 Notify Active + Turn ON", "mt:go:active")],
+            [_btn("🔕 Turn ON Without Notice", "mt:go:none"),
+             _btn("🕘 Schedule + Turn ON", "mt:sched")],
+            [_btn("⬅️ Back", "mt"), _btn("🏠 Main Menu", "m:main")],
+        ])
+        self._show(chat_id, message_id, "\n".join(lines), markup=markup)
+
+    def _maintenance_turn_on(self, db, chat_id, message_id, admin, audience):
+        from . import bot_store as bs
+        from . import maintenance_notice as mn
+        if bs.maintenance_on(db):
+            self._maintenance_home(db, chat_id, message_id, note="⏸️ Maintenance is already ON.")
+            return
+        if audience == "none":
             bs.set_setting(db, "maintenance", "1")
-            bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.maintenance_on")
-            text = ("<b>⏸️ Maintenance is ON.</b>\n\nNew accounts and access requests are paused with a polite message 😴 "
-                    "Existing connections keep working 🌍")
-            btn = _btn("▶️ Turn Maintenance Off", "mt")
-        self._show(chat_id, message_id, text,
-                   markup=inline([[btn, _btn("📢 Maintenance Notice", "mnt")],
-                                  [_btn("⬅️ Back", "ap"), _btn("🏠 Main Menu", "m:main")]]))
+            bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.maintenance_on", "no_notice")
+            self._maintenance_home(db, chat_id, message_id,
+                                   note="⏸️ Maintenance is ON. No notice was sent.")
+            return
+        aud = "active" if audience == "active" else "all"
+        duration = 30
+        nid = mn.create_notice(db, aud, mn._now(), duration, mn.notice_text(duration),
+                               auto_maint=True)
+        mn.claim(db, nid, "pending", "sending")
+        res = self._deliver_notice(db, nid) or {}
+        row = mn.get_notice(db, nid) or {}
+        sent = int(row.get("sent") or res.get("sent") or 0)
+        failed = int(row.get("failed") or res.get("failed") or 0)
+        recips = len(self._broadcast_recipients(db, aud))
+        bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.notice_send", str(nid),
+                        f"sent={sent} failed={failed}")
+        if sent > 0 or (recips == 0 and failed == 0):
+            bs.set_setting(db, "maintenance", "1")
+            bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.maintenance_on", f"notice:{nid}")
+            self._show(chat_id, message_id,
+                       "<b>⏸️ MAINTENANCE IS ON</b>\n\n"
+                       f"✅ Notice sent: {sent}\n❌ Failed: {failed}\n"
+                       f"👥 Audience: {mn.audience_label(aud)}\n"
+                       f"⏱️ Duration: {mn.duration_label(duration)}\n\n"
+                       "New requests and new accounts are paused.\n"
+                       "Existing connections keep working.",
+                       markup=inline([
+                           [_btn("✅ We're Back Online", f"mnt:bo:{nid}"), _btn("🛠️ Maintenance", "mt")],
+                           [_btn("🏠 Main Menu", "m:main")],
+                       ]))
+        else:
+            self._show(chat_id, message_id,
+                       "<b>⚠️ NOTICE NOT SENT — MAINTENANCE STAYS OFF</b>\n\n"
+                       f"✅ Sent: {sent}\n❌ Failed: {failed}\n\n"
+                       "Users were not told, so nothing was paused.\n"
+                       "Try again, or choose Turn ON Without Notice.",
+                       markup=inline([
+                           [_btn("🔄 Try Again", "mt:on"), _btn("🛠️ Maintenance", "mt")],
+                           [_btn("🏠 Main Menu", "m:main")],
+                       ]))
+
+    def _maintenance_history(self, db, chat_id, message_id):
+        from . import maintenance_notice as mn
+        rows = mn.recent_notices(db, 6)
+        lines = ["<b>📜 NOTICE HISTORY</b>", ""]
+        if not rows:
+            lines.append("No maintenance notices yet.")
+        tz = self._admin_tz_name(db)
+        icons = {"sent": "✅", "scheduled": "⏳", "pending": "🕘",
+                 "cancelled": "❌", "sending": "📤"}
+        for r in rows:
+            when_raw = r.get("sent_at") or r.get("start_at")
+            when = mn.format_when(when_raw, tz) if when_raw else "—"
+            status = str(r.get("status") or "pending")
+            tag = " • 🛠️ turns ON" if int(r.get("auto_maint") or 0) else ""
+            lines.append(f"{icons.get(status, '•')} #{r['id']} • {status.title()} • {when}{tag}")
+            lines.append(f"   👥 {mn.audience_label(r['audience'])} • ⏱️ {mn.duration_label(r['duration_min'])} "
+                         f"• ✅ {int(r.get('sent') or 0)} / ❌ {int(r.get('failed') or 0)}")
+        self._show(chat_id, message_id, "\n".join(lines),
+                   markup=inline([[_btn("⬅️ Back", "mt"), _btn("🏠 Main Menu", "m:main")]]))
+
+    def _maintenance_off_confirm(self, db, chat_id, message_id):
+        from . import bot_store as bs
+        from . import maintenance_notice as mn
+        if not bs.maintenance_on(db):
+            self._maintenance_home(db, chat_id, message_id, note="▶️ Maintenance is already OFF.")
+            return
+        count = len(self._broadcast_recipients(db, "all"))
+        self._show(chat_id, message_id,
+                   "<b>✅ TURN OFF + BACK ONLINE NOTICE</b>\n\n"
+                   "Turning maintenance OFF opens new requests and new accounts.\n\n"
+                   f"📢 A back-online message will be sent to {count} users:\n"
+                   f"{esc(mn.BACK_TEXT)}\n\nContinue?",
+                   markup=inline([
+                       [_btn("✅ Turn OFF + Send", "mt:off:go"), _btn("❌ Cancel", "mt")],
+                       [_btn("▶️ Turn OFF Only", "mt:off")],
+                   ]))
+
+    def _maintenance_turn_off_notify(self, db, chat_id, message_id, admin):
+        from . import bot_store as bs
+        from . import maintenance_notice as mn
+        if not bs.maintenance_on(db):
+            self._maintenance_home(db, chat_id, message_id, note="▶️ Maintenance is already OFF.")
+            return
+        bs.set_setting(db, "maintenance", "0")
+        bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.maintenance_off", "with_notice")
+        sent = failed = 0
+        for u in self._broadcast_recipients(db, "all"):
+            try:
+                self._send(u["tg_id"], mn.BACK_TEXT)
+                sent += 1
+            except Exception as exc:
+                failed += 1
+                retry = getattr(exc, "retry_after", None)
+                if retry:
+                    try:
+                        time.sleep(min(int(retry), 60))
+                    except Exception:
+                        pass
+        latest = mn.latest_sent_without_back(db)
+        if latest:
+            mn.mark_back_done(db, latest["id"])
+        bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.notice_back_online", "direct",
+                        f"sent={sent} failed={failed}")
+        self._show(chat_id, message_id,
+                   "<b>▶️ MAINTENANCE IS OFF</b>\n\n"
+                   f"✅ Back-online notice sent: {sent}\n❌ Failed: {failed}\n\n"
+                   "New requests and new accounts are open again.",
+                   markup=inline([[_btn("🛠️ Maintenance", "mt"), _btn("🏠 Main Menu", "m:main")]]))
+
+    def _handle_maintenance(self, db, chat_id, message_id, admin, data="mt"):
+        from . import bot_store as bs
+        parts = data.split(":")
+        cmd = parts[1] if len(parts) > 1 else ""
+        if data in ("mt", "mt:home") or parts[0] != "mt":
+            self._maintenance_home(db, chat_id, message_id)
+            return
+        if cmd == "on":
+            self._maintenance_on_screen(db, chat_id, message_id)
+            return
+        if cmd == "go" and len(parts) >= 3 and parts[2] in ("all", "active", "none"):
+            self._maintenance_turn_on(db, chat_id, message_id, admin, parts[2])
+            return
+        if cmd == "sched":
+            self._save_state(db, chat_id, {"flow": "maint_notice", "auto_maint": True})
+            self._notice_home(db, chat_id, message_id,
+                              note="🛠️ Maintenance will turn ON when this notice is sent.")
+            return
+        if cmd == "hist":
+            self._maintenance_history(db, chat_id, message_id)
+            return
+        if cmd == "off" and len(parts) == 2:
+            if bs.maintenance_on(db):
+                bs.set_setting(db, "maintenance", "0")
+                bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.maintenance_off", "no_notice")
+                self._maintenance_home(db, chat_id, message_id,
+                                       note="▶️ Maintenance is OFF. No back-online notice was sent.")
+            else:
+                self._maintenance_home(db, chat_id, message_id,
+                                       note="▶️ Maintenance is already OFF.")
+            return
+        if data == "mt:off:notify":
+            self._maintenance_off_confirm(db, chat_id, message_id)
+            return
+        if data == "mt:off:go":
+            self._maintenance_turn_off_notify(db, chat_id, message_id, admin)
+            return
+        self._maintenance_home(db, chat_id, message_id)
 
     # -- maintenance notice (feature 7) ---------------------------------------
+    def _notice_auto(self, db, chat_id):
+        st = self._load_state(db, chat_id) or {}
+        return bool(st.get("auto_maint")) and st.get("flow") in (
+            "maint_notice", "maint_custom", "maint_time")
+
     def _notice_home(self, db, chat_id, message_id, note=""):
         from . import maintenance_notice as mn
+        auto = self._notice_auto(db, chat_id)
         lines = ["<b>📢 MAINTENANCE NOTICE</b>", ""]
         if note:
             lines += [note, ""]
         lines.append("Pick how long the maintenance will take.")
+        if auto:
+            lines.append("🛠️ Maintenance will turn ON when this notice is sent.")
         sched = mn.scheduled_notices(db)
         if sched:
             r = sched[0]
+            tag = " — turns maintenance ON" if int(r.get("auto_maint") or 0) else ""
             lines += ["", f"⏳ Scheduled: {mn.format_when(r['start_at'], self._admin_tz_name(db))} "
-                          f"({mn.duration_label(r['duration_min'])})"]
+                          f"({mn.duration_label(r['duration_min'])}){tag}"]
         rows = [
             [_btn("⏱️ 30 Minutes", "mnt:d:30"), _btn("🕐 1 Hour", "mnt:d:60")],
-            [_btn("✏️ Custom", "mnt:custom"), _btn("⬅️ Back", "ap")],
+            [_btn("✏️ Custom", "mnt:custom"), _btn("⬅️ Back", "mt" if auto else "ap")],
         ]
         extra = []
         if sched:
@@ -10597,28 +10801,32 @@ class Bot:
             rows.append(extra)
         self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
 
-    def _notice_audience_screen(self, db, chat_id, message_id, duration, note=""):
+    def _notice_audience_screen(self, db, chat_id, message_id, duration, note="", auto=False):
         from . import maintenance_notice as mn
         lines = ["<b>📢 MAINTENANCE NOTICE</b>", ""]
         if note:
             lines += [note, ""]
-        lines += [f"⏱️ Duration: {mn.duration_label(duration)}", "",
-                  "Who should get this notice?"]
+        lines += [f"⏱️ Duration: {mn.duration_label(duration)}"]
+        if auto:
+            lines.append("🛠️ Maintenance will turn ON when this notice is sent.")
+        lines += ["", "Who should get this notice?"]
         markup = inline([
             [_btn("👥 Everyone", "mnt:a:all"), _btn("🟢 Active Only", "mnt:a:active")],
             [_btn("⬅️ Back", "mnt")],
         ])
         self._show(chat_id, message_id, "\n".join(lines), markup=markup)
 
-    def _notice_when_screen(self, db, chat_id, message_id, duration, audience, note=""):
+    def _notice_when_screen(self, db, chat_id, message_id, duration, audience, note="", auto=False):
         from . import maintenance_notice as mn
         count = len(self._broadcast_recipients(db, audience))
         lines = ["<b>📢 MAINTENANCE NOTICE</b>", ""]
         if note:
             lines += [note, ""]
         lines += [f"⏱️ Duration: {mn.duration_label(duration)}",
-                  f"👥 Audience: {mn.audience_label(audience)} ({count} users)", "",
-                  "When should it start?"]
+                  f"👥 Audience: {mn.audience_label(audience)} ({count} users)"]
+        if auto:
+            lines.append("🛠️ Maintenance will turn ON when this notice is sent.")
+        lines += ["", "When should it start?"]
         markup = inline([
             [_btn("▶️ Now", "mnt:w:now"), _btn("🕘 Schedule", "mnt:w:sched")],
             [_btn("⬅️ Back", "mnt:aud")],
@@ -10637,6 +10845,8 @@ class Bot:
         lines = ["<b>📢 PREVIEW</b>", "", esc(notice["message"]), "",
                  f"👥 Audience: {mn.audience_label(notice['audience'])} ({count} users)",
                  f"🕒 Starts: {when}"]
+        if int(notice.get("auto_maint") or 0):
+            lines.append("🛠️ Maintenance turns ON when this notice is sent.")
         markup = inline([
             [_btn(f"✅ Send to {count} Users", f"mnt:send:{notice['id']}"),
              _btn("❌ Cancel", f"mnt:cancel:{notice['id']}")],
@@ -10678,11 +10888,30 @@ class Bot:
         lines += [f"🕒 Starts: {mn.format_when(row['start_at'], self._admin_tz_name(db))}",
                   f"⏱️ Duration: {mn.duration_label(row['duration_min'])}",
                   f"👥 Audience: {mn.audience_label(row['audience'])} ({count} users)"]
+        if int(row.get("auto_maint") or 0):
+            lines.append("🛠️ Maintenance will turn ON when this notice is sent.")
+        back = "mt" if int(row.get("auto_maint") or 0) else "mnt"
         markup = inline([
-            [_btn("❌ Cancel Notice", f"mnt:cancel:{row['id']}"), _btn("⬅️ Back", "mnt")],
+            [_btn("❌ Cancel Notice", f"mnt:cancel:{row['id']}"), _btn("⬅️ Back", back)],
             [_btn("🏠 Main Menu", "m:main")],
         ])
         return "\n".join(lines), markup
+
+    def _maybe_turn_on_after_notice(self, db, notice_id):
+        """Turn maintenance ON for a sent notice marked auto_maint."""
+        from . import bot_store as bs
+        from . import maintenance_notice as mn
+        row = mn.get_notice(db, notice_id)
+        if not row or not int(row.get("auto_maint") or 0):
+            return False
+        if row.get("status") != "sent":
+            return False
+        if int(row.get("sent") or 0) > 0 or int(row.get("failed") or 0) == 0:
+            if not bs.maintenance_on(db):
+                bs.set_setting(db, "maintenance", "1")
+                bs.log_activity(db, "system", "bot.maintenance_on", f"notice:{notice_id}")
+            return True
+        return False
 
     def _handle_notice_callback(self, db, chat_id, message_id, admin, data):
         from . import maintenance_notice as mn
@@ -10690,9 +10919,14 @@ class Bot:
         parts = data.split(":")
         cmd = parts[1] if len(parts) > 1 else ""
         st = self._load_state(db, chat_id) or {}
+        auto = bool(st.get("auto_maint"))
         if data == "mnt":
-            self._save_state(db, chat_id, None)
-            self._notice_home(db, chat_id, message_id)
+            if auto:
+                self._save_state(db, chat_id, {"flow": "maint_notice", "auto_maint": True})
+                self._notice_home(db, chat_id, message_id)
+            else:
+                self._save_state(db, chat_id, None)
+                self._notice_home(db, chat_id, message_id)
             return
         if cmd == "d" and len(parts) >= 3:
             try:
@@ -10700,14 +10934,16 @@ class Bot:
             except ValueError:
                 minutes = 0
             if minutes < mn.MIN_MINUTES or minutes > mn.MAX_MINUTES:
+                self._save_state(db, chat_id, {"flow": "maint_notice", "auto_maint": auto})
                 self._notice_home(db, chat_id, message_id,
                                   note="⚠️ Pick a duration from 1 to 720 minutes.")
                 return
-            self._save_state(db, chat_id, {"flow": "maint_notice", "duration": minutes})
-            self._notice_audience_screen(db, chat_id, message_id, minutes)
+            self._save_state(db, chat_id, {"flow": "maint_notice", "duration": minutes,
+                                           "auto_maint": auto})
+            self._notice_audience_screen(db, chat_id, message_id, minutes, auto=auto)
             return
         if cmd == "custom":
-            self._save_state(db, chat_id, {"flow": "maint_custom"})
+            self._save_state(db, chat_id, {"flow": "maint_custom", "auto_maint": auto})
             self._show(chat_id, message_id,
                        "<b>✏️ CUSTOM DURATION</b>\n\n"
                        "Send the maintenance minutes (1–720). Example: 45",
@@ -10715,38 +10951,42 @@ class Bot:
             return
         if cmd == "aud":
             duration = int(st.get("duration") or 30)
-            self._save_state(db, chat_id, {"flow": "maint_notice", "duration": duration})
-            self._notice_audience_screen(db, chat_id, message_id, duration)
+            self._save_state(db, chat_id, {"flow": "maint_notice", "duration": duration,
+                                           "auto_maint": auto})
+            self._notice_audience_screen(db, chat_id, message_id, duration, auto=auto)
             return
         if cmd == "a" and len(parts) >= 3 and parts[2] in ("all", "active"):
             duration = int(st.get("duration") or 30)
             audience = parts[2]
             self._save_state(db, chat_id, {"flow": "maint_notice", "duration": duration,
-                                           "audience": audience})
-            self._notice_when_screen(db, chat_id, message_id, duration, audience)
+                                           "audience": audience, "auto_maint": auto})
+            self._notice_when_screen(db, chat_id, message_id, duration, audience, auto=auto)
             return
         if cmd == "when":
             duration = int(st.get("duration") or 30)
             audience = st.get("audience") or "all"
             self._save_state(db, chat_id, {"flow": "maint_notice", "duration": duration,
-                                           "audience": audience})
-            self._notice_when_screen(db, chat_id, message_id, duration, audience)
+                                           "audience": audience, "auto_maint": auto})
+            self._notice_when_screen(db, chat_id, message_id, duration, audience, auto=auto)
             return
         if cmd == "w" and len(parts) >= 3:
             duration = int(st.get("duration") or 30)
             audience = st.get("audience") or "all"
             if parts[2] == "now":
                 nid = mn.create_notice(db, audience, mn._now(), duration,
-                                       mn.notice_text(duration))
+                                       mn.notice_text(duration), auto_maint=auto)
                 self._save_state(db, chat_id, None)
                 self._notice_preview(db, chat_id, message_id, mn.get_notice(db, nid), admin)
                 return
             if parts[2] == "sched":
                 self._save_state(db, chat_id, {"flow": "maint_time", "duration": duration,
-                                               "audience": audience})
+                                               "audience": audience, "auto_maint": auto})
+                auto_line = ("\n🛠️ Maintenance will turn ON when this notice is sent."
+                             if auto else "")
                 self._show(chat_id, message_id,
                            "<b>🕘 SCHEDULE MAINTENANCE</b>\n\n"
-                           "Send the start time as HH:MM (24-hour). Example: 22:00",
+                           "Send the start time as HH:MM (24-hour). Example: 22:00"
+                           f"{auto_line}",
                            markup=inline([[_btn("⬅️ Back", "mnt:when")]]))
                 return
             self._save_state(db, chat_id, None)
@@ -10791,8 +11031,17 @@ class Bot:
                 bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.notice_send", str(nid),
                                 f"sent={int(row.get('sent') or 0)} "
                                 f"failed={int(row.get('failed') or 0)}")
-                self._show(chat_id, message_id, "\n".join(self._notice_report_lines(db, row)),
-                           markup=self._notice_report_markup(row))
+                turned_on = self._maybe_turn_on_after_notice(db, nid)
+                lines = self._notice_report_lines(db, row)
+                if turned_on:
+                    lines += ["", "⏸️ Maintenance is now ON. New requests and new accounts are paused."]
+                markup = self._notice_report_markup(row)
+                if turned_on:
+                    markup = inline([
+                        [_btn("✅ We're Back Online", f"mnt:bo:{nid}"), _btn("🛠️ Maintenance", "mt")],
+                        [_btn("🏠 Main Menu", "m:main")],
+                    ])
+                self._show(chat_id, message_id, "\n".join(lines), markup=markup)
                 return
             if row["status"] == "cancelled":
                 self._notice_home(db, chat_id, message_id, note="❌ This notice was cancelled.")
@@ -10868,8 +11117,11 @@ class Bot:
                        "⚠️ Send a whole number from 1 to 720. Example: 45",
                        markup=inline([[_btn("⬅️ Back", "mnt")]]))
             return
-        self._save_state(db, chat_id, {"flow": "maint_notice", "duration": minutes})
-        self._notice_audience_screen(db, chat_id, message_id, minutes)
+        st = self._load_state(db, chat_id) or {}
+        auto = bool(st.get("auto_maint"))
+        self._save_state(db, chat_id, {"flow": "maint_notice", "duration": minutes,
+                                       "auto_maint": auto})
+        self._notice_audience_screen(db, chat_id, message_id, minutes, auto=auto)
 
     def _handle_maint_time_text(self, db, chat_id, message_id, user, st, text):
         from . import maintenance_notice as mn
@@ -10879,6 +11131,7 @@ class Bot:
             return
         duration = int(st.get("duration") or 30)
         audience = st.get("audience") or "all"
+        auto = bool(st.get("auto_maint"))
         raw = str(text).strip()
         m = re.match(r"^(\d{1,2}):(\d{2})$", raw)
         hhmm = ""
@@ -10893,7 +11146,7 @@ class Bot:
         start_at, label = mn.next_start(datetime.now(timezone.utc), hhmm,
                                         self._admin_tz_name(db))
         msg = mn.notice_text(duration, start_hhmm=label)
-        nid = mn.create_notice(db, audience, start_at, duration, msg)
+        nid = mn.create_notice(db, audience, start_at, duration, msg, auto_maint=auto)
         self._save_state(db, chat_id, None)
         self._notice_preview(db, chat_id, message_id, mn.get_notice(db, nid), user)
 
@@ -10916,11 +11169,16 @@ class Bot:
                     reports.append(rep)
                     if rep.get("processed"):
                         nrow = mn.get_notice(db, nid)
+                        turned_on = self._maybe_turn_on_after_notice(db, nid)
+                        lines = self._notice_report_lines(
+                            db, nrow, title="⏰ SCHEDULED NOTICE SENT")
+                        if turned_on:
+                            lines += ["", "⏸️ Maintenance is now ON. New requests and new accounts are paused."]
                         self._notify_admin(
-                            "\n".join(self._notice_report_lines(
-                                db, nrow, title="⏰ SCHEDULED NOTICE SENT")),
-                            markup=inline([[_btn("📢 Maintenance Notice", "mnt"),
-                                            _btn("🏠 Main Menu", "m:main")]]))
+                            "\n".join(lines),
+                            markup=inline([[_btn("🛠️ Maintenance", "mt"),
+                                            _btn("📢 Maintenance Notice", "mnt")],
+                                           [_btn("🏠 Main Menu", "m:main")]]))
         except Exception as exc:
             print(f"telegram notice tick error: {exc!r}", file=sys.stderr, flush=True)
         finally:

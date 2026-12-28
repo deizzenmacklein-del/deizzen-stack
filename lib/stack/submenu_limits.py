@@ -6,7 +6,7 @@ CLEAR = "\033[2J\033[H"
 def _c(): sys.stdout.write(CLEAR); sys.stdout.flush()
 def _p(ls):
     for l in ls: print(l)
-def _w(m="Press Enter..."):
+def _w(m="Press Enter to return..."):
     try: input(f"  {ui.C}{m}{ui.R}")
     except (KeyboardInterrupt, EOFError): print()
 def _h(w, t):
@@ -17,7 +17,7 @@ def show_main():
     ls.extend(ui.section("🚦 LIMIT ACTIONS", w))
     ls.append(ui.row(f"{ui.L}⚠ SSH only — Xray doesn't support per-user throttle{ui.R}", w))
     ls.append(ui.divider(w))
-    for n, l in [("01","🚦 Set limit"),("02","❌  Clear limit"),("03","📋 List limits"),("04","🔄 Apply all"),("05","🔧 Status"),("06","🔙 Back")]:
+    for n, l in [("01","🚦 Set limit"),("02","❌ Clear limit"),("03","📋 List limits"),("04","🔄 Apply all"),("05","🔧 Status"),("06","⬅️ Back to dashboard")]:
         ls.append(ui.row(f"{ui.K}{n}{ui.R} {ui.V}{l}{ui.R}", w))
     ls.append(ui.box_bot(w)); _p(ls)
 def _set():
@@ -44,7 +44,7 @@ def _set():
     _w()
 def _clear():
     _c(); w = ui.box_w()
-    _p(_h(w, "❌  CLEAR LIMIT")); print()
+    _p(_h(w, "❌ CLEAR LIMIT")); print()
     try: u = input(f"  {ui.C}Username: {ui.R}").strip()
     except (KeyboardInterrupt, EOFError): print(); return
     if not u: return
@@ -88,7 +88,7 @@ def _status():
 def interactive_limits():
     while True:
         show_main()
-        try: c = input(f"\n  {ui.C}Select (06=back): {ui.R}").strip().lower()
+        try: c = input(f"\n  {ui.C}Select option (06 = back): {ui.R}").strip().lower()
         except (KeyboardInterrupt, EOFError): print(); break
         if not c: continue
         if c in ("6","06","b","back","q"): break
@@ -97,4 +97,4 @@ def interactive_limits():
         elif c in ("3","03"): _list()
         elif c in ("4","04"): _apply()
         elif c in ("5","05"): _status()
-        else: print(f"  {ui.L}Unknown{ui.R}"); _w()
+        else: print(f"  {ui.L}Unknown option.{ui.R}"); _w()

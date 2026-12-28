@@ -398,7 +398,8 @@ def _m014(conn):
             sent INTEGER NOT NULL DEFAULT 0,
             failed INTEGER NOT NULL DEFAULT 0,
             sent_at TEXT,
-            back_sent INTEGER NOT NULL DEFAULT 0
+            back_sent INTEGER NOT NULL DEFAULT 0,
+            auto_maint INTEGER NOT NULL DEFAULT 0
         );
     """)
     cols = {r[1] for r in conn.execute("PRAGMA table_info(bot_users)")}
