@@ -103,7 +103,7 @@ ADMIN_CALLBACK_PREFIXES = (
     "rq", "rs", "rc", "rn", "us:", "ud:", "ua:", "pl", "aa:", "ad:",
     "af:", "sv", "so", "sw", "aj:", "bc", "ba:", "bd:", "alrt", "lg:",
     "bk", "bu:", "br:", "bf:", "mt", "aq:", "rr:", "tp:", "sp:", "sb:", "pr:",
-    "vx",
+    "vx", "sa",
 )
 ADMIN_CALLBACKS = ("ap", "soon:admin")
 OWNER_FLOWS = (
@@ -112,7 +112,7 @@ OWNER_FLOWS = (
     "support_reply", "admin_change_amount", "admin_request_reply",
     "admin_request_decline", "admin_add", "admin_account_speed",
     "paid_reply", "backup_time", "backup_days", "backup_days_pending",
-    "backup_found", "vps_date",
+    "backup_found", "vps_date", "alert_disk",
 )
 
 
@@ -2508,6 +2508,9 @@ class Bot:
             if flow == "paid_reply" and is_owner:
                 self._handle_paid_reply_text(db, chat_id, message_id, user, st, text)
                 return
+            if flow == "alert_disk" and is_owner:
+                self._handle_alert_disk_text(db, chat_id, message_id, user, text)
+                return
             if flow == "vps_date" and is_owner:
                 self._handle_vps_date_text(db, chat_id, message_id, user, st, text)
                 return
@@ -2692,7 +2695,8 @@ class Bot:
                          "admin_request_reply", "admin_request_decline",
                          "admin_add", "admin_account_speed", "pay_msg",
                          "pay_review", "paid_reply", "backup_time", "backup_days",
-                         "backup_days_pending", "backup_found", "vps_date"):
+                         "backup_days_pending", "backup_found", "vps_date",
+                         "alert_disk"):
                 _keep = ((_flow in ("renew", "topup") and data.startswith(("ren", "top")))
                          or (_flow == "timezone" and data.startswith("tz"))
                          or (_flow == "admin_add" and data.startswith("aa:add"))
@@ -2701,6 +2705,7 @@ class Bot:
                                        "backup_found")
                              and data.startswith(("bk", "bu:", "br:", "bf:")))
                          or (_flow == "vps_date" and data.startswith("vx"))
+                         or (_flow == "alert_disk" and data.startswith("sa"))
                          or (_flow in ("pay_msg", "pay_review")
                              and data.startswith(("py:", "ct:")))
                          or (_flow in ("admin_change_amount", "admin_request_reply",
@@ -2839,6 +2844,8 @@ class Bot:
                 self._handle_broadcast(db, chat_id, message_id, user, data)
             elif data == "alrt":
                 self._show_alerts(db, chat_id, message_id)
+            elif data == "sa" or data.startswith("sa:"):
+                self._handle_server_alert_callback(db, chat_id, message_id, user, data)
             elif data.startswith("lg:"):
                 try:
                     _pg = int(data.split(":", 1)[1])
@@ -8570,31 +8577,6 @@ class Bot:
             pass
 
     # -- automatic reminders (once each) ----------------------------------
-    def _tick_service_alerts(self):
-        """Tell the owner once when a core service goes down or comes back."""
-        from . import health
-        from . import bot_store as bs
-        try:
-            checks = [c for c in health.checks() if c[0] in self.CORE_SERVICES]
-        except Exception as exc:
-            print(f"telegram health check error: {exc!r}", file=sys.stderr, flush=True)
-            return
-        db = self._db()
-        try:
-            for label, ok, detail in checks:
-                key = f"alert_down:{label}"
-                was_down = bs.get_setting(db, key, "0") == "1"
-                if not ok and not was_down:
-                    bs.set_setting(db, key, "1")
-                    self._notify_admin(
-                        f"<b>🔴 Service alert</b>\n\n{esc(label)} is down: {esc(str(detail))}\n\n"
-                        "Open the Admin Panel → 📊 Server for details.")
-                elif ok and was_down:
-                    bs.set_setting(db, key, "0")
-                    self._notify_admin(f"<b>✅ Service recovered</b>\n\n{esc(label)} is back online.")
-        finally:
-            db.close()
-
     def _tick_trials(self, db):
         """Send the 12h trial reminder once, end due trials and notify users."""
         from . import bot_store as bs
@@ -8877,8 +8859,17 @@ class Bot:
             pass
         if len(lines) == 2:
             lines.append("🎉 All clear — nothing needs attention right now 😊")
+        try:
+            from . import server_alerts as sa
+            _open = sa.get_state(db)
+            if _open:
+                lines.append(f"🚨 {len(_open)} server alert(s) open")
+        except Exception:
+            pass
         self._show(chat_id, message_id, "\n".join(lines),
                    markup=inline([[_btn("📨 Requests", "rq:0"), _btn("🔄 Renewals", "rn:0")],
+                                  [_btn("🚨 Server Alerts", "sa:menu"),
+                                   _btn("📊 Server Status", "sv")],
                                   [_btn("⬅️ Back", "ap"), _btn("🏠 Main Menu", "m:main")]]))
 
     def _show_activity_log(self, db, chat_id, message_id, page):
@@ -8903,6 +8894,182 @@ class Bot:
             buttons.append(nav)
         buttons.append([_btn("⬅️ Back", "ap"), _btn("🏠 Main Menu", "m:main")])
         self._show(chat_id, message_id, "\n".join(lines), markup=inline(buttons))
+
+    # -- server alerts (feature 3) -------------------------------------------
+    def _tick_service_alerts(self, now=None):
+        from . import server_alerts as sa
+        db = self._db()
+        try:
+            def _send_alert(text, markup=None):
+                self._send(int(self.admin_id), text, markup=markup)
+            sa.tick(db, _send_alert, tz_name=self._admin_tz_name(db), now=now)
+        except Exception as exc:
+            print(f"telegram alert tick error: {exc!r}", file=sys.stderr, flush=True)
+        finally:
+            db.close()
+
+    def _show_alert_menu(self, db, chat_id, message_id, note=""):
+        from . import server_alerts as sa, snapshot as sn, vps_expiry as vx
+        tz = self._admin_tz_name(db)
+        state = sa.get_state(db)
+        lines = ["<b>🚨 SERVER ALERTS</b>", ""]
+        if note:
+            lines.append(note)
+            lines.append("")
+        rows = []
+        if state:
+            lines.append(f"🔴 {len(state)} problem{'s' if len(state) != 1 else ''} open:")
+            for aid, info in state.items():
+                label = info.get("label") or sa.unit_label(aid)
+                since = sn.short_admin_time(info.get("since"), tz)
+                lines.append(f"❌ {esc(label)} — since {since}")
+                if sa.restart_unit(aid):
+                    rows.append([_btn(f"🔄 Restart {label}", f"sa:restart:{aid}")])
+        else:
+            lines.append("🟢 All OK — no problems right now 😊")
+        muted = sa.mute_until(db)
+        if muted and muted > datetime.now(timezone.utc):
+            lines.append(f"🔇 Muted until {muted.astimezone(vx._zone(tz)).strftime('%H:%M')} ({esc(tz)})")
+        rows.append([_btn("⚙️ Settings", "sa:set"), _btn("📜 History", "sa:hist")])
+        rows.append([_btn("📊 Server Status", "sv"), _btn("⬅️ Back", "alrt")])
+        rows.append([_btn("🏠 Main Menu", "m:main")])
+        self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
+
+    def _show_alert_settings(self, db, chat_id, message_id, note=""):
+        from . import server_alerts as sa, vps_expiry as vx
+        tz = self._admin_tz_name(db)
+        st = sa.get_settings(db)
+        lines = ["<b>⚙️ ALERT SETTINGS</b>", ""]
+        if note:
+            lines.append(note)
+            lines.append("")
+        muted = sa.mute_until(db)
+        if muted and muted > datetime.now(timezone.utc):
+            lines.append(f"🔇 Muted until {muted.astimezone(vx._zone(tz)).strftime('%H:%M')} ({esc(tz)})")
+        else:
+            lines.append("🔔 Mute: off")
+        lines.append(f"📦 Disk alert level: {st['disk_pct']}%")
+        lines.append("")
+        lines.append("⚠️ A dead VPS cannot send alerts. Check the server from outside too.")
+        tog = st["toggles"]
+
+        def _tbtn(key, label):
+            on = tog.get(key, True)
+            return _btn(f"{'🔔' if on else '🔕'} {label}: {'ON' if on else 'OFF'}", f"sa:t:{key}")
+
+        rows = [
+            [_tbtn("ssh", "SSH"), _tbtn("xray", "Xray")],
+            [_tbtn("nginx", "Nginx"), _tbtn("helper", "Helper services")],
+            [_tbtn("disk", "Disk"), _tbtn("cert", "Certificate")],
+            [_tbtn("backup", "Backup"), _btn("✏️ Disk Level", "sa:disk")],
+            [_btn("🔇 Mute 1 Hour", "sa:mute"), _btn("📜 History", "sa:hist")],
+            [_btn("⬅️ Back", "sa:menu"), _btn("🏠 Main Menu", "m:main")],
+        ]
+        self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
+
+    def _show_alert_history(self, db, chat_id, message_id):
+        from . import server_alerts as sa, snapshot as sn
+        tz = self._admin_tz_name(db)
+        rows = sa.history(db, 10)
+        lines = ["<b>📜 ALERT HISTORY</b>", ""]
+        if not rows:
+            lines.append("No alerts yet — all quiet 🎉")
+        icons = {"down": "❌", "reminder": "🔁", "recovered": "✅"}
+        words = {"down": "down", "reminder": "still down (reminder)", "recovered": "recovered"}
+        for r in rows:
+            lines.append(
+                f"{icons.get(r['event'], '•')} {esc(r['label'])} — "
+                f"{words.get(r['event'], r['event'])} · {sn.short_admin_time(r['ts'], tz)}")
+        self._show(chat_id, message_id, "\n".join(lines),
+                   markup=inline([[_btn("⬅️ Back", "sa:set"), _btn("🏠 Main Menu", "m:main")]]))
+
+    def _handle_server_alert_callback(self, db, chat_id, message_id, admin, data):
+        from . import server_alerts as sa, bot_store as bs
+        if data in ("sa", "sa:menu"):
+            self._save_state(db, chat_id, None)
+            self._show_alert_menu(db, chat_id, message_id)
+            return
+        if data == "sa:set":
+            self._save_state(db, chat_id, None)
+            self._show_alert_settings(db, chat_id, message_id)
+            return
+        if data.startswith("sa:t:"):
+            key = data.split(":", 2)[2]
+            toggles = sa.get_settings(db)["toggles"]
+            if key in toggles:
+                cur = toggles.get(key, True)
+                sa.set_toggle(db, key, not cur)
+                bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.alert_toggle",
+                                f"{key}={'off' if cur else 'on'}")
+            self._show_alert_settings(db, chat_id, message_id)
+            return
+        if data == "sa:disk":
+            self._save_state(db, chat_id, {"flow": "alert_disk"})
+            self._show(chat_id, message_id,
+                       "<b>✏️ DISK ALERT LEVEL</b>\n\n"
+                       "Type the disk % level (a number from 50 to 99), for example 85.",
+                       markup=inline([[_btn("⬅️ Back", "sa:set")]]))
+            return
+        if data == "sa:mute":
+            from . import vps_expiry as vx
+            until = sa.mute(db, 1)
+            bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.alert_mute", "1h")
+            until_txt = until.astimezone(vx._zone(self._admin_tz_name(db))).strftime("%H:%M")
+            self._show_alert_settings(db, chat_id, message_id,
+                                      note=f"🔇 Muted for 1 hour (until {until_txt}).")
+            return
+        if data == "sa:hist":
+            self._show_alert_history(db, chat_id, message_id)
+            return
+        if data.startswith("sa:restart:"):
+            rest = data[len("sa:restart:"):]
+            confirm = rest.endswith(":yes")
+            aid = rest[:-4] if confirm else rest
+            unit = sa.restart_unit(aid)
+            if not unit:
+                self._show_alert_menu(db, chat_id, message_id)
+                return
+            label = sa.unit_label(aid)
+            if not confirm:
+                self._show(chat_id, message_id,
+                           f"<b>⚠️ RESTART {esc(label.upper())}?</b>\n\n"
+                           f"This restarts {esc(label)} for everyone for a few seconds.",
+                           markup=inline([
+                               [_btn("✅ Yes, restart", f"sa:restart:{aid}:yes"),
+                                _btn("❌ Cancel", "sa:menu")],
+                           ]))
+                return
+            rc, out, err = sa.restart_service(unit)
+            if rc == 0:
+                bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.alert_restart", unit, "ok")
+                self._show(chat_id, message_id,
+                           f"<b>🔄 RESTARTED</b>\n\n✅ {esc(label)} was restarted.",
+                           markup=inline([[_btn("📊 Server Status", "sv"),
+                                          _btn("⬅️ Back", "sa:menu")]]))
+            else:
+                bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.alert_restart", unit, "failed")
+                self._show(chat_id, message_id,
+                           f"<b>⚠️ RESTART FAILED</b>\n\n{esc(label)}: "
+                           f"{esc(err or out or 'unknown error')}",
+                           markup=inline([[_btn("📊 Server Status", "sv"),
+                                          _btn("⬅️ Back", "sa:menu")]]))
+            return
+        self._show_alert_menu(db, chat_id, message_id)
+
+    def _handle_alert_disk_text(self, db, chat_id, message_id, user, text):
+        from . import server_alerts as sa, bot_store as bs
+        raw = (text or "").strip()
+        if not re.match(r"^\d{1,2}$", raw) or not (sa.DISK_MIN <= int(raw) <= sa.DISK_MAX):
+            self._show(chat_id, message_id,
+                       "<b>✏️ DISK ALERT LEVEL</b>\n\n"
+                       "Please type a number from 50 to 99, for example 85.",
+                       markup=inline([[_btn("⬅️ Back", "sa:set")]]))
+            return
+        sa.set_disk_pct(db, int(raw))
+        bs.log_activity(db, f"tg:{user['tg_id']}", "bot.alert_disk_level", raw)
+        self._save_state(db, chat_id, None)
+        self._show_alert_settings(db, chat_id, message_id,
+                                  note=f"✅ Disk alert level saved: {int(raw)}%")
 
     # -- VPS expiry (feature 2) ----------------------------------------------
     def _show_vps_expiry(self, db, chat_id, message_id, note=""):

@@ -29,6 +29,10 @@ def register(suite_module):
          test_vps_expiry_screen_dates_admin_only),
         ("vps_expiry_reminders_snooze_nodate_grant_warning",
          test_vps_expiry_reminders_snooze_nodate_grant_warning),
+        ("server_alerts_dedupe_reminder_recovery_sources",
+         test_server_alerts_dedupe_reminder_recovery_sources),
+        ("server_alerts_restart_admin_only_screens",
+         test_server_alerts_restart_admin_only_screens),
     ]
 
 
@@ -833,4 +837,292 @@ def test_vps_expiry_reminders_snooze_nodate_grant_warning():
     assert vx.grant_warning(db, "", "UTC", days_pending=31).startswith("⚠️ VPS expires")
     db.close()
     _clear_vps_state()
+    T._bot_clean_slate()
+
+
+# ------------------------------------------------------------------ feature 3
+
+def _health_ok():
+    return [("OpenSSH", True, "active"), ("Xray", True, "active"),
+            ("Nginx", True, "active"), ("SSH-HTTP", True, "active"),
+            ("Expiry timer", True, "active"), ("BW timer", True, "active"),
+            ("SSH usage", True, "active"), ("Cert>7d", True, "ok")]
+
+
+def _health_with(label, ok=True, detail=None):
+    rows = []
+    for name, was_ok, was_detail in _health_ok():
+        if name == label or name.startswith(str(label)):
+            rows.append((label, ok, detail if detail is not None else ("active" if ok else "failed")))
+        else:
+            rows.append((name, was_ok, was_detail))
+    return rows
+
+
+def _clear_alert_state():
+    from stack.db import DB
+    db = DB()
+    try:
+        db.conn.execute("DELETE FROM bot_settings WHERE key LIKE 'server_alert%'")
+        db.conn.execute("DELETE FROM bot_alert_history")
+        db.conn.commit()
+    finally:
+        db.close()
+
+
+def test_server_alerts_dedupe_reminder_recovery_sources():
+    import stack.health as health
+    from stack.db import DB
+    from stack import server_alerts as sa
+    T = TS
+    T._bot_clean_slate()
+    _clear_alert_state()
+    _clear_backup_settings()
+    today = datetime.now(timezone.utc).date()
+    fixed = datetime.combine(today, datetime.min.time(), tzinfo=timezone.utc) + timedelta(hours=10)
+    api = T._FakeTelegram()
+    bot = T._make_bot(api)
+    # Xray down -> one alert with Restart + Server Status buttons
+    with patch.object(health, "checks", return_value=_health_with("Xray", False, "failed")),          patch.object(sa, "disk_percent", return_value=40.0):
+        bot._tick_service_alerts(now=fixed)
+        chat, txt, markup = api.sent[-1]
+        assert str(chat) == "42"
+        assert "SERVER ALERT" in txt and "❌ Xray has stopped" in txt, txt
+        assert "🕒 10:00" in txt, txt
+        assert _cb_list(markup) == ["sa:restart:svc:Xray", "sv"], markup
+        T._assert_button_rules(markup, "server alert")
+        n = len(api.sent)
+        bot._tick_service_alerts(now=fixed)
+        bot._tick_service_alerts(now=fixed + timedelta(minutes=30))
+        assert len(api.sent) == n, "one alert per problem, no repeat before an hour"
+        # hourly reminder
+        bot._tick_service_alerts(now=fixed + timedelta(hours=1))
+        assert len(api.sent) == n + 1
+        txt = api.last_text()
+        assert "SERVER ALERT" in txt and "Still down after 1 hour" in txt, txt
+        bot._tick_service_alerts(now=fixed + timedelta(hours=1, minutes=30))
+        assert len(api.sent) == n + 1
+        bot._tick_service_alerts(now=fixed + timedelta(hours=2))
+        assert "Still down after 2 hours" in api.last_text(), api.last_text()
+        # recovered
+        with patch.object(health, "checks", return_value=_health_ok()), \
+             patch.object(sa, "disk_percent", return_value=40.0):
+            bot._tick_service_alerts(now=fixed + timedelta(hours=2, minutes=10))
+            txt = api.last_text()
+            assert "RECOVERED" in txt and "Xray is back online" in txt, txt
+            count = len(api.sent)
+            bot._tick_service_alerts(now=fixed + timedelta(hours=3))
+            assert len(api.sent) == count
+        db = DB()
+        events = [r["event"] for r in sa.history(db, 10)]
+        db.close()
+        assert {"down", "reminder", "recovered"}.issubset(set(events)), events
+    # settings: per-alert toggles
+    bot.handle(T._bot_cb(42, "sa:menu", first_name="Deizzen"))
+    assert "All OK" in api.last_text() and "SERVER ALERTS" in api.last_text()
+    bot.handle(T._bot_cb(42, "sa:set", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "ALERT SETTINGS" in txt and "Disk alert level: 85%" in txt, txt
+    assert "dead VPS cannot send alerts" in txt, txt
+    T._assert_button_rules(api.markups()[-1], "alert settings")
+    bot.handle(T._bot_cb(42, "sa:t:xray", first_name="Deizzen"))
+    btn_texts = [b["text"] for row in api.markups()[-1]["inline_keyboard"] for b in row]
+    assert "🔕 Xray: OFF" in btn_texts, btn_texts
+    db = DB()
+    assert sa.get_settings(db)["toggles"]["xray"] is False
+    db.close()
+    with patch.object(health, "checks", return_value=_health_with("Xray", False, "failed")), \
+         patch.object(sa, "disk_percent", return_value=40.0):
+        n = len(api.sent)
+        bot._tick_service_alerts(now=fixed + timedelta(hours=4))
+        assert len(api.sent) == n, "toggle off suppresses the alert"
+    bot.handle(T._bot_cb(42, "sa:t:xray", first_name="Deizzen"))
+    # disk level change with validation
+    bot.handle(T._bot_cb(42, "sa:disk", first_name="Deizzen"))
+    assert "50 to 99" in api.last_text(), api.last_text()
+    bot.handle(T._bot_update(42, "20", first_name="Deizzen"))
+    assert "50 to 99" in api.last_text(), api.last_text()
+    bot.handle(T._bot_update(42, "92", first_name="Deizzen"))
+    assert "Disk alert level saved: 92%" in api.last_text(), api.last_text()
+    db = DB()
+    assert sa.get_settings(db)["disk_pct"] == 92
+    db.close()
+    with patch.object(health, "checks", return_value=_health_ok()), \
+         patch.object(sa, "disk_percent", return_value=90.0):
+        n = len(api.sent)
+        bot._tick_service_alerts(now=fixed + timedelta(hours=5))
+        assert len(api.sent) == n, "90% is under the 92% limit"
+    with patch.object(health, "checks", return_value=_health_ok()), \
+         patch.object(sa, "disk_percent", return_value=93.0):
+        bot._tick_service_alerts(now=fixed + timedelta(hours=5))
+        txt = api.last_text()
+        assert "Disk is 93% full (limit 92%)" in txt, txt
+        T._assert_button_rules(api.markups()[-1], "disk alert (no restart button)")
+        assert _cb_list(api.markups()[-1]) == ["sv"], api.markups()[-1]
+    with patch.object(health, "checks", return_value=_health_ok()), \
+         patch.object(sa, "disk_percent", return_value=50.0):
+        bot._tick_service_alerts(now=fixed + timedelta(hours=5, minutes=5))
+        assert "Disk is back online" in api.last_text(), api.last_text()
+    # certificate under 7 days / missing / no domain
+    with patch.object(health, "checks",
+                      return_value=_health_with("Cert>7d", False, "expiring")), \
+         patch.object(sa, "disk_percent", return_value=40.0):
+        bot._tick_service_alerts(now=fixed + timedelta(hours=6))
+        assert "Certificate has under 7 days left" in api.last_text(), api.last_text()
+    with patch.object(health, "checks", return_value=_health_ok()), \
+         patch.object(sa, "disk_percent", return_value=40.0):
+        bot._tick_service_alerts(now=fixed + timedelta(hours=6, minutes=5))
+        assert "Certificate is back online" in api.last_text(), api.last_text()
+    with patch.object(health, "checks",
+                      return_value=_health_with("Cert", False, "missing")), \
+         patch.object(sa, "disk_percent", return_value=40.0):
+        bot._tick_service_alerts(now=fixed + timedelta(hours=7))
+        assert "TLS certificate is missing" in api.last_text(), api.last_text()
+    with patch.object(health, "checks", return_value=_health_ok()), \
+         patch.object(sa, "disk_percent", return_value=40.0):
+        bot._tick_service_alerts(now=fixed + timedelta(hours=7, minutes=5))
+    with patch.object(health, "checks",
+                      return_value=_health_with("Cert", True, "no domain")), \
+         patch.object(sa, "disk_percent", return_value=40.0):
+        n = len(api.sent)
+        bot._tick_service_alerts(now=fixed + timedelta(hours=8))
+        assert len(api.sent) == n, "no cert alert when no domain is set"
+    # backup failure alert and recovery
+    db = DB()
+    bot._backup_state_save(db, {"last_at": "2026-12-27T03:00:00Z",
+                                "last_error": "2026-12-28T03:00:00Z"})
+    db.close()
+    with patch.object(health, "checks", return_value=_health_ok()), \
+         patch.object(sa, "disk_percent", return_value=40.0):
+        bot._tick_service_alerts(now=fixed + timedelta(hours=9))
+        assert "❌ Automatic backup failed" in api.last_text(), api.last_text()
+        db = DB()
+        bot._backup_state_save(db, {"last_at": "2026-12-28T09:00:00Z"})
+        db.close()
+        bot._tick_service_alerts(now=fixed + timedelta(hours=9, minutes=5))
+        assert "Backup is back online" in api.last_text(), api.last_text()
+    # helper service (SSH-HTTP) alert and its restart unit
+    with patch.object(health, "checks", return_value=_health_with("SSH-HTTP", False, "failed")), \
+         patch.object(sa, "disk_percent", return_value=40.0):
+        bot._tick_service_alerts(now=fixed + timedelta(hours=10))
+        txt = api.last_text()
+        assert "❌ SSH-HTTP has stopped" in txt, txt
+        assert "sa:restart:svc:SSH-HTTP" in _cb_list(api.markups()[-1])
+        assert sa.restart_unit("svc:SSH-HTTP") == "deizzen-ssh-http"
+    # Mute 1 Hour: no alert while muted, catch-up after mute ends, recovered silent
+    bot.handle(T._bot_cb(42, "sa:menu", first_name="Deizzen"))
+    bot.handle(T._bot_cb(42, "sa:mute", first_name="Deizzen"))
+    assert "Muted for 1 hour" in api.last_text(), api.last_text()
+    with patch.object(health, "checks", return_value=_health_ok()), \
+         patch.object(sa, "disk_percent", return_value=40.0):
+        bot._tick_service_alerts(now=fixed + timedelta(hours=10, minutes=1))
+        assert "SSH-HTTP is back online" in api.last_text(), "recovered during mute (mute expired?)"
+    # set a fresh mute relative to fixed clock for deterministic mute checks
+    db = DB()
+    sa.mute(db, 1, now=fixed)
+    db.close()
+    with patch.object(health, "checks", return_value=_health_with("Nginx", False, "failed")), \
+         patch.object(sa, "disk_percent", return_value=40.0):
+        n = len(api.sent)
+        bot._tick_service_alerts(now=fixed + timedelta(minutes=30))
+        assert len(api.sent) == n, "muted: no alert"
+        db = DB()
+        assert "svc:Nginx" in sa.get_state(db), "problem recorded while muted"
+        db.close()
+        bot._tick_service_alerts(now=fixed + timedelta(hours=2))
+        assert len(api.sent) == n + 1, "catch-up alert after mute ends"
+        assert "❌ Nginx has stopped" in api.last_text(), api.last_text()
+    with patch.object(health, "checks", return_value=_health_ok()), \
+         patch.object(sa, "disk_percent", return_value=40.0):
+        bot._tick_service_alerts(now=fixed + timedelta(hours=2, minutes=5))
+        assert "Nginx is back online" in api.last_text(), api.last_text()
+    # history screen
+    bot.handle(T._bot_cb(42, "sa:hist", first_name="Deizzen"))
+    assert "ALERT HISTORY" in api.last_text() and "Nginx" in api.last_text(), api.last_text()
+    bot.handle(T._bot_cb(42, "alrt", first_name="Deizzen"))
+    cbs = _cb_list(api.markups()[-1])
+    assert "sa:menu" in cbs and "sv" in cbs, cbs
+    T._assert_button_rules(api.markups()[-1], "alerts hub")
+    with patch.object(health, "checks", return_value=_health_ok()), \
+         patch.object(sa, "disk_percent", return_value=40.0):
+        bot._tick_service_alerts(now=fixed + timedelta(hours=11))
+    _clear_alert_state()
+    _clear_backup_settings()
+    T._bot_clean_slate()
+
+
+def test_server_alerts_restart_admin_only_screens():
+    import stack.health as health
+    from stack.db import DB
+    from stack import server_alerts as sa
+    T = TS
+    T._bot_clean_slate()
+    _clear_alert_state()
+    _clear_backup_settings()
+    today = datetime.now(timezone.utc).date()
+    fixed = datetime.combine(today, datetime.min.time(), tzinfo=timezone.utc) + timedelta(hours=14)
+    api = T._FakeTelegram()
+    bot = T._make_bot(api)
+    bot.handle(T._bot_cb(42, "sa:menu", first_name="Deizzen"))
+    assert "SERVER ALERTS" in api.last_text() and "All OK" in api.last_text()
+    T._assert_button_rules(api.markups()[-1], "server alerts menu")
+    # create an open Xray alert so the menu shows it with a Restart button
+    with patch.object(health, "checks", return_value=_health_with("Xray", False, "failed")), \
+         patch.object(sa, "disk_percent", return_value=40.0):
+        bot._tick_service_alerts(now=fixed)
+    bot.handle(T._bot_cb(42, "sa:menu", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "1 problem open" in txt and "Xray" in txt, txt
+    assert "sa:restart:svc:Xray" in _cb_list(api.markups()[-1]), _cb_list(api.markups()[-1])
+    # non-admin is refused on every alert action and nothing changes
+    for cb in ("sa", "sa:menu", "sa:set", "sa:t:xray", "sa:disk", "sa:mute", "sa:hist",
+               "sa:restart:svc:Xray", "sa:restart:svc:Xray:yes"):
+        api2 = T._FakeTelegram()
+        bot2 = T._make_bot(api2)
+        bot2.handle(T._bot_cb(7002, cb, first_name="Eve"))
+        assert "DEIZZEN only" in api2.last_text(), (cb, api2.last_text())
+    db = DB()
+    assert sa.get_settings(db)["toggles"]["xray"] is True
+    assert sa.get_settings(db)["disk_pct"] == 85
+    assert "svc:Xray" in sa.get_state(db)
+    db.close()
+    # restart asks for confirmation; Cancel returns to the menu
+    bot.handle(T._bot_cb(42, "sa:restart:svc:Xray", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "RESTART XRAY?" in txt, txt
+    cbs = _cb_list(api.markups()[-1])
+    assert cbs == ["sa:restart:svc:Xray:yes", "sa:menu"], cbs
+    T._assert_button_rules(api.markups()[-1], "restart confirm")
+    with patch.object(sa, "restart_service") as m_restart:
+        bot.handle(T._bot_cb(42, "sa:menu", first_name="Deizzen"))
+        assert not m_restart.called, "Cancel must not restart"
+    # confirm: success
+    with patch.object(sa, "restart_service", return_value=(0, "ok", "")) as m_restart:
+        bot.handle(T._bot_cb(42, "sa:restart:svc:Xray:yes", first_name="Deizzen"))
+        m_restart.assert_called_once_with("xray")
+        txt = api.last_text()
+        assert "RESTARTED" in txt and "Xray was restarted" in txt, txt
+    # confirm: failure is reported
+    with patch.object(sa, "restart_service", return_value=(1, "", "unit failed")) as m_restart:
+        bot.handle(T._bot_cb(42, "sa:restart:svc:SSH-HTTP:yes", first_name="Deizzen"))
+        m_restart.assert_called_once_with("deizzen-ssh-http")
+        txt = api.last_text()
+        assert "RESTART FAILED" in txt and "unit failed" in txt, txt
+    # non-restartable alerts just open the menu the menu button
+    with patch.object(sa, "restart_service") as m_restart:
+        bot.handle(T._bot_cb(42, "sa:restart:disk:yes", first_name="Deizzen"))
+        assert not m_restart.called
+        assert "SERVER ALERTS" in api.last_text()
+    # history screen lists the events
+    bot.handle(T._bot_cb(42, "sa:hist", first_name="Deizzen"))
+    assert "ALERT HISTORY" in api.last_text() and "Xray" in api.last_text(), api.last_text()
+    # recovery clears the state; screen shows all clear again
+    with patch.object(health, "checks", return_value=_health_ok()), \
+         patch.object(sa, "disk_percent", return_value=40.0):
+        bot._tick_service_alerts(now=fixed + timedelta(hours=1))
+    assert "RECOVERED" in api.last_text(), api.last_text()
+    bot.handle(T._bot_cb(42, "sa:menu", first_name="Deizzen"))
+    assert "All OK" in api.last_text(), api.last_text()
+    _clear_alert_state()
+    _clear_backup_settings()
     T._bot_clean_slate()
