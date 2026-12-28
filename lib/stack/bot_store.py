@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 
 DEFAULT_PLANS = (
     # name, max_days, quota_gb, max_devices, speed_mbps (0=unlimited), max_accounts
-    ("Trial", 2, 1, 1, 0, 2),
+    ("Trial", 2, 50, 50, 0, 2),
     ("Standard", 30, 50, 2, 0, 2),
 )
 
@@ -98,6 +98,15 @@ def ensure_default_plans(db):
             db.conn.execute(
                 "INSERT INTO bot_plans(name,max_days,quota_gb,max_devices,speed_mbps,max_accounts) "
                 "VALUES(?,?,?,?,?,?)", (name, days, gb, devices, speed, accts))
+        elif name == "Trial":
+            # Old untouched Trial defaults capped choices at 1 GB / 1 device.
+            old = db.conn.execute(
+                "SELECT id FROM bot_plans WHERE name='Trial' AND max_days=2 "
+                "AND quota_gb=1 AND max_devices=1 AND max_accounts=2").fetchone()
+            if old:
+                db.conn.execute(
+                    "UPDATE bot_plans SET quota_gb=?, max_devices=? WHERE id=?",
+                    (gb, devices, old["id"]))
     db.conn.commit()
 
 

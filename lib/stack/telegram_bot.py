@@ -436,6 +436,8 @@ def setup_bot_api(api):
 PROTO_TITLE = {"ssh": "SSH", "trojan": "TROJAN", "vmess": "VMESS", "vless": "VLESS"}
 PROTO_EMOJI = {"ssh": "🔐", "trojan": "🔷", "vmess": "💎", "vless": "🚀"}
 EXPIRY_OPTIONS = (1, 7, 30)
+TRIAL_MAX_DATA_GB = 50
+TRIAL_MAX_DEVICES = 50
 
 
 def username_taken(db, protocol, username):
@@ -912,7 +914,9 @@ def trial_text(first_name="there"):
     return (f"<b>🎁 Your free trial, {name}!</b>\n"
             "You get 2 days to try us out:\n"
             "🔐 1 SSH account\n"
-            "🧬 1 Xray account (Trojan, VMess or VLESS)")
+            "🧬 1 Xray account (Trojan, VMess or VLESS)\n"
+            "📊 Choose your data — up to 50 GB\n"
+            "📱 Choose your devices — up to 50 (SSH)")
 
 
 def trial_markup(back="up"):
@@ -1562,6 +1566,16 @@ def wiz_devices_text():
     return "Almost done! 💪 How many devices 📱💻 will be joining you?"
 
 
+def trial_wiz_data_text():
+    return ("Nice! 😊 How much data 📊 will you need for your free trial? "
+            "Type the GB from 1 to 50 — up to 50 GB is allowed 🌍")
+
+
+def trial_wiz_devices_text():
+    return ("Almost done! 💪 How many devices 📱💻 will be joining you for your free trial? "
+            "Type a number from 1 to 50 😊")
+
+
 def _kv(icon, label, value):
     """Plain label with a monospace value, used on review and receipts."""
     return f"{esc(icon)} {esc(label)}: <code>{esc(value)}</code>"
@@ -1631,9 +1645,11 @@ def trial_wiz_review_text(protocol, answers, plan, first_name="there",
     if protocol == "ssh":
         lines.append(_kv("🔑", "Password", answers.get("password") or "—"))
     lines.append(_kv(E["duration"], "Duration", "2 days"))
-    lines.append(_kv("📊", "Data", "1 GB"))
+    lines.append(_kv("📊", "Data", _fmt_gb(answers.get("quota_gb")) if "quota_gb" in answers else "—"))
     if protocol == "ssh":
-        lines.append(_kv("📱", "Devices", "1"))
+        devices = answers.get("device_limit")
+        devices_txt = "Unlimited" if devices == 0 else (str(devices) if devices else "—")
+        lines.append(_kv("📱", "Devices", devices_txt))
     if protocol == "ssh" and (plan or {}).get("speed_mbps"):
         lines.append(_kv("⚡", "Speed", f"{plan.get('speed_mbps'):g} Mbps"))
     lines.append(_kv(E["account_type"], "Account type", title))
@@ -3314,6 +3330,10 @@ class Bot:
         if protocol == "ssh" and not answers.get("password"):
             return "password"
         if trial:
+            if "quota_gb" not in answers:
+                return "data"
+            if protocol == "ssh" and "device_limit" not in answers:
+                return "devices"
             return "review"
         if not paid and not answers.get("days"):
             return "expiry"
@@ -3342,9 +3362,9 @@ class Bot:
         elif step == "expiry":
             text = wiz_expiry_text(protocol)
         elif step == "data":
-            text = wiz_data_text(protocol)
+            text = trial_wiz_data_text() if trial else wiz_data_text(protocol)
         elif step == "devices":
-            text = wiz_devices_text()
+            text = trial_wiz_devices_text() if trial else wiz_devices_text()
         elif paid_mode:
             tz_name = self._user_tz_name(db, user)
             sub = pf.get_subscription_by_id(db, st.get("sub_id")) or \
@@ -3515,6 +3535,27 @@ class Bot:
         st = {"flow": "create", "protocol": protocol, "answers": {}, "step": "username"}
         self._show_wiz(db, chat_id, message_id, user, st)
 
+    def _wiz_limit(self, db, chat_id, message_id, user, st, step, message):
+        protocol = st.get("protocol") or "ssh"
+        first = (user.get("first_name") if user else "") or "there"
+        self._show(
+            chat_id, message_id,
+            f"<b>💙 That's the free trial limit, {esc(first)}!</b>\n\n{esc(message)}",
+            markup=trial_wiz_markup(protocol, step),
+        )
+
+    def _trial_data_limit(self, db, chat_id, message_id, user, st):
+        self._wiz_limit(
+            db, chat_id, message_id, user, st, "data",
+            f"The free trial allows up to {TRIAL_MAX_DATA_GB} GB 📊 of data. "
+            f"Please type a number from 1 to {TRIAL_MAX_DATA_GB} 😊")
+
+    def _trial_devices_limit(self, db, chat_id, message_id, user, st):
+        self._wiz_limit(
+            db, chat_id, message_id, user, st, "devices",
+            f"The free trial allows up to {TRIAL_MAX_DEVICES} devices 📱💻. "
+            f"Please type a number from 1 to {TRIAL_MAX_DEVICES} 😊")
+
     def _wiz_error(self, db, chat_id, message_id, user, st, message):
         protocol = st.get("protocol") or "ssh"
         trial = bool(st.get("trial"))
@@ -3578,17 +3619,25 @@ class Bot:
         elif step == "data":
             gb = _parse_data_answer(text)
             if gb is None:
-                self._wiz_error(
-                    db, chat_id, message_id, user, st,
-                    "Please type a number of GB above 0 — for example: 20 😊 Or tap ♾️ Unlimited.")
+                msg = ("Please type a number of GB from 1 to 50 — for example: 20 😊"
+                       if trial else
+                       "Please type a number of GB above 0 — for example: 20 😊 Or tap ♾️ Unlimited.")
+                self._wiz_error(db, chat_id, message_id, user, st, msg)
+                return
+            if trial and gb > TRIAL_MAX_DATA_GB:
+                self._trial_data_limit(db, chat_id, message_id, user, st)
                 return
             answers["quota_gb"] = gb
         elif step == "devices":
             devices = _parse_devices_answer(text)
             if devices is None:
-                self._wiz_error(
-                    db, chat_id, message_id, user, st,
-                    "Please type a whole number, 1 or more — for example: 2 😊 Or tap ♾️ Unlimited.")
+                msg = ("Please type a whole number from 1 to 50 — for example: 5 😊"
+                       if trial else
+                       "Please type a whole number, 1 or more — for example: 2 😊 Or tap ♾️ Unlimited.")
+                self._wiz_error(db, chat_id, message_id, user, st, msg)
+                return
+            if trial and devices > TRIAL_MAX_DEVICES:
+                self._trial_devices_limit(db, chat_id, message_id, user, st)
                 return
             answers["device_limit"] = devices
         else:
@@ -3643,14 +3692,20 @@ class Bot:
                 self._show_dashboard(db, chat_id, message_id, user)
                 return
             if trial:
-                if step == "review":
+                if step == "password":
+                    answers.pop("username", None)
+                elif step == "data":
                     if protocol == "ssh":
                         answers.pop("password", None)
                     else:
                         answers.pop("username", None)
-                else:
-                    answers.pop("username", None)
-                    answers.pop("password", None)
+                elif step == "devices":
+                    answers.pop("quota_gb", None)
+                elif step == "review":
+                    if protocol == "ssh":
+                        answers.pop("device_limit", None)
+                    else:
+                        answers.pop("quota_gb", None)
                 st["answers"] = answers
                 self._show_wiz(db, chat_id, message_id, user, st)
                 return
@@ -3726,6 +3781,9 @@ class Bot:
             if raw != "u":
                 self._show_wiz(db, chat_id, message_id, user, st)
                 return
+            if trial:
+                self._trial_data_limit(db, chat_id, message_id, user, st)
+                return
             answers["quota_gb"] = 0
             st["answers"] = answers
             self._show_wiz(db, chat_id, message_id, user, st)
@@ -3736,6 +3794,9 @@ class Bot:
                 return
             raw = data.split(":", 1)[1]
             if raw == "u":
+                if trial:
+                    self._trial_devices_limit(db, chat_id, message_id, user, st)
+                    return
                 devices = 0
             else:
                 devices = int(raw) if raw.isdigit() else 0
@@ -3743,6 +3804,9 @@ class Bot:
                     self._wiz_error(
                         db, chat_id, message_id, user, st,
                         "Please type a whole number, 1 or more — for example: 2 😊 Or tap ♾️ Unlimited.")
+                    return
+                if trial and devices > TRIAL_MAX_DEVICES:
+                    self._trial_devices_limit(db, chat_id, message_id, user, st)
                     return
             answers["device_limit"] = devices
             st["answers"] = answers
@@ -4499,6 +4563,29 @@ class Bot:
         if self._wiz_step(protocol, answers, trial=True) != "review":
             self._show_wiz(db, chat_id, message_id, user, st)
             return
+        try:
+            quota_gb = float(answers.get("quota_gb") or 0)
+        except (TypeError, ValueError):
+            quota_gb = 0
+        if quota_gb <= 0 or quota_gb > TRIAL_MAX_DATA_GB:
+            answers.pop("quota_gb", None)
+            answers.pop("device_limit", None)
+            st["answers"] = answers
+            self._save_state(db, chat_id, st)
+            self._trial_data_limit(db, chat_id, message_id, user, st)
+            return
+        devices = 0
+        if protocol == "ssh":
+            try:
+                devices = int(answers.get("device_limit") or 0)
+            except (TypeError, ValueError):
+                devices = 0
+            if devices < 1 or devices > TRIAL_MAX_DEVICES:
+                answers.pop("device_limit", None)
+                st["answers"] = answers
+                self._save_state(db, chat_id, st)
+                self._trial_devices_limit(db, chat_id, message_id, user, st)
+                return
         # Consume the wizard FIRST so a double tap cannot create twice.
         self._save_state(db, chat_id, {"flow": "creating", "protocol": protocol})
         first = (user.get("first_name") if user else "") or "there"
@@ -4531,8 +4618,8 @@ class Bot:
             "username": answers.get("username"),
             "days": 2,
             "password": answers.get("password"),
-            "device_limit": 1 if protocol == "ssh" else 0,
-            "quota_gb": 1,
+            "device_limit": devices if protocol == "ssh" else 0,
+            "quota_gb": quota_gb,
             "speed_mbps": ((plan or {}).get("speed_mbps") or 0) if protocol == "ssh" else 0,
             "notes": "free trial via Telegram bot",
         }

@@ -6905,6 +6905,7 @@ def test_trial_entitlement_and_trial_account_creation():
         assert u["status"] == "approved" and int(u["trial_granted"]) == 1, u
         plan = bs.get_plan(db, plan_id=u["plan_id"])
         assert plan["name"] == "Trial" and plan["max_days"] == 2, plan
+        assert plan["quota_gb"] == 50 and plan["max_devices"] == 50, plan
         created_ids = []
         with patch.object(ssh, "_run", return_value=(0, "", "")) as ssh_run, \
              patch.object(ssh, "_validate_username", return_value=True), \
@@ -6917,8 +6918,25 @@ def test_trial_entitlement_and_trial_account_creation():
             bot.handle(_bot_update(tg, ssh_name, first_name="John"))
             assert "password" in api.last_text().lower(), api.last_text()
             bot.handle(_bot_update(tg, "pass123", first_name="John"))
+            assert "How much data" in api.last_text() and "50 GB" in api.last_text(), api.last_text()
+            assert "cq:u" not in str(api.markups()[-1]) and "Unlimited" not in str(api.markups()[-1]), api.markups()[-1]
+            _assert_button_rules(api.markups()[-1], "trial ssh data")
+            # Unlimited is not offered on Trial; over 50 GB gets a warm limit message.
+            bot.handle(_bot_cb(tg, "cq:u", first_name="John"))
+            assert "free trial limit" in api.last_text() and "50 GB" in api.last_text(), api.last_text()
+            bot.handle(_bot_update(tg, "51", first_name="John"))
+            assert "free trial limit" in api.last_text() and "50 GB" in api.last_text(), api.last_text()
+            bot.handle(_bot_update(tg, "20", first_name="John"))
+            assert "How many devices" in api.last_text() and "50" in api.last_text(), api.last_text()
+            assert "cd:u" not in str(api.markups()[-1]) and "Unlimited" not in str(api.markups()[-1]), api.markups()[-1]
+            _assert_button_rules(api.markups()[-1], "trial ssh devices")
+            bot.handle(_bot_cb(tg, "cd:u", first_name="John"))
+            assert "free trial limit" in api.last_text() and "50 devices" in api.last_text(), api.last_text()
+            bot.handle(_bot_update(tg, "51", first_name="John"))
+            assert "free trial limit" in api.last_text() and "50 devices" in api.last_text(), api.last_text()
+            bot.handle(_bot_update(tg, "3", first_name="John"))
             review = api.last_text()
-            for needle in ("2 days", "1 GB", "Devices: <code>1</code>", "Account type: <code>SSH</code>", "Expires:"):
+            for needle in ("2 days", "20 GB", "Devices: <code>3</code>", "Account type: <code>SSH</code>", "Expires:"):
                 assert needle in review, (needle, review)
             assert "ce:" not in str(api.markups()[-1]) and "cq:" not in str(api.markups()[-1]) \
                 and "cd:" not in str(api.markups()[-1]), api.markups()[-1]
@@ -6941,8 +6959,8 @@ def test_trial_entitlement_and_trial_account_creation():
             assert ssh_row is not None, "trial ssh not created"
             created_ids.append(ssh_row["id"])
             assert ssh_row["status"] == "active", dict(ssh_row)
-            assert ssh_row["quota_bytes"] == 1024 ** 3, dict(ssh_row)
-            assert ssh_row["device_limit"] == 1, dict(ssh_row)
+            assert ssh_row["quota_bytes"] == 20 * 1024 ** 3, dict(ssh_row)
+            assert ssh_row["device_limit"] == 3, dict(ssh_row)
             exp = datetime.strptime(ssh_row["expires_at"][:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
             delta_h = (exp - started).total_seconds() / 3600.0
             assert 47.9 <= delta_h <= 48.1, delta_h
@@ -6950,7 +6968,7 @@ def test_trial_entitlement_and_trial_account_creation():
             assert any("chage" in str(c) for c in ssh_run.call_args_list), ssh_run.call_args_list
             st = bs.trial_state(db, tg)
             assert st["ssh_used"] and not st["xray_used"] and st["ends_at"] == ends_first, st
-            # Xray trial: choose VLESS; same exact end time, 1 GB, no device prompt.
+            # Xray trial: choose VLESS and 50 GB; same exact end time, no device prompt.
             bot.handle(_bot_cb(tg, "db", first_name="John"))
             assert "Your free trial" in api.last_text(), api.last_text()
             bot.handle(_bot_cb(tg, "tr:xr", first_name="John"))
@@ -6959,8 +6977,11 @@ def test_trial_entitlement_and_trial_account_creation():
             bot.handle(_bot_cb(tg, "tr:x:vless", first_name="John"))
             xname = "trialvless9701"
             bot.handle(_bot_update(tg, xname, first_name="John"))
+            assert "How much data" in api.last_text(), api.last_text()
+            assert "Devices" not in api.last_text(), api.last_text()
+            bot.handle(_bot_update(tg, "50", first_name="John"))
             review = api.last_text()
-            for needle in ("2 days", "1 GB", "Account type: <code>VLESS</code>", "Expires:"):
+            for needle in ("2 days", "50 GB", "Account type: <code>VLESS</code>", "Expires:"):
                 assert needle in review, (needle, review)
             assert "Devices" not in review, review
             bot.handle(_bot_cb(tg, "cc", first_name="John"))
@@ -6970,7 +6991,7 @@ def test_trial_entitlement_and_trial_account_creation():
             xrow = db.conn.execute("SELECT * FROM accounts WHERE username=? AND protocol='vless'", (xname,)).fetchone()
             assert xrow is not None, "trial vless not created"
             created_ids.append(xrow["id"])
-            assert xrow["status"] == "active" and xrow["quota_bytes"] == 1024 ** 3, dict(xrow)
+            assert xrow["status"] == "active" and xrow["quota_bytes"] == 50 * 1024 ** 3, dict(xrow)
             assert xrow["device_limit"] == 0 and xrow["rate_limit_kbps"] == 0, dict(xrow)
             assert xrow["expires_at"] == ends_first, (xrow["expires_at"], ends_first)
             st = bs.trial_state(db, tg)
