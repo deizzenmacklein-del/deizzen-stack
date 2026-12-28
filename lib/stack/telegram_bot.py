@@ -2662,8 +2662,7 @@ class Bot:
                 self._handle_support_text(db, chat_id, message_id, user, text)
                 return
             if flow == "renew":
-                self._save_state(db, chat_id, None)
-                self._show_paid_plans(db, chat_id, message_id, user, is_owner)
+                self._renew_entry(db, chat_id, message_id, user, is_owner)
                 return
             if flow == "topup":
                 self._handle_topup_text(db, chat_id, message_id, user, st, text)
@@ -2873,12 +2872,13 @@ class Bot:
                 else:
                     self._route_home(db, chat_id, message_id, user, is_owner)
             elif data in ("rt", "ren") or data.startswith(("ren:", "rt:")):
-                # Renew opens the new paid plans and payment flow. Old renewal
-                # buttons from earlier messages land here too and never create
-                # an old renewal request.
+                # Renew follows the subscription state: if the user has already
+                # paid and the subscription is current, go straight to creating
+                # an account; otherwise show the plans. Old renewal buttons from
+                # earlier messages land here too and never create an old renewal
+                # request.
                 if is_owner or status == "approved":
-                    self._save_state(db, chat_id, None)
-                    self._show_paid_plans(db, chat_id, message_id, user, is_owner)
+                    self._renew_entry(db, chat_id, message_id, user, is_owner)
                 else:
                     self._route_home(db, chat_id, message_id, user, is_owner)
             elif data == "tz" or data.startswith("tz:"):
@@ -3860,6 +3860,21 @@ class Bot:
             return
         self._save_state(db, chat_id, None)
         self._show(chat_id, message_id, paid_plans_text(), markup=paid_plans_markup())
+
+    def _renew_entry(self, db, chat_id, message_id, user, is_owner=False):
+        # Renew follows the subscription state: if the user has already paid
+        # and the subscription is current, go straight to creating an account;
+        # otherwise show the plans so they can pick one and pay.
+        from . import paid_flow as pf
+        if not (is_owner or self._can_create(user, is_owner)):
+            self._route_home(db, chat_id, message_id, user, is_owner)
+            return
+        self._save_state(db, chat_id, None)
+        sub = pf.get_subscription(db, user["tg_id"]) if user else None
+        if sub and pf.subscription_is_current(sub):
+            self._show_paid_create_entry(db, chat_id, message_id, user, sub)
+        else:
+            self._show_paid_plans(db, chat_id, message_id, user, is_owner)
 
     def _parse_order_token(self, token):
         from . import paid_flow as pf
@@ -5245,8 +5260,7 @@ class Bot:
     def _handle_user_request_callback(self, db, chat_id, message_id, user, data):
         from . import bot_store as bs
         if data in ("ren", "rt") or data.startswith(("ren:", "rt:")):
-            self._save_state(db, chat_id, None)
-            self._show_paid_plans(db, chat_id, message_id, user, self._is_owner(user["tg_id"]))
+            self._renew_entry(db, chat_id, message_id, user, self._is_owner(user["tg_id"]))
             return
         include_terminal = self._is_owner(user["tg_id"])
         first = (user.get("first_name") or "") or "there"
