@@ -347,6 +347,8 @@ def test_paid_flow_admin_grant_terms_and_accounts():
                 "fl31", 31, "full", "vless"), sub
             assert sub["status"] == "active" and int(sub["days_pending"]) == 31, sub
             assert int(sub["terms_accepted"]) == 0 and pf.linked_accounts(db, sid) == []
+            assert set(pf.available_protocols(db, sub)) == {
+                "ssh", "trojan", "vless", "vmess"}, pf.available_protocols(db, sub)
         finally:
             db.close()
         congrats = [(t, m) for c, t, m in api.sent if str(c) == str(tg) and "CONGRATULATIONS" in t]
@@ -409,13 +411,19 @@ def test_paid_flow_admin_grant_terms_and_accounts():
             assert int(sub["terms_accepted"]) == 1 and sub["terms_accepted_at"], sub
         finally:
             db.close()
-        # Full Access lets the user pick SSH or VLESS (nothing else).
+        # Full Access lets the user begin with SSH or Xray. Xray includes
+        # Trojan, VLESS and VMess, whatever Xray type was picked at payment.
         bot.handle(T._bot_cb(tg, "db", first_name="John"))
-        assert api.last_text() == (
-            "<b>🆕 Create Account</b>\n\nWhich account would you like to create, John?"), api.last_text()
+        assert api.last_text() == tb.paid_picker_text("John"), api.last_text()
         assert [(b["text"], b.get("callback_data")) for b in T._paid_btns(api.markups()[-1])] == [
-            ("🔐 SSH", "c:ssh"), ("🚀 VLESS", "c:vless"), ("🏠 Menu", "m:main")]
+            ("🔐 SSH", "c:ssh"), ("🧬 Xray", "c:xr"), ("🏠 Menu", "m:main")]
         T._assert_button_rules(api.markups()[-1], "paid picker")
+        bot.handle(T._bot_cb(tg, "c:xr", first_name="John"))
+        assert api.last_text() == tb.create_xray_text("John"), api.last_text()
+        assert [(b["text"], b.get("callback_data")) for b in T._paid_btns(api.markups()[-1])] == [
+            ("🔷 Trojan", "c:trojan"), ("🚀 VLESS", "c:vless"),
+            ("💎 VMess", "c:vmess"), ("⬅️ Back", "db")]
+        T._assert_button_rules(api.markups()[-1], "paid xray picker")
         # Real creation through the wizard (system commands mocked).
         with patch.object(ssh, "_run", return_value=(0, "", "")), \
              patch.object(ssh, "_validate_username", return_value=True), \

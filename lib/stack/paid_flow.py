@@ -397,7 +397,11 @@ def account_kind(protocol):
 
 
 def available_protocols(db, sub):
-    """Account types still allowed under this subscription right now."""
+    """Account types still allowed under this subscription right now.
+
+    SSH and Xray are separate slots. One Xray slot can be filled by any
+    Xray type: Trojan, VLESS or VMess.
+    """
     sub = sub or {}
     slots = allowed_slots(sub)
     accounts = linked_accounts(db, sub.get("id"))
@@ -406,9 +410,8 @@ def available_protocols(db, sub):
     out = []
     if slots["ssh"] and not ssh_used:
         out.append("ssh")
-    proto = (sub.get("xray_proto") or "").lower()
-    if slots["xray"] and not xray_used and proto in XRAY_PROTOCOLS:
-        out.append(proto)
+    if slots["xray"] and not xray_used:
+        out.extend(XRAY_PROTOCOLS)
     return out
 
 

@@ -1197,14 +1197,18 @@ def paid_ready_markup():
 def paid_picker_text(first_name):
     name = esc(first_name or "there")
     return ("<b>🆕 Create Account</b>\n\n"
-            f"Which account would you like to create, {name}?")
+            f"Hello {name}! 😊 Which account would you like to create today?\n\n"
+            "Choose 🔐 SSH, or 🧬 Xray for Trojan, VLESS or VMess.\n"
+            "Tap a button below and I'll guide you through every step ✨")
 
 
 def paid_picker_markup(protocols):
+    protos = [str(p or "").lower() for p in (protocols or ())]
     buttons = []
-    for proto in protocols:
-        label = "🔐 SSH" if proto == "ssh" else PROTO_LABEL.get(proto, proto.upper())
-        buttons.append(_btn(label, f"c:{proto}"))
+    if "ssh" in protos:
+        buttons.append(_btn("🔐 SSH", "c:ssh"))
+    if any(p in XRAY_PROTOCOLS for p in protos):
+        buttons.append(_btn("🧬 Xray", "c:xr"))
     buttons.append(_btn("🏠 Menu", "m:main"))
     return inline(_rows_of(buttons))
 
@@ -1387,18 +1391,33 @@ def dashboard_text(user):
     name = esc(user.get("first_name") or "there") if user else "there"
     return (
         f"<b>✨ Create an account</b>\n\n"
-        f"😊 Hi {name}! Tell me — what would you like to create today?\n\n"
-        "Pick a type below and I'll guide you through every step 💪"
+        f"Hello {name}! 😊 What would you like to create today?\n\n"
+        "Choose 🔐 SSH, or 🧬 Xray for Trojan, VLESS or VMess.\n"
+        "Tap a button below and I'll guide you through every step 💪"
     )
 
 
 def dashboard_markup():
     return inline([
-        [_btn("🔐 SSH", "c:ssh")],
-        [_btn("🛡️ Trojan", "c:trojan")],
-        [_btn("💎 VMess", "c:vmess")],
-        [_btn("🚀 VLESS", "c:vless")],
+        [_btn("🔐 SSH", "c:ssh"), _btn("🧬 Xray", "c:xr")],
         [_btn("📋 Menu", "mn")],
+    ])
+
+
+def create_xray_text(first_name="there"):
+    name = esc(first_name or "there")
+    return (
+        f"<b>🧬 Choose your Xray type, {name}</b>\n\n"
+        "Which Xray type would you like to create today?\n\n"
+        "🔷 Trojan  ·  🚀 VLESS  ·  💎 VMess\n\n"
+        "Pick one below and I'll guide you through the next steps 😊"
+    )
+
+
+def create_xray_markup(back="db"):
+    return inline([
+        [_btn("🔷 Trojan", "c:trojan"), _btn("🚀 VLESS", "c:vless")],
+        [_btn("💎 VMess", "c:vmess"), _btn("⬅️ Back", back)],
     ])
 
 
@@ -2827,7 +2846,11 @@ class Bot:
             elif data.startswith(("ac:", "sd:", "rn:", "rr:", "tp:", "rt:", "ren:", "top:")):
                 self._handle_account_callback(db, chat_id, message_id, user, is_owner, data)
             elif data.startswith("c:"):
-                self._start_create(db, chat_id, message_id, user, is_owner, data.split(":", 1)[1])
+                proto = data.split(":", 1)[1]
+                if proto == "xr":
+                    self._show_create_xray(db, chat_id, message_id, user, is_owner)
+                else:
+                    self._start_create(db, chat_id, message_id, user, is_owner, proto)
             elif data in ("ca", "cb", "cc", "cx") or data.startswith(("ce:", "cq:", "cd:", "cp:", "lk:")):
                 self._handle_create_callback(db, chat_id, message_id, user, is_owner, data)
             elif data.startswith("aj:"):
@@ -3192,6 +3215,45 @@ class Bot:
                 continue
             lines.append(f"{self._acct_status_dot(a)} {esc(a['username'])} · {esc(a['protocol'].upper())}")
         self._show(chat_id, message_id, "\n".join(lines), markup=trial_markup())
+
+    def _show_create_xray(self, db, chat_id, message_id, user, is_owner):
+        """The user picked Xray: ask which Xray type to create."""
+        from . import paid_flow as pf
+        if not self._can_create(user, is_owner):
+            self._route_home(db, chat_id, message_id, user, is_owner)
+            return
+        first = (user.get("first_name") if user else "") or "there"
+        sub = pf.get_subscription(db, user["tg_id"])
+        if sub:
+            self._save_state(db, chat_id, None)
+            if not pf.subscription_is_current(sub):
+                self._show(chat_id, message_id, paid_expired_text(first),
+                           markup=inline([[_btn("💳 View Plans", "py"),
+                                          _btn("🏠 Menu", "m:main")]]))
+                return
+            allowed = pf.available_protocols(db, sub)
+            if not allowed:
+                self._show(chat_id, message_id, paid_limit_text(first, sub),
+                           markup=paid_limit_markup())
+                return
+            has_ssh = "ssh" in allowed
+            has_xray = any(p in XRAY_PROTOCOLS for p in allowed)
+            if not has_xray:
+                self._show(chat_id, message_id,
+                           "<b>📂 Account not in your plan</b>\n\n"
+                           "Your plan allows: SSH only.\n"
+                           f"Pick one of those, {esc(first)} 😊",
+                           markup=paid_picker_markup(allowed))
+                return
+            self._show(chat_id, message_id, create_xray_text(first),
+                       markup=create_xray_markup(back="db" if has_ssh else "up"))
+            return
+        if self._on_trial_plan(db, user):
+            self._handle_trial_callback(db, chat_id, message_id, user, is_owner, "tr:xr")
+            return
+        self._save_state(db, chat_id, None)
+        self._show(chat_id, message_id, create_xray_text(first),
+                   markup=create_xray_markup(back="db"))
 
     def _show_dashboard(self, db, chat_id, message_id, user):
         from . import paid_flow as pf
@@ -4070,12 +4132,20 @@ class Bot:
             self._show(chat_id, message_id, paid_limit_text(first, sub),
                        markup=paid_limit_markup())
             return
-        if len(allowed) == 1:
-            self._start_paid_create(db, chat_id, message_id, user, allowed[0], sub)
+        has_ssh = "ssh" in allowed
+        has_xray = any(p in XRAY_PROTOCOLS for p in allowed)
+        if has_ssh and has_xray:
+            self._save_state(db, chat_id, None)
+            self._show(chat_id, message_id, paid_picker_text(first),
+                       markup=paid_picker_markup(allowed))
             return
+        if has_ssh:
+            self._start_paid_create(db, chat_id, message_id, user, "ssh", sub)
+            return
+        # Only the Xray slot is open: ask which Xray type to create.
         self._save_state(db, chat_id, None)
-        self._show(chat_id, message_id, paid_picker_text(first),
-                   markup=paid_picker_markup(allowed))
+        self._show(chat_id, message_id, create_xray_text(first),
+                   markup=create_xray_markup(back="up"))
 
     def _start_paid_create(self, db, chat_id, message_id, user, protocol, sub):
         from . import bot_store as bs

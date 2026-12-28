@@ -1997,8 +1997,12 @@ def test_telegram_bot_vless_flow_creates_and_cleans_up():
     bot = _make_bot(api)
     bot.handle(_bot_update(3101, "/start", first_name="Vera", username="vera"))
     bot.handle(_bot_cb(3101, "db", first_name="Vera"))
-    assert "what would you like to create" in api.last_text(), api.texts()
-    assert "c:vless" in api.all_callbacks()
+    assert "what would you like to create today" in api.last_text().lower(), api.texts()
+    assert _last_callbacks(api) == ["c:ssh", "c:xr", "mn"], _last_callbacks(api)
+    bot.handle(_bot_cb(3101, "c:xr", first_name="Vera"))
+    assert "Choose your Xray type, Vera" in api.last_text(), api.last_text()
+    assert _last_callbacks(api) == ["c:trojan", "c:vless", "c:vmess", "db"], _last_callbacks(api)
+    _assert_button_rules(api.markups()[-1], "xray type picker")
     bot.handle(_bot_cb(3101, "c:vless", first_name="Vera"))
     assert api.last_text() == (
         "Wonderful to have you here, Vera! 🤗 Let's create something just for you ✨ "
@@ -2241,7 +2245,9 @@ def test_telegram_bot_phase2_limits_and_access():
     # Unapproved user: dashboard + create callbacks refused.
     bot.handle(_bot_update(3409, "/start", first_name="Ned"))
     bot.handle(_bot_cb(3409, "db", first_name="Ned"))
-    assert "what would you like to create" not in api.last_text(), api.last_text()
+    assert "Create an account" not in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(3409, "c:xr", first_name="Ned"))
+    assert "Choose your Xray type" not in api.last_text(), api.last_text()
     bot.handle(_bot_cb(3409, "c:ssh", first_name="Ned"))
     assert "SSH account" not in api.last_text() or "Request Access" in api.last_text(), api.last_text()
     db = DB()
@@ -3096,13 +3102,21 @@ def test_telegram_bot_design_start_buttons_and_menu_setup():
     calls = [str(e[0]) for e in api.events]
     assert not any("/start" in c and "setMyCommands" in c for c in calls)
 
-    # Dashboard: four account types, two per row, Menu alone.
+    # Dashboard: SSH or Xray, two per row, Menu alone. Xray opens the
+    # three Xray types: Trojan, VLESS and VMess.
     bot.handle(_bot_cb(7101, "db", first_name="Amy"))
     markup = api.markups()[-1]
     _assert_button_rules(markup, "dashboard")
     rows = markup["inline_keyboard"]
-    assert [b.get("callback_data") for r in rows for b in r] == ["c:ssh", "c:trojan", "c:vmess", "c:vless", "mn"], rows
-    assert [len(r) for r in rows] == [2, 2, 1], rows
+    assert [b.get("callback_data") for r in rows for b in r] == ["c:ssh", "c:xr", "mn"], rows
+    assert [len(r) for r in rows] == [2, 1], rows
+    bot.handle(_bot_cb(7101, "c:xr", first_name="Amy"))
+    assert "Choose your Xray type, Amy" in api.last_text(), api.last_text()
+    xmarkup = api.markups()[-1]
+    _assert_button_rules(xmarkup, "xray type picker")
+    rows = xmarkup["inline_keyboard"]
+    assert [b.get("callback_data") for r in rows for b in r] == [
+        "c:trojan", "c:vless", "c:vmess", "db"], rows
 
 
 def test_telegram_bot_wizard_back_keeps_step():
@@ -5371,6 +5385,7 @@ def test_telegram_bot_every_markup_two_per_row_emoji():
         ("main owner", tb.main_markup(True)),
         ("main user", tb.main_markup(False)),
         ("dashboard", tb.dashboard_markup()),
+        ("xray picker", tb.create_xray_markup()),
         ("menu", tb.menu_markup(2)),
         ("help", tb.help_markup()),
         ("done ssh", tb.done_markup("ssh")),
@@ -7137,6 +7152,8 @@ def test_standard_users_keep_working_without_old_request():
         db.close()
     bot.handle(_bot_cb(tg2, "db", first_name="Omar"))
     assert "Create an account" in api.last_text(), api.last_text()
+    bot.handle(_bot_cb(tg2, "c:xr", first_name="Omar"))
+    assert "Choose your Xray type" in api.last_text() and "VLESS" in api.last_text(), api.last_text()
     bot.handle(_bot_cb(tg2, "c:vless", first_name="Omar"))
     assert "username" in api.last_text().lower(), api.last_text()
     bot.handle(_bot_cb(tg2, "sub", first_name="Omar"))
