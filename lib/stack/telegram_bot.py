@@ -1433,8 +1433,7 @@ def menu_markup(unread=0):
         [_btn("🖥️ Server Status", "ss"), _btn("💬 Support", "sp")],
         [_btn("💡 Tips & FAQ", "tf"), _btn("🔔 Notifications", "nt")],
         [_btn("⚙️ Alert Settings", "as"), _btn("👤 My Profile", "pf")],
-        [_btn("🎁 Invite a Friend", "iv"), _btn("⬅️ Back", "up")],
-        [_btn("🏠 Main Menu", "m:main")],
+        [_btn("⬅️ Back", "up"), _btn("🏠 Main Menu", "m:main")],
     ])
 
 
@@ -9627,7 +9626,7 @@ class Bot:
         rows.append([_btn("🏠 Main Menu", "m:main")])
         self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
 
-    def _show_alert_settings(self, db, chat_id, message_id, note=""):
+    def _show_server_alert_settings(self, db, chat_id, message_id, note=""):
         from . import server_alerts as sa, vps_expiry as vx
         tz = self._admin_tz_name(db)
         st = sa.get_settings(db)
@@ -9683,7 +9682,7 @@ class Bot:
             return
         if data == "sa:set":
             self._save_state(db, chat_id, None)
-            self._show_alert_settings(db, chat_id, message_id)
+            self._show_server_alert_settings(db, chat_id, message_id)
             return
         if data.startswith("sa:t:"):
             key = data.split(":", 2)[2]
@@ -9693,7 +9692,7 @@ class Bot:
                 sa.set_toggle(db, key, not cur)
                 bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.alert_toggle",
                                 f"{key}={'off' if cur else 'on'}")
-            self._show_alert_settings(db, chat_id, message_id)
+            self._show_server_alert_settings(db, chat_id, message_id)
             return
         if data == "sa:disk":
             self._save_state(db, chat_id, {"flow": "alert_disk"})
@@ -9707,7 +9706,7 @@ class Bot:
             until = sa.mute(db, 1)
             bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.alert_mute", "1h")
             until_txt = until.astimezone(vx._zone(self._admin_tz_name(db))).strftime("%H:%M")
-            self._show_alert_settings(db, chat_id, message_id,
+            self._show_server_alert_settings(db, chat_id, message_id,
                                       note=f"🔇 Muted for 1 hour (until {until_txt}).")
             return
         if data == "sa:hist":
@@ -9760,7 +9759,7 @@ class Bot:
         sa.set_disk_pct(db, int(raw))
         bs.log_activity(db, f"tg:{user['tg_id']}", "bot.alert_disk_level", raw)
         self._save_state(db, chat_id, None)
-        self._show_alert_settings(db, chat_id, message_id,
+        self._show_server_alert_settings(db, chat_id, message_id,
                                   note=f"✅ Disk alert level saved: {int(raw)}%")
 
     # -- VPS expiry (feature 2) ----------------------------------------------

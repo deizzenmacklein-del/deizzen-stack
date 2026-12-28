@@ -1669,12 +1669,10 @@ def test_referrals_capture_first_payment_reward_admin():
     share_btn, back_btn = btns[0]
     assert "📤 Share Link" in share_btn["text"] and share_btn.get("url") == share, share_btn
     assert "⬅️ Back" in back_btn["text"] and back_btn.get("callback_data") == "up", back_btn
-    # Entry points: user panel and menu.
+    # Entry point: the user panel has the Invite a Friend button.
     bot.handle(T._bot_cb(8301, "up", first_name="Alice"))
     assert "iv" in _cb_list(api.markups()[-1]), _cb_list(api.markups()[-1])
-    bot.handle(T._bot_cb(8301, "spx", first_name="Alice"))
-    assert "iv" in _cb_list(api.markups()[-1]), _cb_list(api.markups()[-1])
-    T._assert_button_rules(api.markups()[-1], "menu with invite")
+    T._assert_button_rules(api.markups()[-1], "user panel with invite")
     # Pending user cannot open the invite screen.
     bot.handle(T._bot_cb(8305, "iv", first_name="NoRef"))
     assert "INVITE A FRIEND" not in api.last_text(), api.last_text()

@@ -3438,9 +3438,9 @@ def test_telegram_bot_bigger_user_panel_and_new_screens():
     rows = _last_rows(api)
     assert rows == [
         ["🆕 Create Account", "📋 Menu"],
-        ["⬅️ Back"],
+        ["🎁 Invite a Friend", "⬅️ Back"],
     ], rows
-    assert _last_callbacks(api) == ["db", "mn", "m:main"], _last_callbacks(api)
+    assert _last_callbacks(api) == ["db", "mn", "iv", "m:main"], _last_callbacks(api)
     _assert_button_rules(api.markups()[-1], "slim user panel")
     # Menu holds every user feature, two per row; Back from items returns here.
     bot.handle(_bot_cb(7801, "mn", first_name="Pia"))
@@ -5318,8 +5318,9 @@ def test_telegram_bot_user_panel_menu_navigation():
     bot = _make_bot(api)
     bot.handle(_bot_cb(8901, "up", first_name="Mia"))
     assert "User Panel" in api.last_text() and "Mia" in api.last_text(), api.last_text()
-    assert _last_rows(api) == [["🆕 Create Account", "📋 Menu"], ["⬅️ Back"]], _last_rows(api)
-    assert _last_callbacks(api) == ["db", "mn", "m:main"], _last_callbacks(api)
+    assert _last_rows(api) == [["🆕 Create Account", "📋 Menu"],
+                               ["🎁 Invite a Friend", "⬅️ Back"]], _last_rows(api)
+    assert _last_callbacks(api) == ["db", "mn", "iv", "m:main"], _last_callbacks(api)
     _assert_button_rules(api.markups()[-1], "slim user panel")
     # Create Account opens the type picker straight from the panel.
     bot.handle(_bot_cb(8901, "db", first_name="Mia"))
@@ -5354,7 +5355,8 @@ def test_telegram_bot_user_panel_menu_navigation():
         assert _last_callbacks(api) == expected_cbs, (item, _last_callbacks(api))
     # Menu Back returns to the slim User Panel.
     bot.handle(_bot_cb(8901, "up", first_name="Mia"))
-    assert _last_rows(api) == [["🆕 Create Account", "📋 Menu"], ["⬅️ Back"]], _last_rows(api)
+    assert _last_rows(api) == [["🆕 Create Account", "📋 Menu"],
+                               ["🎁 Invite a Friend", "⬅️ Back"]], _last_rows(api)
     # Approval notice: newly approved users get the free trial screen.
     assert "Get Started" not in tb.approved_text("Mia") and "User Panel" in tb.approved_text("Mia")
     assert [b["callback_data"] for r in tb.status_markup("Mia", "approved")["inline_keyboard"] for b in r] == ["up"]
@@ -5374,7 +5376,7 @@ def test_telegram_bot_user_panel_menu_navigation():
     _assert_button_rules(trial_markup, "trial notice")
     bot.handle(_bot_cb(8902, "up", first_name="Nia"))
     assert "User Panel" in api.last_text(), api.last_text()
-    assert _last_callbacks(api) == ["db", "mn", "m:main"], _last_callbacks(api)
+    assert _last_callbacks(api) == ["db", "mn", "iv", "m:main"], _last_callbacks(api)
     _assert_button_rules(api.markups()[-1], "approved notice panel")
 
 
