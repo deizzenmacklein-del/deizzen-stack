@@ -102,7 +102,7 @@ CB_LIMIT = 64
 ADMIN_CALLBACK_PREFIXES = (
     "rq", "rs", "rc", "rn", "us:", "ud:", "ua:", "pl", "aa:", "ad:",
     "af:", "sv", "so", "sw", "aj:", "bc", "ba:", "bd:", "alrt", "lg:",
-    "bk", "bu:", "br:", "mt", "aq:", "rr:", "tp:", "sp:", "sb:", "pr:",
+    "bk", "bu:", "br:", "bf:", "mt", "aq:", "rr:", "tp:", "sp:", "sb:", "pr:",
 )
 ADMIN_CALLBACKS = ("ap", "soon:admin")
 OWNER_FLOWS = (
@@ -110,7 +110,8 @@ OWNER_FLOWS = (
     "admin_search", "broadcast", "backup_restore", "server_live",
     "support_reply", "admin_change_amount", "admin_request_reply",
     "admin_request_decline", "admin_add", "admin_account_speed",
-    "paid_reply",
+    "paid_reply", "backup_time", "backup_days", "backup_days_pending",
+    "backup_found",
 )
 
 
@@ -2505,6 +2506,15 @@ class Bot:
             if flow == "paid_reply" and is_owner:
                 self._handle_paid_reply_text(db, chat_id, message_id, user, st, text)
                 return
+            if flow == "backup_time" and is_owner:
+                self._handle_backup_time_text(db, chat_id, message_id, user, text)
+                return
+            if flow == "backup_days" and is_owner:
+                self._handle_backup_days_text(db, chat_id, message_id, user, st, text)
+                return
+            if flow == "backup_days_pending" and is_owner:
+                self._handle_backup(db, chat_id, message_id, user, "bu:days")
+                return
             if flow in ("pay_msg", "pay_review") and not is_owner:
                 self._handle_pay_text(db, chat_id, message_id, user, st, text)
                 return
@@ -2676,11 +2686,15 @@ class Bot:
                          "renew", "timezone", "admin_change_amount",
                          "admin_request_reply", "admin_request_decline",
                          "admin_add", "admin_account_speed", "pay_msg",
-                         "pay_review", "paid_reply"):
+                         "pay_review", "paid_reply", "backup_time", "backup_days",
+                         "backup_days_pending", "backup_found"):
                 _keep = ((_flow in ("renew", "topup") and data.startswith(("ren", "top")))
                          or (_flow == "timezone" and data.startswith("tz"))
                          or (_flow == "admin_add" and data.startswith("aa:add"))
                          or (_flow == "paid_reply" and data.startswith("pr:"))
+                         or (_flow in ("backup_time", "backup_days", "backup_days_pending",
+                                       "backup_found")
+                             and data.startswith(("bk", "bu:", "br:", "bf:")))
                          or (_flow in ("pay_msg", "pay_review")
                              and data.startswith(("py:", "ct:")))
                          or (_flow in ("admin_change_amount", "admin_request_reply",
@@ -2825,7 +2839,7 @@ class Bot:
                 except ValueError:
                     _pg = 0
                 self._show_activity_log(db, chat_id, message_id, _pg)
-            elif data == "bk" or data.startswith(("bu:", "br:")):
+            elif data == "bk" or data.startswith(("bu:", "br:", "bf:")):
                 self._handle_backup(db, chat_id, message_id, user, data)
             elif data == "mt":
                 self._handle_maintenance(db, chat_id, message_id, user)
@@ -8873,83 +8887,682 @@ class Bot:
         buttons.append([_btn("⬅️ Back", "ap"), _btn("🏠 Main Menu", "m:main")])
         self._show(chat_id, message_id, "\n".join(lines), markup=inline(buttons))
 
-    def _handle_backup(self, db, chat_id, message_id, admin, data):
+    # -- backup & restore (full snapshots, feature 1) ------------------------
+    def _admin_tz_name(self, db):
         from . import bot_store as bs
-        from . import backup_manager as bm
-        if data == "bk":
-            try:
-                backups = bm.list_backups()
-            except Exception:
-                backups = []
-            lines = ["<b>💾 Backup</b>", "", "⚠️ Backups contain sensitive data — exports go only to you 🤫 Keep them safe ✨"]
-            rows = [[_btn("⬇️ Export now", "bu:now")]]
-            for b in backups[:8]:
-                lines.append(f"• {esc(b['filename'])} ({_fmt_bytes(b['size_bytes'])})")
-                rows.append([_btn(f"♻️ Restore {b['filename']}", f"br:{b['filename']}")])
-            rows.append([_btn("⬅️ Back", "ap"), _btn("🏠 Main Menu", "m:main")])
-            self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
+        try:
+            tz = bs.get_user_timezone(db, int(self.admin_id))
+        except Exception:
+            tz = ""
+        return tz or self._tz_name()
+
+    def _backup_state(self, db):
+        from . import bot_store as bs
+        raw = bs.get_setting(db, "backup_state", "") or ""
+        try:
+            st = json.loads(raw) if raw else {}
+        except Exception:
+            st = {}
+        return st if isinstance(st, dict) else {}
+
+    def _backup_state_save(self, db, st):
+        from . import bot_store as bs
+        bs.set_setting(db, "backup_state", json.dumps(st))
+
+    def _show_backup_home(self, db, chat_id, message_id):
+        from . import snapshot as sn, bot_store as bs
+        st = self._backup_state(db)
+        tz = self._admin_tz_name(db)
+        cnt = sn.counts(db)
+        auto_on = bs.get_setting(db, "backup_auto", "1") != "0"
+        last = sn.short_admin_time(st.get("last_at"), tz) if st.get("last_at") else "never"
+        text = ("<b>💾 BACKUP & RESTORE</b>\n"
+                f"🕒 Last backup: {last}\n"
+                f"👥 {cnt['accounts']} accounts | 🤖 {cnt['users']} bot users\n"
+                f"{'🟢 Auto-backup: ON' if auto_on else '🔴 Auto-backup: OFF'}\n\n"
+                "⚠️ Backups contain sensitive data — exports go only to you 🤫")
+        markup = inline([
+            [_btn("📤 Back Up Now", "bu:now"), _btn("♻️ Restore", "bu:restore")],
+            [_btn("⚙️ Settings", "bu:set"), _btn("📜 History", "bu:hist")],
+            [_btn("⬅️ Back", "ap")],
+        ])
+        self._show(chat_id, message_id, text, markup=markup)
+
+    def _upload_snapshot_pin(self, db, snap, caption=None):
+        from . import snapshot as sn
+        st = self._backup_state(db)
+        tz = self._admin_tz_name(db)
+        cap = caption if caption is not None else sn.pinned_caption(
+            snap["created_at"], snap["counts"], tz)
+        with open(snap["path"], "rb") as fh:
+            raw = fh.read()
+        return sn.upload_and_pin(self.api, int(self.admin_id), snap["filename"], raw, cap,
+                                 old_msg_id=st.get("pin_msg"))
+
+    def _show_backup_restore_list(self, db, chat_id, message_id):
+        from . import snapshot as sn
+        tz = self._admin_tz_name(db)
+        snaps = [s for s in sn.list_snapshots(limit=8)
+                 if s.get("kind") == "snapshot" or s.get("manifest")]
+        lines = ["<b>♻️ RESTORE A BACKUP</b>", "",
+                 "Pick a backup to restore. Each file is checked before use.",
+                 "⚠️ The current data will be replaced (a safety backup is taken first).", ""]
+        rows = []
+        for s in snaps:
+            when = sn.parse_admin_time(s.get("created_at") or s.get("modified_at"), tz)
+            cnt = s.get("counts") or {}
+            lines.append(f"📄 {esc(s['filename'])} · {when} · {_fmt_bytes(s['size_bytes'])}")
+            if cnt:
+                lines.append(
+                    f"   🔐 {cnt.get('ssh', 0)} SSH | ⚡ {cnt.get('xray', 0)} Xray | "
+                    f"🤖 {cnt.get('users', 0)} users")
+            rows.append([_btn(f"♻️ {s['filename']}", f"br:{s['filename']}")])
+        if not snaps:
+            lines.append("No local backups yet. Tap Back Up Now to make one 💾")
+        rows.append([_btn("⬅️ Back", "bk"), _btn("🏠 Main Menu", "m:main")])
+        self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
+
+    def _show_backup_settings(self, db, chat_id, message_id):
+        from . import bot_store as bs
+        auto_on = bs.get_setting(db, "backup_auto", "1") != "0"
+        daily_at = bs.get_setting(db, "backup_daily_at", "03:00") or "03:00"
+        tz = self._admin_tz_name(db)
+        text = ("<b>⚙️ BACKUP SETTINGS</b>\n\n"
+                f"{'🟢 Auto-backup: ON' if auto_on else '🔴 Auto-backup: OFF'}\n"
+                f"🕒 Daily backup time: {esc(daily_at)} ({esc(tz)})\n"
+                "📦 Files kept: 7\n\n"
+                "Auto-backup runs when data changes (checked every minute), "
+                "and once daily at your time.")
+        toggle = _btn("🔴 Turn Auto OFF", "bu:auto") if auto_on else _btn("🟢 Turn Auto ON", "bu:auto")
+        markup = inline([
+            [toggle, _btn("🕒 Change Time", "bu:time")],
+            [_btn("📜 History", "bu:hist"), _btn("⬅️ Back", "bk")],
+            [_btn("🏠 Main Menu", "m:main")],
+        ])
+        self._show(chat_id, message_id, text, markup=markup)
+
+    def _show_backup_history(self, db, chat_id, message_id):
+        from . import snapshot as sn
+        tz = self._admin_tz_name(db)
+        snaps = sn.list_snapshots(limit=10)
+        lines = ["<b>📜 BACKUP HISTORY</b>", ""]
+        if not snaps:
+            lines.append("No backups yet 💾")
+        for s in snaps:
+            when = sn.parse_admin_time(s.get("created_at") or s.get("modified_at"), tz)
+            cnt = s.get("counts") or {}
+            extra = ""
+            if cnt:
+                extra = (f" — 🔐 {cnt.get('ssh', 0)} SSH | ⚡ {cnt.get('xray', 0)} Xray | "
+                         f"🤖 {cnt.get('users', 0)} users")
+            lines.append(f"📄 {esc(s['filename'])} · {when} · {_fmt_bytes(s['size_bytes'])}{extra}")
+        self._show(chat_id, message_id, "\n".join(lines),
+                   markup=inline([[_btn("⬅️ Back", "bu:set"), _btn("🏠 Main Menu", "m:main")]]))
+
+    def _run_manual_backup(self, db, chat_id, message_id, admin):
+        from . import snapshot as sn, bot_store as bs
+        try:
+            snap = sn.create_snapshot(db, notes="telegram bot manual backup")
+        except Exception as exc:
+            self._show(chat_id, message_id,
+                       f"💙 Backup failed: {esc(str(exc))}\n\nOld backups were not changed 🙏",
+                       markup=inline([[_btn("⬅️ Back", "bk")]]))
             return
-        if data == "bu:now":
-            try:
-                result = bm.create_backup(notes="telegram bot export")
-                with open(result["path"], "rb") as fh:
-                    payload = fh.read()
-            except Exception as exc:
-                self._show(chat_id, message_id, f"💙 Backup export failed: {esc(str(exc))}",
-                           markup=inline([[_btn("⬅️ Back", "bk")]]))
-                return
-            bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.backup_export", result["filename"])
-            caption = "💾 DEIZZEN STACK backup — sensitive, keep it safe."
+        tz = self._admin_tz_name(db)
+        caption = sn.pinned_caption(snap["created_at"], snap["counts"], tz)
+        sent = False
+        res = {}
+        try:
+            res = self._upload_snapshot_pin(db, snap, caption)
+            sent = True
+        except Exception:
             sent = False
+        if sent:
+            st = self._backup_state(db)
+            st["last_at"] = snap["created_at"]
+            st["digest"] = snap["digest"]
+            st["last_ok"] = 1
+            if isinstance(res, dict) and res.get("message_id") is not None:
+                st["pin_msg"] = res["message_id"]
+            st["pin_file"] = snap["filename"]
+            self._backup_state_save(db, st)
             try:
-                self.api.send_document(int(self.admin_id), result["filename"], payload, caption=caption)
-                sent = True
+                sn.prune_snapshots()
             except Exception:
-                sent = False
-            if sent:
-                text = (f"💾 Backup sent to you ✅\n\n📄 {esc(result['filename'])}\n"
-                        f"Keep it safe — it contains sensitive data 🤫")
+                pass
+        bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.backup_export", snap["filename"])
+        warn = ""
+        if snap["size_bytes"] > sn.SIZE_WARN_BYTES:
+            warn = "\n\n⚠️ This file is close to Telegram's 20 MB bot limit. Clean old data soon."
+        if sent:
+            text = (f"💾 Backup sent to you ✅\n\n📄 {esc(snap['filename'])} · "
+                    f"{_fmt_bytes(snap['size_bytes'])}\n"
+                    f"🔐 {snap['counts']['ssh']} SSH | ⚡ {snap['counts']['xray']} Xray | "
+                    f"🤖 {snap['counts']['users']} users\n\n"
+                    "Keep it safe — it contains sensitive data 🤫" + warn)
+        else:
+            text = (f"💾 Backup created on the server, but could not be sent here.\n\n"
+                    f"📄 {esc(snap['filename'])}\n"
+                    "It is saved in the backups folder 😊" + warn)
+        self._show(chat_id, message_id, text,
+                   markup=inline([[_btn("⬅️ Back", "bk"), _btn("🏠 Main Menu", "m:main")]]))
+
+    def _show_backup_confirm(self, db, chat_id, message_id, filename):
+        from . import snapshot as sn, backup_manager as bm
+        tz = self._admin_tz_name(db)
+        if ("/" in filename or "\\" in filename or filename in (".", "..")
+                or not filename.endswith(".tar.gz") or filename.startswith(".")):
+            self._show(chat_id, message_id,
+                       "💙 Oops — that backup name doesn't look right 😢 Please pick a backup from the list 🤝",
+                       markup=inline([[_btn("⬅️ Back", "bu:restore")]]))
+            return
+        path = bm.backups_dir() / filename
+        ok, detail, meta = sn.verify_snapshot(path)
+        if not ok:
+            self._show(chat_id, message_id,
+                       f"<b>⚠️ BACKUP IS DAMAGED</b>\n\n📄 {esc(filename)}\n{esc(detail)}\n\n"
+                       "Nothing was changed. Pick another backup or make a new one 🙏",
+                       markup=inline([[_btn("⬅️ Back", "bu:restore"), _btn("🏠 Main Menu", "m:main")]]))
+            return
+        self._save_state(db, chat_id, {"flow": "backup_restore", "filename": filename})
+        cnt = (meta.get("counts") or {}) if isinstance(meta, dict) else {}
+        saved = sn.parse_admin_time(meta.get("created_at"), tz) if meta.get("created_at") else "—"
+        lines = ["⚠️ Restore this backup?", "", f"📄 {esc(filename)}",
+                 f"🕒 Saved: {esc(saved)}"]
+        if cnt:
+            lines.append(f"🔐 {cnt.get('ssh', 0)} SSH | ⚡ {cnt.get('xray', 0)} Xray | "
+                         f"🤖 {cnt.get('users', 0)} users")
+        lines.append("")
+        lines.append("Current data will be replaced (a safety backup is taken first). "
+                     "Only confirm if you're sure.")
+        self._show(chat_id, message_id, "\n".join(lines),
+                   markup=inline([
+                       [_btn("♻️ Yes, restore", "bu:go"), _btn("❌ Cancel", "bk")],
+                   ]))
+
+    def _show_restore_progress(self, chat_id, message_id, stages):
+        icon = {"done": "✅", "run": "🔄", "wait": "⬜"}
+        lines = ["<b>⏳ RESTORING...</b>", "",
+                 f"{icon[stages.get('users', 'wait')]} Bot users",
+                 f"{icon[stages.get('ssh', 'wait')]} SSH accounts",
+                 f"{icon[stages.get('xray', 'wait')]} Xray accounts",
+                 f"{icon[stages.get('tests', 'wait')]} Connection tests"]
+        self._show(chat_id, message_id, "\n".join(lines))
+
+    def _restore_complete_text(self, res, tests):
+        lines = ["<b>🎉 RESTORE COMPLETE</b>"]
+        lines.append(f"✅ {int(res.get('restored') or 0)} accounts restored")
+        failed = res.get("failed") or []
+        if failed:
+            lines.append(f"⚠️ {len(failed)} failed:")
+            for f in failed[:6]:
+                proto = str(f.get("protocol") or "").upper() or "XRAY"
+                lines.append(f"   • {esc(f.get('username'))} ({proto}): {esc(f.get('reason'))}")
+            if len(failed) > 6:
+                lines.append(f"   … and {len(failed) - 6} more")
+        if res.get("days_added"):
+            n_days = int(res["days_added"])
+            lines.append(f"📅 {n_days} {'day' if n_days == 1 else 'days'} added")
+        tests = tests or {}
+        domain = tests.get("domain") or "server"
+        if tests.get("working"):
+            lines.append(f"🌐 {esc(domain)}: working")
+        else:
+            lines.append(f"🌐 {esc(domain)}: not confirmed yet")
+            for label, ok, detail in (tests.get("checks") or []):
+                mark = "✅" if ok else "⚠️"
+                lines.append(f"{mark} {esc(label)}: {esc(detail)}")
+        return "\n".join(lines)
+
+    def _restore_complete_markup(self, res):
+        if res.get("failed"):
+            return inline([[_btn("🔁 Retry Failed", "bu:retry"), _btn("🏠 Menu", "m:main")]])
+        return inline([[_btn("🛡️ Admin Panel", "ap"), _btn("🏠 Menu", "m:main")]])
+
+    def _show_backup_days(self, chat_id, message_id, days):
+        text = ("<b>📅 GIVE DAYS BACK</b>\n\n"
+                f"Your server appears to have been down for {days} "
+                f"{'day' if days == 1 else 'days'}.\n\n"
+                "Add these days to accounts that were active?")
+        markup = inline([
+            [_btn(f"✅ Add {days} Days", "bu:days"), _btn("✏️ Other Number", "bu:daysx")],
+            [_btn("0️⃣ Add None", "bu:none")],
+        ])
+        self._show(chat_id, message_id, text, markup=markup)
+
+    def _perform_restore(self, db, chat_id, message_id, admin, kind, path, filename,
+                         saved_at=""):
+        from . import snapshot as sn, bot_store as bs, users_sync as usync
+        prev_days_key = ""
+        try:
+            prev_days_key = bs.get_setting(db, "backup_days_key", "") or ""
+        except Exception:
+            prev_days_key = ""
+        self._show_restore_progress(chat_id, message_id,
+                                    {"users": "run", "ssh": "wait", "xray": "wait", "tests": "wait"})
+        try:
+            if kind == "snapshot":
+                info = sn.restore_snapshot(path, new_vps=True)
+                saved_at = info.get("created_at") or saved_at
+            elif kind == "users":
+                with open(path, "r", encoding="utf-8") as fh:
+                    rows = usync.validate_rows(json.load(fh))
+                stamp = sn._now()
+                for row in rows:
+                    row.setdefault("joined_at", stamp)
+                    row.setdefault("updated_at", stamp)
+                    row.setdefault("status", "approved")
+                fresh0 = self._db()
+                try:
+                    usync.apply_rows(fresh0.conn, rows)
+                    fresh0.conn.commit()
+                finally:
+                    fresh0.close()
             else:
-                text = (f"💾 Backup created on the server:\n\n📄 {esc(result['filename'])}\n"
-                        f"(Couldn't attach it here — it's saved in the backups folder 😊)")
-            self._show(chat_id, message_id, text,
+                from . import backup_manager as bm
+                bm.restore_backup(filename, restart_services=False)
+        except Exception as exc:
+            self._show(chat_id, message_id,
+                       f"💙 Oops — restore failed: {esc(str(exc))}\n\n"
+                       "Your old data was not replaced if it failed early 😊",
                        markup=inline([[_btn("⬅️ Back", "bk"), _btn("🏠 Main Menu", "m:main")]]))
             return
-        if data.startswith("br:"):
-            filename = data.split(":", 1)[1]
-            # Only ever restore files inside the backups dir, by name.
-            if "/" in filename or "\\" in filename or filename in (".", ".."):
-                self._show(chat_id, message_id, "💙 Oops — that backup name doesn't look right 😢 Please pick a backup from the list 🤝",
-                           markup=inline([[_btn("⬅️ Back", "bk")]]))
-                return
-            self._save_state(db, chat_id, {"flow": "backup_restore", "filename": filename})
+        fresh = self._db()
+        try:
+            self._show_restore_progress(chat_id, message_id,
+                                        {"users": "done", "ssh": "run", "xray": "run", "tests": "wait"})
+            rebuild = sn.rebuild_from_db(fresh)
+            domain = ""
+            try:
+                from . import state as st_mod
+                domain = st_mod.load().get("DOMAIN", "") or ""
+            except Exception:
+                domain = ""
+            tests = sn.run_connection_tests(domain)
+            bs.log_activity(fresh, f"tg:{admin['tg_id']}", "bot.backup_restore", filename,
+                            f"restored={rebuild.get('restored')} failed={len(rebuild.get('failed') or [])}")
+            key = sn.restore_key_for(filename, saved_at or "")
+            if prev_days_key and prev_days_key == key:
+                # The snapshot was taken before the days key was saved:
+                # carry it over so the same restore never adds days twice.
+                bs.set_setting(fresh, "backup_days_key", prev_days_key)
+            suggested = 0
+            created = sn._dt(saved_at) if saved_at else None
+            if created:
+                suggested = max(0, (datetime.now(timezone.utc) - created).days)
+            bstate = self._backup_state(fresh)
+            failed = rebuild.get("failed") or []
+            bstate["last_restore"] = {"failed": failed,
+                                      "restored": int(rebuild.get("restored") or 0),
+                                      "filename": filename}
+            bstate["digest"] = sn.digest(fresh)
+            bstate["last_at"] = sn._now()
+            self._backup_state_save(fresh, bstate)
+            res = {"restored": int(rebuild.get("restored") or 0), "failed": failed}
+            if suggested > 0 and bs.get_setting(fresh, "backup_days_key", "") != key:
+                self._save_state(fresh, chat_id, {"flow": "backup_days_pending",
+                                                  "restore_key": key,
+                                                  "suggested": int(suggested),
+                                                  "res": res, "tests": tests})
+                self._show_backup_days(chat_id, message_id, int(suggested))
+            else:
+                self._save_state(fresh, chat_id, None)
+                self._show(chat_id, message_id, self._restore_complete_text(res, tests),
+                           markup=self._restore_complete_markup(res))
+        finally:
+            fresh.close()
+
+    def _finish_backup_days(self, db, chat_id, message_id, st, days):
+        from . import snapshot as sn
+        try:
+            days = int(days)
+        except (TypeError, ValueError):
+            days = 0
+        days = max(0, min(days, 90))
+        res = dict(st.get("res") or {})
+        tests = dict(st.get("tests") or {})
+        key = st.get("restore_key") or ""
+        changed = 0
+        try:
+            changed = sn.apply_down_days(db, days, key)
+        except Exception:
+            changed = 0
+        res["days_added"] = days if days > 0 else 0
+        res["accounts_extended"] = changed
+        res["failed"] = [dict(f) for f in (res.get("failed") or [])]
+        bstate = self._backup_state(db)
+        last = bstate.get("last_restore") or {}
+        last["failed"] = res["failed"]
+        last["restored"] = int(res.get("restored") or 0)
+        bstate["last_restore"] = last
+        self._backup_state_save(db, bstate)
+        self._save_state(db, chat_id, None)
+        self._show(chat_id, message_id, self._restore_complete_text(res, tests),
+                   markup=self._restore_complete_markup(res))
+
+    def _retry_failed_restore(self, db, chat_id, message_id):
+        from . import snapshot as sn
+        bstate = self._backup_state(db)
+        last = bstate.get("last_restore") or {}
+        failed = last.get("failed") or []
+        if not failed:
             self._show(chat_id, message_id,
-                       f"⚠️ Restore this backup?\n\n📄 {esc(filename)}\n\n"
-                       f"Current data will be replaced (a safety backup is taken first). "
-                       f"This cannot be undone easily — only confirm if you're sure.",
-                       markup=inline([
-                           [_btn("♻️ Yes, restore", "bu:go"), _btn("❌ Cancel", "bk")],
-                       ]))
+                       "<b>✅ Nothing failed</b>\n\nAll accounts were restored already 🎉",
+                       markup=inline([[_btn("⬅️ Back", "bk"), _btn("🏠 Main Menu", "m:main")]]))
+            return
+        only = [(f.get("protocol") or "", f.get("username") or "") for f in failed]
+        self._show(chat_id, message_id, "<b>🔁 RETRYING FAILED ACCOUNTS...</b>")
+        res = sn.rebuild_from_db(db, retry_only=only)
+        restored = int(last.get("restored") or 0) + int(res.get("restored") or 0)
+        failed_now = [f for f in (res.get("failed") or [])]
+        domain = ""
+        try:
+            from . import state as st_mod
+            domain = st_mod.load().get("DOMAIN", "") or ""
+        except Exception:
+            domain = ""
+        tests = sn.run_connection_tests(domain)
+        last["failed"] = failed_now
+        last["restored"] = restored
+        bstate["last_restore"] = last
+        self._backup_state_save(db, bstate)
+        out = {"restored": restored, "failed": failed_now}
+        self._show(chat_id, message_id, self._restore_complete_text(out, tests),
+                   markup=self._restore_complete_markup(out))
+
+    def startup_backup_check(self):
+        """New VPS with no data: look for a pinned backup in the admin chat."""
+        from . import snapshot as sn, bot_store as bs, users_sync as usync
+        import tempfile
+        db = self._db()
+        try:
+            cnt = sn.counts(db)
+            others = db.conn.execute("SELECT COUNT(*) FROM bot_users WHERE tg_id != ?",
+                                     (int(self.admin_id),)).fetchone()[0]
+            if cnt["accounts"] or int(others):
+                return None
+            if self._backup_state(db).get("fresh"):
+                return None
+            doc = sn.find_pinned_backup(self.api, int(self.admin_id))
+            if not doc:
+                return None
+            tmp = tempfile.mkdtemp(prefix="deizzen-pinned-")
+            try:
+                path = sn.download_pinned_backup(self.api, doc, tmp)
+            except Exception as exc:
+                self._show(int(self.admin_id), None,
+                           f"<b>⚠️ PINNED BACKUP FOUND BUT NOT READABLE</b>\n\n{esc(str(exc))}",
+                           markup=inline([[_btn("🛡️ Admin Panel", "ap")]]))
+                return None
+            if doc.get("kind") == "users":
+                try:
+                    with open(path, "r", encoding="utf-8") as fh:
+                        rows = usync.validate_rows(json.load(fh))
+                except Exception as exc:
+                    self._show(int(self.admin_id), None,
+                               f"<b>⚠️ PINNED BACKUP IS DAMAGED</b>\n\n{esc(str(exc))}\n\n"
+                               "The old data was not touched 🙏",
+                               markup=inline([[_btn("🛡️ Admin Panel", "ap")]]))
+                    return None
+                info = {"kind": "users", "local_path": path, "doc": doc,
+                        "created_at": "", "saved_txt": "old users-only backup",
+                        "counts": {"ssh": 0, "xray": 0, "users": len(rows), "accounts": 0}}
+            else:
+                ok, detail, meta = sn.verify_snapshot(path)
+                if not ok:
+                    self._show(int(self.admin_id), None,
+                               f"<b>⚠️ PINNED BACKUP IS DAMAGED</b>\n\n{esc(detail)}\n\n"
+                               "The old data was not touched 🙏",
+                               markup=inline([[_btn("🛡️ Admin Panel", "ap")]]))
+                    return None
+                info = {"kind": "snapshot", "local_path": path, "doc": doc,
+                        "created_at": meta.get("created_at") or "",
+                        "counts": meta.get("counts") or {}}
+            try:
+                bs.upsert_user(db, int(self.admin_id), "Deizzen", "")
+            except Exception:
+                pass
+            self._save_state(db, int(self.admin_id), {"flow": "backup_found", **info})
+            tz = self._admin_tz_name(db)
+            saved = (sn.parse_admin_time(info["created_at"], tz)
+                     if info.get("created_at") else info.get("saved_txt", "—"))
+            c = info["counts"]
+            text = ("<b>📦 BACKUP FOUND</b>\n"
+                    f"🕒 Saved: {esc(saved)}\n"
+                    f"🔐 {int(c.get('ssh', 0))} SSH | ⚡ {int(c.get('xray', 0))} Xray | "
+                    f"🤖 {int(c.get('users', 0))} users\n\n"
+                    "Restore this backup onto this server, or start fresh?")
+            self._show(int(self.admin_id), None, text,
+                       markup=inline([[_btn("♻️ Restore", "bf:go"), _btn("❌ Start Fresh", "bf:fresh")]]))
+            bs.log_activity(db, f"tg:{self.admin_id}", "bot.backup_found",
+                            doc.get("file_name") or "")
+            return info
+        finally:
+            db.close()
+
+    def _tick_auto_backup(self, now=None):
+        from . import snapshot as sn, bot_store as bs
+        db = self._db()
+        try:
+            if bs.get_setting(db, "backup_auto", "1") == "0":
+                return None
+            cnt = sn.counts(db)
+            others = db.conn.execute("SELECT COUNT(*) FROM bot_users WHERE tg_id != ?",
+                                     (int(self.admin_id),)).fetchone()[0]
+            if cnt["accounts"] == 0 and int(others) == 0:
+                return None
+            st = self._backup_state(db)
+            dg = sn.digest(db)
+            first = not st.get("digest")
+            if first:
+                # Baseline: remember the state, backup on the next change.
+                st["digest"] = dg
+            now_dt = now or datetime.now(timezone.utc)
+            if isinstance(now_dt, str):
+                now_dt = sn._dt(now_dt) or datetime.now(timezone.utc)
+            tz_name = self._admin_tz_name(db)
+            try:
+                from zoneinfo import ZoneInfo
+                local = now_dt.astimezone(ZoneInfo(tz_name))
+            except Exception:
+                local = now_dt.astimezone(timezone.utc)
+            daily_at = bs.get_setting(db, "backup_daily_at", "03:00") or "03:00"
+            today = local.strftime("%Y-%m-%d")
+            due_daily = local.strftime("%H:%M") >= daily_at and st.get("last_daily") != today
+            due_change = (not first) and dg != st.get("digest")
+            if not due_daily and not due_change:
+                if first:
+                    self._backup_state_save(db, st)
+                return None
+            try:
+                snap = sn.create_snapshot(db, notes="automatic backup")
+            except Exception:
+                return None
+            caption = sn.pinned_caption(snap["created_at"], snap["counts"], tz_name)
+            try:
+                res = self._upload_snapshot_pin(db, snap, caption)
+            except Exception:
+                res = None
+            if res is None:
+                st = self._backup_state(db)
+                st["last_error"] = sn._now()
+                self._backup_state_save(db, st)
+                return None
+            st = self._backup_state(db)
+            st["last_at"] = snap["created_at"]
+            st["digest"] = snap["digest"]
+            st["last_ok"] = 1
+            st.pop("last_error", None)
+            if isinstance(res, dict) and res.get("message_id") is not None:
+                st["pin_msg"] = res["message_id"]
+            st["pin_file"] = snap["filename"]
+            if due_daily:
+                st["last_daily"] = today
+            self._backup_state_save(db, st)
+            try:
+                sn.prune_snapshots()
+            except Exception:
+                pass
+            bs.log_activity(db, f"tg:{self.admin_id}", "bot.backup_auto", snap["filename"])
+            return snap
+        finally:
+            db.close()
+
+    def _handle_backup(self, db, chat_id, message_id, admin, data):
+        from . import bot_store as bs
+        from . import snapshot as sn
+        if data == "bk":
+            self._save_state(db, chat_id, None)
+            self._show_backup_home(db, chat_id, message_id)
+            return
+        if data == "bu:now":
+            self._run_manual_backup(db, chat_id, message_id, admin)
+            return
+        if data == "bu:restore":
+            self._show_backup_restore_list(db, chat_id, message_id)
+            return
+        if data == "bu:set":
+            self._show_backup_settings(db, chat_id, message_id)
+            return
+        if data == "bu:auto":
+            cur = bs.get_setting(db, "backup_auto", "1") != "0"
+            bs.set_setting(db, "backup_auto", "0" if cur else "1")
+            bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.backup_auto",
+                            "off" if cur else "on")
+            self._show_backup_settings(db, chat_id, message_id)
+            return
+        if data == "bu:time":
+            self._save_state(db, chat_id, {"flow": "backup_time"})
+            self._show(chat_id, message_id,
+                       "<b>🕒 DAILY BACKUP TIME</b>\n\n"
+                       "Type the time in 24-hour form, for example 03:00.\n"
+                       f"Your time zone: <code>{esc(self._admin_tz_name(db))}</code>",
+                       markup=inline([[_btn("⬅️ Back", "bu:set")]]))
+            return
+        if data == "bu:hist":
+            self._show_backup_history(db, chat_id, message_id)
+            return
+        if data.startswith("br:"):
+            self._show_backup_confirm(db, chat_id, message_id, data[3:])
             return
         if data == "bu:go":
             st = self._load_state(db, chat_id) or {}
             filename = st.get("filename") or ""
             self._save_state(db, chat_id, None)
             if st.get("flow") != "backup_restore" or not filename:
+                self._handle_backup(db, chat_id, message_id, admin, "bu:restore")
+                return
+            from . import backup_manager as bm
+            path = bm.backups_dir() / filename
+            ok, detail, meta = sn.verify_snapshot(path)
+            if not ok:
+                self._show(chat_id, message_id,
+                           f"<b>⚠️ BACKUP IS DAMAGED</b>\n\n{esc(detail)}\n\nNothing was changed 🙏",
+                           markup=inline([[_btn("⬅️ Back", "bu:restore")]]))
+                return
+            kind = "snapshot" if (meta or {}).get("kind") != "legacy" else "legacy"
+            self._perform_restore(db, chat_id, message_id, admin, kind, str(path), filename,
+                                  (meta or {}).get("created_at") or "")
+            return
+        if data in ("bu:days", "bu:none"):
+            st = self._load_state(db, chat_id) or {}
+            if st.get("flow") not in ("backup_days_pending", "backup_days"):
+                self._show_backup_home(db, chat_id, message_id)
+                return
+            days = st.get("suggested", 0) if data == "bu:days" else 0
+            self._finish_backup_days(db, chat_id, message_id, st, days)
+            return
+        if data == "bu:daysx":
+            st = self._load_state(db, chat_id) or {}
+            st["flow"] = "backup_days"
+            self._save_state(db, chat_id, st)
+            self._show(chat_id, message_id,
+                       "<b>✏️ OTHER NUMBER</b>\n\nType how many days to add (a number from 0 to 90).",
+                       markup=inline([[_btn("⬅️ Back", "bk")]]))
+            return
+        if data == "bu:retry":
+            self._retry_failed_restore(db, chat_id, message_id)
+            return
+        if data == "bf:go":
+            cst = self._load_state(db, chat_id) or {}
+            if cst.get("flow") != "backup_found" or not cst.get("local_path"):
                 self._handle_backup(db, chat_id, message_id, admin, "bk")
                 return
-            try:
-                bm.restore_backup(filename, restart_services=False)
-            except Exception as exc:
-                self._show(chat_id, message_id, f"💙 Oops — restore failed: {esc(str(exc))}\n\nNothing was changed if it failed early 😊 Check the terminal menu if unsure 🤝",
-                           markup=inline([[_btn("⬅️ Back", "bk")]]))
-                return
-            bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.backup_restore", filename)
             self._show(chat_id, message_id,
-                       f"♻️ Restore complete ✅\n\n📄 {esc(filename)}\n\n"
-                       f"Please run `sudo menu update` / restart services on the VPS if anything looks off 🙏",
+                       "<b>⚠️ RESTORE THIS BACKUP?</b>\n\n"
+                       f"📄 {esc((cst.get('doc') or {}).get('file_name') or 'pinned-backup')}\n\n"
+                       "Current data will be replaced (a safety backup is kept).",
+                       markup=inline([[_btn("♻️ Yes, restore", "bf:yes"), _btn("❌ Cancel", "bf:cancel")]]))
+            return
+        if data in ("bf:cancel", "bf:back"):
+            cst = self._load_state(db, chat_id) or {}
+            if cst.get("flow") != "backup_found" or not cst.get("local_path"):
+                self._handle_backup(db, chat_id, message_id, admin, "bk")
+                return
+            tz = self._admin_tz_name(db)
+            saved = (sn.parse_admin_time(cst.get("created_at"), tz)
+                     if cst.get("created_at") else "old users-only backup")
+            c = cst.get("counts") or {}
+            text = ("<b>📦 BACKUP FOUND</b>\n"
+                    f"🕒 Saved: {esc(saved)}\n"
+                    f"🔐 {int(c.get('ssh', 0))} SSH | ⚡ {int(c.get('xray', 0))} Xray | "
+                    f"🤖 {int(c.get('users', 0))} users\n\n"
+                    "Restore this backup onto this server, or start fresh?")
+            self._show(chat_id, message_id, text,
+                       markup=inline([[_btn("♻️ Restore", "bf:go"), _btn("❌ Start Fresh", "bf:fresh")]]))
+            return
+        if data == "bf:fresh":
+            bstate = self._backup_state(db)
+            bstate["digest"] = sn.digest(db)
+            bstate["fresh"] = sn._now()
+            self._backup_state_save(db, bstate)
+            self._save_state(db, chat_id, None)
+            self._show(chat_id, message_id,
+                       "<b>🌱 START FRESH</b>\n\nThe found backup was not used and was not changed 🙏",
                        markup=inline([[_btn("🛡️ Admin Panel", "ap"), _btn("🏠 Main Menu", "m:main")]]))
             return
+        if data == "bf:yes":
+            cst = self._load_state(db, chat_id) or {}
+            if cst.get("flow") != "backup_found" or not cst.get("local_path"):
+                self._handle_backup(db, chat_id, message_id, admin, "bk")
+                return
+            kind = cst.get("kind") or "snapshot"
+            path = cst.get("local_path")
+            filename = (cst.get("doc") or {}).get("file_name") or "pinned-backup"
+            saved_at = cst.get("created_at") or ""
+            self._save_state(db, chat_id, None)
+            self._perform_restore(db, chat_id, message_id, admin, kind, path, filename, saved_at)
+            return
+        self._handle_backup(db, chat_id, message_id, admin, "bk")
+
+    def _handle_backup_time_text(self, db, chat_id, message_id, user, text):
+        from . import bot_store as bs
+        m = re.match(r"^(\d{1,2}):(\d{2})$", text.strip())
+        if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+            self._show(chat_id, message_id,
+                       "<b>🕒 DAILY BACKUP TIME</b>\n\n"
+                       "Please type a time like 03:00 (24-hour form, HH:MM).",
+                       markup=inline([[_btn("⬅️ Back", "bu:set")]]))
+            return
+        val = f"{int(m.group(1)):02d}:{m.group(2)}"
+        bs.set_setting(db, "backup_daily_at", val)
+        bs.log_activity(db, f"tg:{user['tg_id']}", "bot.backup_time", val)
+        self._save_state(db, chat_id, None)
+        self._show_backup_settings(db, chat_id, message_id)
+
+    def _handle_backup_days_text(self, db, chat_id, message_id, user, st, text):
+        if not re.match(r"^\d{1,3}$", text.strip()):
+            self._show(chat_id, message_id,
+                       "<b>✏️ OTHER NUMBER</b>\n\nType how many days to add (a number from 0 to 90).",
+                       markup=inline([[_btn("⬅️ Back", "bk")]]))
+            return
+        days = int(text.strip())
+        if days > 90:
+            self._show(chat_id, message_id,
+                       "<b>✏️ OTHER NUMBER</b>\n\nThat is too many days. Type a number from 0 to 90.",
+                       markup=inline([[_btn("⬅️ Back", "bk")]]))
+            return
+        self._finish_backup_days(db, chat_id, message_id, st, days)
 
     def _handle_maintenance(self, db, chat_id, message_id, admin):
         from . import bot_store as bs
@@ -8971,6 +9584,10 @@ class Bot:
     # -- polling loop ---------------------------------------------------------
     def run(self, poll_timeout=30):
         setup_bot_api(self.api)
+        try:
+            self.startup_backup_check()
+        except Exception as exc:
+            print(f"telegram startup backup check error: {exc!r}", file=sys.stderr, flush=True)
         offset = None
         last_reminder = 0
         while True:
@@ -8990,6 +9607,10 @@ class Bot:
                     self._tick_service_alerts()
                 except Exception as exc:
                     print(f"telegram reminder error: {exc!r}", file=sys.stderr, flush=True)
+                try:
+                    self._tick_auto_backup()
+                except Exception as exc:
+                    print(f"telegram backup tick error: {exc!r}", file=sys.stderr, flush=True)
             for update in updates:
                 self.handle(update)
                 uid = update.get("update_id")

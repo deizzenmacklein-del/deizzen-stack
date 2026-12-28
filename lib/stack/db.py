@@ -354,6 +354,58 @@ def _m011(conn):
     """)
 
 
+@_migration(14, "Auto backup, alerts, sales, torrents, referrals, notices")
+def _m014(conn):
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS bot_referrals (
+            referred_tg INTEGER PRIMARY KEY,
+            referrer_tg INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'invited',
+            created_at TEXT NOT NULL,
+            rewarded_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_referrals_referrer ON bot_referrals(referrer_tg);
+        CREATE TABLE IF NOT EXISTS bot_torrent_attempts (
+            account_id INTEGER PRIMARY KEY,
+            username TEXT NOT NULL,
+            protocol TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_at TEXT,
+            warned_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS bot_torrent_daily (
+            day TEXT NOT NULL,
+            account_id INTEGER NOT NULL,
+            count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (day, account_id)
+        );
+        CREATE TABLE IF NOT EXISTS bot_alert_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT '',
+            label TEXT NOT NULL DEFAULT '',
+            event TEXT NOT NULL DEFAULT '',
+            detail TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS bot_maintenance_notices (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            audience TEXT NOT NULL DEFAULT 'all',
+            start_at TEXT NOT NULL,
+            duration_min INTEGER NOT NULL DEFAULT 30,
+            message TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'scheduled',
+            created_at TEXT NOT NULL,
+            sent INTEGER NOT NULL DEFAULT 0,
+            failed INTEGER NOT NULL DEFAULT 0,
+            sent_at TEXT,
+            back_sent INTEGER NOT NULL DEFAULT 0
+        );
+    """)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(bot_users)")}
+    if cols and "referred_by" not in cols:
+        conn.execute("ALTER TABLE bot_users ADD COLUMN referred_by INTEGER NOT NULL DEFAULT 0")
+
+
 @_migration(13, "Telegram bot paid subscription flow")
 def _m013(conn):
     conn.executescript("""

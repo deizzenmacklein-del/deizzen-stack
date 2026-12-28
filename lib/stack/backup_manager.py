@@ -48,6 +48,15 @@ def _source_candidates():
     if es.exists() and es.is_dir():
         for f in es.rglob("*"):
             if f.is_file():
+                # Never include the bot token (or any secret env file).
+                if f.name in ("bot.env", ".bot.env") or f.name.endswith(".env"):
+                    continue
+                try:
+                    head = f.read_bytes()[:4096]
+                    if b"BOT_TOKEN" in head:
+                        continue
+                except OSError:
+                    continue
                 candidates.append((str(f).lstrip("/"), f, "config"))
     for p in ["/etc/nginx/sites-available/deizzen-stack.conf",
               "/etc/nginx/sites-available/deizzen-xray.conf",

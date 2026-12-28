@@ -64,7 +64,13 @@ def test_db_migrations():
     from stack.db import DB
     db = DB()
     versions = {r[0] for r in db.conn.execute("SELECT version FROM schema_migrations")}
-    assert {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}.issubset(versions), f"missing: {versions}"
+    assert {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}.issubset(versions), f"missing: {versions}"
+    for _t in ("bot_referrals", "bot_torrent_attempts", "bot_torrent_daily",
+               "bot_alert_history", "bot_maintenance_notices"):
+        assert db.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (_t,)).fetchone(), _t
+    _ucols = {r[1] for r in db.conn.execute("PRAGMA table_info(bot_users)")}
+    assert "referred_by" in _ucols, _ucols
     assert db.conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ssh_socket_samples'").fetchone()
     assert db.conn.execute(
@@ -74,7 +80,7 @@ def test_db_migrations():
     db.close()
     db = DB()
     count = db.conn.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
-    assert count == 13, f"expected 13 migrations, got {count}"
+    assert count == 14, f"expected 14 migrations, got {count}"
     db.close()
 
 def test_config_validation():
@@ -9222,6 +9228,9 @@ def main():
         sys.path.insert(0, str(Path(__file__).resolve().parent))
     import paid_flow_tests
     for _name, _fn in paid_flow_tests.register(sys.modules[__name__]):
+        run(_name, _fn)
+    import admin_features_tests
+    for _name, _fn in admin_features_tests.register(sys.modules[__name__]):
         run(_name, _fn)
     print()
     print(f"Result: {PASS} passed, {FAIL} failed")

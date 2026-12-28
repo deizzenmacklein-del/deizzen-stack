@@ -17,7 +17,7 @@ jobs:
           python-version: '3.12'
 
       - name: Compile all Python modules
-        run: python3 -m py_compile lib/stack/*.py bin/menu tests/test_suite.py tests/paid_flow_tests.py
+        run: python3 -m py_compile lib/stack/*.py bin/menu tests/test_suite.py tests/paid_flow_tests.py tests/admin_features_tests.py
 
       - name: Syntax-check shell scripts
         run: bash -n install.sh tests/smoke.sh
