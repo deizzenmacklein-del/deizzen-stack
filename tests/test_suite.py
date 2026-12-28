@@ -8798,7 +8798,8 @@ def test_ookla_cli_pinned_install_and_os_support():
     # Installer/updater wiring: pinned CLI install, speed-web unit, /speed/ location.
     inst_src = (REPO / "lib" / "stack" / "installer.py").read_text()
     assert "install_ookla_cli_pinned" in inst_src
-    assert 'apt_install(["nginx", "certbot", "curl", "ufw", "openssl", "python3-pil"])' in inst_src
+    assert 'apt_install(["nginx", "certbot", "curl", "ufw", "openssl", "python3-pil",' in inst_src
+    assert '"iproute2", "iptables"' in inst_src
     up_src = (REPO / "lib" / "stack" / "updater.py").read_text()
     assert "install_official" in up_src and "ensure_nginx_speed_location" in up_src
     assert "deizzen-speed-web.service" in up_src

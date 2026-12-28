@@ -1269,7 +1269,8 @@ def main():
     if args.skip_packages:
         warn("skipped")
     else:
-        apt_install(["nginx", "certbot", "curl", "ufw", "openssl", "python3-pil"])
+        apt_install(["nginx", "certbot", "curl", "ufw", "openssl", "python3-pil",
+                 "iproute2", "iptables"])
         # Official Ookla CLI only (pinned); the unofficial speedtest-cli is
         # never installed and is removed when found on older installs.
         install_ookla_cli_pinned()

@@ -70,7 +70,7 @@ Usage:
   menu more             print dashboard with MORE ACTIONS
   menu run <key>        run one action (e.g. menu run diagnostics)
   menu ssh <subcmd>     SSH account management
-                        (create/list/info/renew/delete/expire)
+                        (create/list/info/renew/delete/expire/limits/speed)
   menu selftest         verify VLESS/VMess/Trojan tunnels and SSH-HTTP relay
                         (--domain D --protocol vless|vmess|trojan|all --insecure --json)
   menu banner           show/edit the SSH Server message
