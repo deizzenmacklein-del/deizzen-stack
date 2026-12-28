@@ -103,7 +103,7 @@ ADMIN_CALLBACK_PREFIXES = (
     "rq", "rs", "rc", "rn", "us:", "ud:", "ua:", "pl", "aa:", "ad:",
     "af:", "sv", "so", "sw", "aj:", "bc", "ba:", "bd:", "alrt", "lg:",
     "bk", "bu:", "br:", "bf:", "mt", "aq:", "rr:", "tp:", "sp:", "sb:", "pr:",
-    "vx", "sa", "sl", "tb", "rf",
+    "vx", "sa", "sl", "tb", "rf", "mnt",
 )
 ADMIN_CALLBACKS = ("ap", "soon:admin")
 OWNER_FLOWS = (
@@ -113,7 +113,7 @@ OWNER_FLOWS = (
     "admin_request_decline", "admin_add", "admin_account_speed",
     "paid_reply", "backup_time", "backup_days", "backup_days_pending",
     "backup_found", "vps_date", "alert_disk", "sales_search", "sales_msg",
-    "ref_days",
+    "ref_days", "maint_custom", "maint_time", "maint_notice",
 )
 
 
@@ -2152,7 +2152,8 @@ def admin_panel_markup(pending_count, renewal_count=0, topup_count=0, paid_count
         [_btn("💰 Sales", "sl"), _btn("🖥️ VPS Expiry", "vx")],
         [_btn("🛡️ Torrent", "tb"), _btn("🎁 Referrals", "rf")],
         [_btn("📜 Activity Log", "lg:0"), _btn("💾 Backup", "bk")],
-        [_btn("⏸️ Maintenance", "mt"), _btn("🏠 Main Menu", "m:main")],
+        [_btn("⏸️ Maintenance", "mt"), _btn("📢 Notice", "mnt")],
+        [_btn("🏠 Main Menu", "m:main")],
     ])
 
 
@@ -2528,6 +2529,12 @@ class Bot:
             if flow == "ref_days" and is_owner:
                 self._handle_ref_days_text(db, chat_id, message_id, user, text)
                 return
+            if flow == "maint_custom" and is_owner:
+                self._handle_maint_custom_text(db, chat_id, message_id, user, text)
+                return
+            if flow == "maint_time" and is_owner:
+                self._handle_maint_time_text(db, chat_id, message_id, user, st, text)
+                return
             if flow == "alert_disk" and is_owner:
                 self._handle_alert_disk_text(db, chat_id, message_id, user, text)
                 return
@@ -2716,7 +2723,8 @@ class Bot:
                          "admin_add", "admin_account_speed", "pay_msg",
                          "pay_review", "paid_reply", "backup_time", "backup_days",
                          "backup_days_pending", "backup_found", "vps_date",
-                         "alert_disk", "sales_search", "sales_msg", "ref_days"):
+                         "alert_disk", "sales_search", "sales_msg", "ref_days",
+                         "maint_custom", "maint_time", "maint_notice"):
                 _keep = ((_flow in ("renew", "topup") and data.startswith(("ren", "top")))
                          or (_flow == "timezone" and data.startswith("tz"))
                          or (_flow == "admin_add" and data.startswith("aa:add"))
@@ -2728,6 +2736,8 @@ class Bot:
                          or (_flow == "alert_disk" and data.startswith("sa"))
                          or (_flow in ("sales_search", "sales_msg") and data.startswith("sl"))
                          or (_flow == "ref_days" and data.startswith("rf"))
+                         or (_flow in ("maint_custom", "maint_time", "maint_notice")
+                             and data.startswith("mnt"))
                          or (_flow in ("pay_msg", "pay_review")
                              and data.startswith(("py:", "ct:")))
                          or (_flow in ("admin_change_amount", "admin_request_reply",
@@ -2891,6 +2901,8 @@ class Bot:
                 self._handle_backup(db, chat_id, message_id, user, data)
             elif data == "mt":
                 self._handle_maintenance(db, chat_id, message_id, user)
+            elif data == "mnt" or data.startswith("mnt:"):
+                self._handle_notice_callback(db, chat_id, message_id, user, data)
             elif data.startswith("soon"):
                 back = "ap" if data == "soon:admin" else "m:main"
                 self._show(chat_id, message_id,
@@ -10576,7 +10588,364 @@ class Bot:
                     "Existing connections keep working 🌍")
             btn = _btn("▶️ Turn Maintenance Off", "mt")
         self._show(chat_id, message_id, text,
-                   markup=inline([[btn], [_btn("⬅️ Back", "ap"), _btn("🏠 Main Menu", "m:main")]]))
+                   markup=inline([[btn, _btn("📢 Maintenance Notice", "mnt")],
+                                  [_btn("⬅️ Back", "ap"), _btn("🏠 Main Menu", "m:main")]]))
+
+    # -- maintenance notice (feature 7) ---------------------------------------
+    def _notice_home(self, db, chat_id, message_id, note=""):
+        from . import maintenance_notice as mn
+        lines = ["<b>📢 MAINTENANCE NOTICE</b>", ""]
+        if note:
+            lines += [note, ""]
+        lines.append("Pick how long the maintenance will take.")
+        sched = mn.scheduled_notices(db)
+        if sched:
+            r = sched[0]
+            lines += ["", f"⏳ Scheduled: {mn.format_when(r['start_at'], self._admin_tz_name(db))} "
+                          f"({mn.duration_label(r['duration_min'])})"]
+        rows = [
+            [_btn("⏱️ 30 Minutes", "mnt:d:30"), _btn("🕐 1 Hour", "mnt:d:60")],
+            [_btn("✏️ Custom", "mnt:custom"), _btn("⬅️ Back", "ap")],
+        ]
+        extra = []
+        if sched:
+            extra.append(_btn("❌ Cancel Scheduled", f"mnt:cancel:{sched[0]['id']}"))
+        pending_back = mn.latest_sent_without_back(db)
+        if pending_back:
+            extra.append(_btn("✅ We're Back Online", f"mnt:bo:{pending_back['id']}"))
+        if extra:
+            rows.append(extra)
+        self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
+
+    def _notice_audience_screen(self, db, chat_id, message_id, duration, note=""):
+        from . import maintenance_notice as mn
+        lines = ["<b>📢 MAINTENANCE NOTICE</b>", ""]
+        if note:
+            lines += [note, ""]
+        lines += [f"⏱️ Duration: {mn.duration_label(duration)}", "",
+                  "Who should get this notice?"]
+        markup = inline([
+            [_btn("👥 Everyone", "mnt:a:all"), _btn("🟢 Active Only", "mnt:a:active")],
+            [_btn("⬅️ Back", "mnt")],
+        ])
+        self._show(chat_id, message_id, "\n".join(lines), markup=markup)
+
+    def _notice_when_screen(self, db, chat_id, message_id, duration, audience, note=""):
+        from . import maintenance_notice as mn
+        count = len(self._broadcast_recipients(db, audience))
+        lines = ["<b>📢 MAINTENANCE NOTICE</b>", ""]
+        if note:
+            lines += [note, ""]
+        lines += [f"⏱️ Duration: {mn.duration_label(duration)}",
+                  f"👥 Audience: {mn.audience_label(audience)} ({count} users)", "",
+                  "When should it start?"]
+        markup = inline([
+            [_btn("▶️ Now", "mnt:w:now"), _btn("🕘 Schedule", "mnt:w:sched")],
+            [_btn("⬅️ Back", "mnt:aud")],
+        ])
+        self._show(chat_id, message_id, "\n".join(lines), markup=markup)
+
+    def _notice_preview(self, db, chat_id, message_id, notice, admin):
+        from . import maintenance_notice as mn
+        count = len(self._broadcast_recipients(db, notice["audience"]))
+        tz_name = self._admin_tz_name(db)
+        now_iso = mn._now()
+        if notice["status"] == "pending" and str(notice["start_at"]) > now_iso:
+            when = mn.format_when(notice["start_at"], tz_name)
+        else:
+            when = "Now"
+        lines = ["<b>📢 PREVIEW</b>", "", esc(notice["message"]), "",
+                 f"👥 Audience: {mn.audience_label(notice['audience'])} ({count} users)",
+                 f"🕒 Starts: {when}"]
+        markup = inline([
+            [_btn(f"✅ Send to {count} Users", f"mnt:send:{notice['id']}"),
+             _btn("❌ Cancel", f"mnt:cancel:{notice['id']}")],
+        ])
+        self._show(chat_id, message_id, "\n".join(lines), markup=markup)
+
+    def _notice_report_lines(self, db, row, title="📬 DELIVERY REPORT"):
+        from . import maintenance_notice as mn
+        n = mn.get_notice(db, row["id"]) or row
+        return [f"<b>{title}</b>", "",
+                f"✅ Sent: {int(n.get('sent') or 0)}",
+                f"❌ Failed: {int(n.get('failed') or 0)}",
+                f"👥 Audience: {mn.audience_label(n['audience'])}",
+                f"⏱️ Duration: {mn.duration_label(n['duration_min'])}"]
+
+    def _notice_report_markup(self, row):
+        if int(row.get("back_sent") or 0) == 0:
+            return inline([
+                [_btn("✅ We're Back Online", f"mnt:bo:{row['id']}"), _btn("⬅️ Back", "mnt")],
+                [_btn("🏠 Main Menu", "m:main")],
+            ])
+        return inline([[_btn("⬅️ Back", "mnt"), _btn("🏠 Main Menu", "m:main")]])
+
+    def _deliver_notice(self, db, notice_id, kind="notice", text=None):
+        from . import maintenance_notice as mn
+        row = mn.get_notice(db, notice_id)
+        if not row:
+            return None
+        recips = [int(u["tg_id"]) for u in self._broadcast_recipients(db, row["audience"])]
+        return mn.deliver(db, notice_id, lambda tg, txt: self._send(tg, txt),
+                          recips, sleep_fn=mn.sleep_default, kind=kind, text=text)
+
+    def _notice_scheduled_text(self, db, row, note=""):
+        from . import maintenance_notice as mn
+        count = len(self._broadcast_recipients(db, row["audience"]))
+        lines = ["<b>✅ NOTICE SCHEDULED</b>", ""]
+        if note:
+            lines += [note, ""]
+        lines += [f"🕒 Starts: {mn.format_when(row['start_at'], self._admin_tz_name(db))}",
+                  f"⏱️ Duration: {mn.duration_label(row['duration_min'])}",
+                  f"👥 Audience: {mn.audience_label(row['audience'])} ({count} users)"]
+        markup = inline([
+            [_btn("❌ Cancel Notice", f"mnt:cancel:{row['id']}"), _btn("⬅️ Back", "mnt")],
+            [_btn("🏠 Main Menu", "m:main")],
+        ])
+        return "\n".join(lines), markup
+
+    def _handle_notice_callback(self, db, chat_id, message_id, admin, data):
+        from . import maintenance_notice as mn
+        from . import bot_store as bs
+        parts = data.split(":")
+        cmd = parts[1] if len(parts) > 1 else ""
+        st = self._load_state(db, chat_id) or {}
+        if data == "mnt":
+            self._save_state(db, chat_id, None)
+            self._notice_home(db, chat_id, message_id)
+            return
+        if cmd == "d" and len(parts) >= 3:
+            try:
+                minutes = int(parts[2])
+            except ValueError:
+                minutes = 0
+            if minutes < mn.MIN_MINUTES or minutes > mn.MAX_MINUTES:
+                self._notice_home(db, chat_id, message_id,
+                                  note="⚠️ Pick a duration from 1 to 720 minutes.")
+                return
+            self._save_state(db, chat_id, {"flow": "maint_notice", "duration": minutes})
+            self._notice_audience_screen(db, chat_id, message_id, minutes)
+            return
+        if cmd == "custom":
+            self._save_state(db, chat_id, {"flow": "maint_custom"})
+            self._show(chat_id, message_id,
+                       "<b>✏️ CUSTOM DURATION</b>\n\n"
+                       "Send the maintenance minutes (1–720). Example: 45",
+                       markup=inline([[_btn("⬅️ Back", "mnt")]]))
+            return
+        if cmd == "aud":
+            duration = int(st.get("duration") or 30)
+            self._save_state(db, chat_id, {"flow": "maint_notice", "duration": duration})
+            self._notice_audience_screen(db, chat_id, message_id, duration)
+            return
+        if cmd == "a" and len(parts) >= 3 and parts[2] in ("all", "active"):
+            duration = int(st.get("duration") or 30)
+            audience = parts[2]
+            self._save_state(db, chat_id, {"flow": "maint_notice", "duration": duration,
+                                           "audience": audience})
+            self._notice_when_screen(db, chat_id, message_id, duration, audience)
+            return
+        if cmd == "when":
+            duration = int(st.get("duration") or 30)
+            audience = st.get("audience") or "all"
+            self._save_state(db, chat_id, {"flow": "maint_notice", "duration": duration,
+                                           "audience": audience})
+            self._notice_when_screen(db, chat_id, message_id, duration, audience)
+            return
+        if cmd == "w" and len(parts) >= 3:
+            duration = int(st.get("duration") or 30)
+            audience = st.get("audience") or "all"
+            if parts[2] == "now":
+                nid = mn.create_notice(db, audience, mn._now(), duration,
+                                       mn.notice_text(duration))
+                self._save_state(db, chat_id, None)
+                self._notice_preview(db, chat_id, message_id, mn.get_notice(db, nid), admin)
+                return
+            if parts[2] == "sched":
+                self._save_state(db, chat_id, {"flow": "maint_time", "duration": duration,
+                                               "audience": audience})
+                self._show(chat_id, message_id,
+                           "<b>🕘 SCHEDULE MAINTENANCE</b>\n\n"
+                           "Send the start time as HH:MM (24-hour). Example: 22:00",
+                           markup=inline([[_btn("⬅️ Back", "mnt:when")]]))
+                return
+            self._save_state(db, chat_id, None)
+            self._notice_home(db, chat_id, message_id)
+            return
+        if cmd == "send" and len(parts) >= 3:
+            try:
+                nid = int(parts[2])
+            except ValueError:
+                nid = 0
+            row = mn.get_notice(db, nid)
+            if not row:
+                self._notice_home(db, chat_id, message_id,
+                                  note="⚠️ This notice no longer exists.")
+                return
+            now_iso = mn._now()
+            if row["status"] == "pending":
+                if str(row["start_at"]) > now_iso:
+                    if mn.claim(db, nid, "pending", "scheduled"):
+                        bs.log_activity(db, f"tg:{admin['tg_id']}",
+                                        "bot.notice_schedule", str(nid))
+                        row = mn.get_notice(db, nid)
+                        txt, markup = self._notice_scheduled_text(db, row)
+                        self._show(chat_id, message_id, txt, markup=markup)
+                        return
+                elif mn.claim(db, nid, "pending", "sending"):
+                    self._deliver_notice(db, nid)
+                row = mn.get_notice(db, nid) or row
+            elif row["status"] == "scheduled":
+                if str(row["start_at"]) <= now_iso and mn.claim(db, nid, "scheduled", "sending"):
+                    self._deliver_notice(db, nid)
+                row = mn.get_notice(db, nid) or row
+                if row["status"] == "scheduled":
+                    txt, markup = self._notice_scheduled_text(
+                        db, row, note="⏳ It is already scheduled.")
+                    self._show(chat_id, message_id, txt, markup=markup)
+                    return
+            elif row["status"] == "sending":
+                self._deliver_notice(db, nid)
+                row = mn.get_notice(db, nid) or row
+            if row["status"] == "sent":
+                bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.notice_send", str(nid),
+                                f"sent={int(row.get('sent') or 0)} "
+                                f"failed={int(row.get('failed') or 0)}")
+                self._show(chat_id, message_id, "\n".join(self._notice_report_lines(db, row)),
+                           markup=self._notice_report_markup(row))
+                return
+            if row["status"] == "cancelled":
+                self._notice_home(db, chat_id, message_id, note="❌ This notice was cancelled.")
+                return
+            if row["status"] == "pending":
+                self._notice_preview(db, chat_id, message_id, row, admin)
+                return
+            self._notice_home(db, chat_id, message_id)
+            return
+        if cmd == "cancel" and len(parts) >= 3:
+            try:
+                nid = int(parts[2])
+            except ValueError:
+                nid = 0
+            if mn.cancel_notice(db, nid):
+                bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.notice_cancel", str(nid))
+                self._save_state(db, chat_id, None)
+                self._notice_home(db, chat_id, message_id, note="❌ Notice cancelled.")
+            else:
+                self._notice_home(db, chat_id, message_id,
+                                  note="⚠️ This notice can no longer be cancelled.")
+            return
+        if cmd == "bo" and len(parts) >= 3:
+            try:
+                nid = int(parts[2])
+            except ValueError:
+                nid = 0
+            row = mn.get_notice(db, nid)
+            if not row or row["status"] != "sent":
+                self._notice_home(db, chat_id, message_id, note="⚠️ No sent notice found.")
+                return
+            if len(parts) >= 4 and parts[3] == "yes":
+                if mn.back_already_sent(db, nid) or (
+                        not mn.claim_back(db, nid)
+                        and int((mn.get_notice(db, nid) or {}).get("back_sent") or 0) != 1):
+                    self._notice_home(db, chat_id, message_id,
+                                      note="✅ The back online message was already sent.")
+                    return
+                res = self._deliver_notice(db, nid, kind="back", text=mn.BACK_TEXT) or {}
+                bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.notice_back_online", str(nid),
+                                f"sent={res.get('sent', 0)} failed={res.get('failed', 0)}")
+                self._show(chat_id, message_id,
+                           "<b>📬 BACK ONLINE REPORT</b>\n\n"
+                           f"✅ Sent: {int(res.get('sent') or 0)}\n"
+                           f"❌ Failed: {int(res.get('failed') or 0)}",
+                           markup=inline([[_btn("⬅️ Back", "mnt"), _btn("🏠 Main Menu", "m:main")]]))
+                return
+            count = len(self._broadcast_recipients(db, row["audience"]))
+            self._show(chat_id, message_id,
+                       "<b>✅ WE'RE BACK ONLINE</b>\n\n"
+                       f"{esc(mn.BACK_TEXT)}\n\n"
+                       f"👥 Send to {count} users?",
+                       markup=inline([
+                           [_btn("✅ Send Now", f"mnt:bo:{nid}:yes"), _btn("❌ Cancel", "mnt")],
+                       ]))
+            return
+        self._save_state(db, chat_id, None)
+        self._notice_home(db, chat_id, message_id)
+
+    def _handle_maint_custom_text(self, db, chat_id, message_id, user, text):
+        from . import maintenance_notice as mn
+        if not self._is_owner(user["tg_id"]):
+            self._save_state(db, chat_id, None)
+            self._route_home(db, chat_id, message_id, user, False)
+            return
+        try:
+            minutes = int(str(text).strip())
+        except (TypeError, ValueError):
+            minutes = 0
+        if minutes < mn.MIN_MINUTES or minutes > mn.MAX_MINUTES:
+            self._show(chat_id, message_id,
+                       "<b>✏️ CUSTOM DURATION</b>\n\n"
+                       "⚠️ Send a whole number from 1 to 720. Example: 45",
+                       markup=inline([[_btn("⬅️ Back", "mnt")]]))
+            return
+        self._save_state(db, chat_id, {"flow": "maint_notice", "duration": minutes})
+        self._notice_audience_screen(db, chat_id, message_id, minutes)
+
+    def _handle_maint_time_text(self, db, chat_id, message_id, user, st, text):
+        from . import maintenance_notice as mn
+        if not self._is_owner(user["tg_id"]):
+            self._save_state(db, chat_id, None)
+            self._route_home(db, chat_id, message_id, user, False)
+            return
+        duration = int(st.get("duration") or 30)
+        audience = st.get("audience") or "all"
+        raw = str(text).strip()
+        m = re.match(r"^(\d{1,2}):(\d{2})$", raw)
+        hhmm = ""
+        if m and int(m.group(1)) <= 23 and int(m.group(2)) <= 59:
+            hhmm = f"{int(m.group(1)):02d}:{m.group(2)}"
+        if not hhmm:
+            self._show(chat_id, message_id,
+                       "<b>🕘 SCHEDULE MAINTENANCE</b>\n\n"
+                       "⚠️ Send the time as HH:MM (24-hour). Example: 22:00",
+                       markup=inline([[_btn("⬅️ Back", "mnt:when")]]))
+            return
+        start_at, label = mn.next_start(datetime.now(timezone.utc), hhmm,
+                                        self._admin_tz_name(db))
+        msg = mn.notice_text(duration, start_hhmm=label)
+        nid = mn.create_notice(db, audience, start_at, duration, msg)
+        self._save_state(db, chat_id, None)
+        self._notice_preview(db, chat_id, message_id, mn.get_notice(db, nid), user)
+
+    def _tick_maintenance_notices(self, now=None):
+        from . import maintenance_notice as mn
+        db = self._db()
+        reports = []
+        try:
+            due_ids = [r["id"] for r in mn.due_notices(db, now=now)]
+            todo = []
+            for nid in due_ids:
+                if mn.claim(db, nid, "scheduled", "sending"):
+                    todo.append(nid)
+            for r in mn.interrupted_sends(db):
+                if r["id"] not in due_ids and r["id"] not in todo:
+                    todo.append(r["id"])
+            for nid in todo:
+                rep = self._deliver_notice(db, nid)
+                if rep:
+                    reports.append(rep)
+                    if rep.get("processed"):
+                        nrow = mn.get_notice(db, nid)
+                        self._notify_admin(
+                            "\n".join(self._notice_report_lines(
+                                db, nrow, title="⏰ SCHEDULED NOTICE SENT")),
+                            markup=inline([[_btn("📢 Maintenance Notice", "mnt"),
+                                            _btn("🏠 Main Menu", "m:main")]]))
+        except Exception as exc:
+            print(f"telegram notice tick error: {exc!r}", file=sys.stderr, flush=True)
+        finally:
+            db.close()
+        return reports
 
     # -- polling loop ---------------------------------------------------------
     def run(self, poll_timeout=30):
@@ -10605,6 +10974,7 @@ class Bot:
                     self._tick_service_alerts()
                     self._tick_vps_expiry()
                     self._tick_torrent()
+                    self._tick_maintenance_notices()
                 except Exception as exc:
                     print(f"telegram reminder error: {exc!r}", file=sys.stderr, flush=True)
                 try:

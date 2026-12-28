@@ -39,6 +39,8 @@ def register(suite_module):
          test_torrent_blocking_xray_ssh_suspend_warn_clear),
         ("referrals_capture_first_payment_reward_admin",
          test_referrals_capture_first_payment_reward_admin),
+        ("maintenance_notice_send_schedule_cancel_backonline",
+         test_maintenance_notice_send_schedule_cancel_backonline),
     ]
 
 
@@ -1860,3 +1862,404 @@ def test_referrals_capture_first_payment_reward_admin():
     _purge_accounts(["refalice"])
     T._bot_clean_slate()
     _clear_referral_state()
+
+
+# ------------------------------------------------------------------ feature 7
+
+def _clear_notice_state():
+    from stack.db import DB
+    from stack import maintenance_notice as mn
+    db = DB()
+    try:
+        mn.ensure_tables(db)
+        db.conn.execute("DELETE FROM bot_maintenance_deliveries")
+        db.conn.execute("DELETE FROM bot_maintenance_notices")
+        db.conn.commit()
+    finally:
+        db.close()
+
+
+def _user_texts(api, tg, needle):
+    return [t for c, t, _m in api.sent if str(c) == str(tg) and needle in t]
+
+
+def test_maintenance_notice_send_schedule_cancel_backonline():
+    from stack.db import DB
+    from stack import maintenance_notice as mn
+    T = TS
+    T._bot_clean_slate()
+    _clear_notice_state()
+    api = T._FakeTelegram()
+    bot = T._make_bot(api)
+    T._approve_user(8401, "Ann", "ann")
+    T._approve_user(8402, "Ben", "ben")
+    T._approve_user(8403, "Cid", "cid")
+    # Cid is pending, so "Active Only" has 2 users and "Everyone" has 3.
+    db = DB()
+    try:
+        from stack import bot_store as bs
+        bs.set_user_status(db, 8403, "pending")
+    finally:
+        db.close()
+
+    # Admin-only: normal users cannot see or trigger any notice action.
+    for cb in ("mnt", "mnt:d:30", "mnt:w:now", "mnt:send:1", "mnt:cancel:1",
+               "mnt:bo:1", "mnt:bo:1:yes"):
+        api2 = T._FakeTelegram()
+        bot2 = T._make_bot(api2)
+        bot2.handle(T._bot_cb(8401, cb, first_name="Ann"))
+        assert "DEIZZEN only" in api2.last_text(), (cb, api2.last_text())
+
+    # Existing maintenance on/off screen stays and links to the notice screen.
+    bot.handle(T._bot_cb(42, "mt", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "Maintenance is ON" in txt, txt
+    cbs = _cb_list(api.markups()[-1])
+    assert "mt" in cbs and "mnt" in cbs and "ap" in cbs, cbs
+    T._assert_button_rules(api.markups()[-1], "maintenance screen")
+    bot.handle(T._bot_cb(42, "mt", first_name="Deizzen"))
+    assert "Maintenance is OFF" in api.last_text(), api.last_text()
+    db = DB()
+    try:
+        from stack import bot_store as bs
+        assert not bs.maintenance_on(db)
+    finally:
+        db.close()
+    # Admin panel has the Notice button.
+    bot.handle(T._bot_cb(42, "ap", first_name="Deizzen"))
+    assert "mnt" in _cb_list(api.markups()[-1]), _cb_list(api.markups()[-1])
+    T._assert_button_rules(api.markups()[-1], "admin panel with notice")
+
+    # Notice home: durations, custom, back.
+    bot.handle(T._bot_cb(42, "mnt", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "📢 MAINTENANCE NOTICE" in txt and "Pick how long" in txt, txt
+    cbs = _cb_list(api.markups()[-1])
+    for want in ("mnt:d:30", "mnt:d:60", "mnt:custom", "ap"):
+        assert want in cbs, (want, cbs)
+    T._assert_button_rules(api.markups()[-1], "notice home")
+    # 30 Minutes -> audience screen.
+    bot.handle(T._bot_cb(42, "mnt:d:30", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "⏱️ Duration: 30 minutes" in txt and "Who should get this notice?" in txt, txt
+    cbs = _cb_list(api.markups()[-1])
+    assert "mnt:a:all" in cbs and "mnt:a:active" in cbs and "mnt" in cbs, cbs
+    T._assert_button_rules(api.markups()[-1], "notice audience")
+    # Back returns home; Custom validates typed minutes.
+    bot.handle(T._bot_cb(42, "mnt", first_name="Deizzen"))
+    assert "📢 MAINTENANCE NOTICE" in api.last_text()
+    bot.handle(T._bot_cb(42, "mnt:custom", first_name="Deizzen"))
+    assert "CUSTOM DURATION" in api.last_text(), api.last_text()
+    T._assert_button_rules(api.markups()[-1], "custom duration prompt")
+    for bad in ("0", "abc", "721"):
+        bot.handle(T._bot_update(42, bad, first_name="Deizzen"))
+        assert "Send a whole number from 1 to 720" in api.last_text(), (bad, api.last_text())
+    bot.handle(T._bot_update(42, "45", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "⏱️ Duration: 45 minutes" in txt and "Who should get this notice?" in txt, txt
+    # Everyone -> when screen; Back returns to audience keeping duration.
+    bot.handle(T._bot_cb(42, "mnt:a:all", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "⏱️ Duration: 45 minutes" in txt and "👥 Audience: Everyone (3 users)" in txt, txt
+    assert "When should it start?" in txt, txt
+    cbs = _cb_list(api.markups()[-1])
+    assert "mnt:w:now" in cbs and "mnt:w:sched" in cbs and "mnt:aud" in cbs, cbs
+    T._assert_button_rules(api.markups()[-1], "notice when screen")
+    bot.handle(T._bot_cb(42, "mnt:aud", first_name="Deizzen"))
+    assert "Who should get this notice?" in api.last_text() and "45 minutes" in api.last_text()
+    bot.handle(T._bot_cb(42, "mnt:a:active", first_name="Deizzen"))
+    assert "👥 Audience: Active Only (2 users)" in api.last_text(), api.last_text()
+
+    # Preview for NOW, then Cancel: nothing is sent and the row is cancelled.
+    bot.handle(T._bot_cb(42, "mnt:w:now", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "📢 PREVIEW" in txt and "🛠️ Maintenance starts now," in txt, txt
+    assert "for about 45 minutes. Your connection" in txt and "may drop. Thank you for your patience 🙏" in txt, txt
+    assert "👥 Audience: Active Only (2 users)" in txt and "🕒 Starts: Now" in txt, txt
+    btn_pairs = [(b["text"], b.get("callback_data")) for row in api.markups()[-1]["inline_keyboard"] for b in row]
+    assert len(btn_pairs) == 2 and btn_pairs[0][0] == "✅ Send to 2 Users", btn_pairs
+    assert btn_pairs[1][0] == "❌ Cancel", btn_pairs
+    nid = int(btn_pairs[0][1].split(":")[-1])
+    cid = int(btn_pairs[1][1].split(":")[-1])
+    assert nid == cid
+    T._assert_button_rules(api.markups()[-1], "notice preview")
+    db = DB()
+    try:
+        row = mn.get_notice(db, nid)
+        assert row["status"] == "pending" and row["audience"] == "active" and int(row["duration_min"]) == 45
+    finally:
+        db.close()
+    bot.handle(T._bot_cb(42, f"mnt:cancel:{nid}", first_name="Deizzen"))
+    assert "Notice cancelled" in api.last_text(), api.last_text()
+    db = DB()
+    try:
+        assert mn.get_notice(db, nid)["status"] == "cancelled"
+    finally:
+        db.close()
+    assert not _user_texts(api, 8401, "maintenance") and not _user_texts(api, 8402, "maintenance")
+
+    # NOW send to Active Only (2 users). Ben hits a 429: sleep retry_after and retry once.
+    bot.handle(T._bot_cb(42, "mnt", first_name="Deizzen"))
+    bot.handle(T._bot_cb(42, "mnt:d:60", first_name="Deizzen"))
+    bot.handle(T._bot_cb(42, "mnt:a:active", first_name="Deizzen"))
+    bot.handle(T._bot_cb(42, "mnt:w:now", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "🛠️ Maintenance starts now," in txt and "for about 60 minutes" in txt, txt
+    assert "👥 Audience: Active Only (2 users)" in txt, txt
+    send_btn = [b for row in api.markups()[-1]["inline_keyboard"] for b in row][0]
+    assert send_btn["text"] == "✅ Send to 2 Users", send_btn
+    nid2 = int(send_btn["callback_data"].split(":")[-1])
+
+    orig_send = api.send_message
+    flaky = {"fail_once": True}
+
+    def flaky_send(chat_id, text, reply_markup=None, parse_mode="HTML"):
+        if str(chat_id) == "8402" and flaky["fail_once"] and "maintenance" in text.lower():
+            flaky["fail_once"] = False
+            err = RuntimeError("telegram sendMessage HTTP 429")
+            err.retry_after = 2
+            raise err
+        return orig_send(chat_id, text, reply_markup=reply_markup, parse_mode=parse_mode)
+
+    sleeps = []
+    with patch.object(api, "send_message", side_effect=flaky_send), \
+         patch("time.sleep", side_effect=lambda s: sleeps.append(s)):
+        bot.handle(T._bot_cb(42, f"mnt:send:{nid2}", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "📬 DELIVERY REPORT" in txt, txt
+    assert "✅ Sent: 2" in txt and "❌ Failed: 0" in txt, txt
+    assert "👥 Audience: Active Only" in txt and "⏱️ Duration: 60 minutes" in txt, txt
+    cbs = _cb_list(api.markups()[-1])
+    assert f"mnt:bo:{nid2}" in cbs and "mnt" in cbs and "m:main" in cbs, cbs
+    T._assert_button_rules(api.markups()[-1], "delivery report")
+    assert 2.0 in sleeps, ("retry_after sleep missing", sleeps)
+    notice_txt = mn.notice_text(60)
+    assert _user_texts(api, 8401, "Maintenance starts now") == [notice_txt]
+    assert _user_texts(api, 8402, "Maintenance starts now") == [notice_txt]
+    assert not _user_texts(api, 8403, "Maintenance starts now"), "Active Only must skip pending users"
+    db = DB()
+    try:
+        row = mn.get_notice(db, nid2)
+        assert row["status"] == "sent" and int(row["sent"]) == 2 and int(row["failed"]) == 0, row
+        assert row["sent_at"], row
+        dels = db.conn.execute(
+            "SELECT tg_id, status FROM bot_maintenance_deliveries WHERE notice_id=? AND kind='notice' "
+            "ORDER BY tg_id", (nid2,)).fetchall()
+        assert [(int(r["tg_id"]), r["status"]) for r in dels] == [(8401, "sent"), (8402, "sent")], [dict(r) for r in dels]
+    finally:
+        db.close()
+    # Tapping send again never sends a second copy.
+    bot.handle(T._bot_cb(42, f"mnt:send:{nid2}", first_name="Deizzen"))
+    assert "📬 DELIVERY REPORT" in api.last_text() and "✅ Sent: 2" in api.last_text()
+    assert len(_user_texts(api, 8401, "Maintenance starts now")) == 1
+    assert len(_user_texts(api, 8402, "Maintenance starts now")) == 1
+
+    # NOW send to Everyone (3 users); Cid is unreachable -> report shows failed.
+    bot.handle(T._bot_cb(42, "mnt", first_name="Deizzen"))
+    bot.handle(T._bot_cb(42, "mnt:d:30", first_name="Deizzen"))
+    bot.handle(T._bot_cb(42, "mnt:a:all", first_name="Deizzen"))
+    bot.handle(T._bot_cb(42, "mnt:w:now", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "👥 Audience: Everyone (3 users)" in txt, txt
+    send_btn = [b for row in api.markups()[-1]["inline_keyboard"] for b in row][0]
+    assert send_btn["text"] == "✅ Send to 3 Users", send_btn
+    nid3 = int(send_btn["callback_data"].split(":")[-1])
+
+    def partial_send(chat_id, text, reply_markup=None, parse_mode="HTML"):
+        if str(chat_id) == "8403" and "maintenance" in text.lower():
+            raise RuntimeError("Forbidden: bot was blocked by the user")
+        return orig_send(chat_id, text, reply_markup=reply_markup, parse_mode=parse_mode)
+
+    with patch.object(api, "send_message", side_effect=partial_send), \
+         patch("time.sleep", side_effect=lambda s: None):
+        bot.handle(T._bot_cb(42, f"mnt:send:{nid3}", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "📬 DELIVERY REPORT" in txt, txt
+    assert "✅ Sent: 2" in txt and "❌ Failed: 1" in txt, txt
+    assert "👥 Audience: Everyone" in txt, txt
+    db = DB()
+    try:
+        row = mn.get_notice(db, nid3)
+        assert row["status"] == "sent" and int(row["sent"]) == 2 and int(row["failed"]) == 1, row
+        fail = db.conn.execute(
+            "SELECT tg_id, detail FROM bot_maintenance_deliveries WHERE notice_id=? AND status='failed'",
+            (nid3,)).fetchall()
+        assert len(fail) == 1 and int(fail[0]["tg_id"]) == 8403 and "Forbidden" in fail[0]["detail"]
+    finally:
+        db.close()
+    # Notice home now offers "We're Back Online" and shows no scheduled notice.
+    bot.handle(T._bot_cb(42, "mnt", first_name="Deizzen"))
+    cbs = _cb_list(api.markups()[-1])
+    assert f"mnt:bo:{nid3}" in cbs, cbs
+    T._assert_button_rules(api.markups()[-1], "notice home with back online")
+
+    # We're Back Online: preview, send to same audience, report, no duplicates.
+    bot.handle(T._bot_cb(42, f"mnt:bo:{nid3}", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "WE'RE BACK ONLINE" in txt and "We're Back Online!" in txt, txt
+    assert "Send to 3 users?" in txt, txt
+    cbs = _cb_list(api.markups()[-1])
+    assert f"mnt:bo:{nid3}:yes" in cbs and "mnt" in cbs, cbs
+    T._assert_button_rules(api.markups()[-1], "back online confirm")
+    with patch("time.sleep", side_effect=lambda s: None):
+        bot.handle(T._bot_cb(42, f"mnt:bo:{nid3}:yes", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "📬 BACK ONLINE REPORT" in txt and "✅ Sent: 3" in txt and "❌ Failed: 0" in txt, txt
+    T._assert_button_rules(api.markups()[-1], "back online report")
+    for tg in (8401, 8402, 8403):
+        msgs = _user_texts(api, tg, "We're Back Online!")
+        assert msgs == [mn.BACK_TEXT], (tg, msgs)
+    db = DB()
+    try:
+        row = mn.get_notice(db, nid3)
+        assert int(row["back_sent"]) == 2, row
+    finally:
+        db.close()
+    bot.handle(T._bot_cb(42, f"mnt:bo:{nid3}:yes", first_name="Deizzen"))
+    assert "already sent" in api.last_text(), api.last_text()
+    for tg in (8401, 8402, 8403):
+        assert len(_user_texts(api, tg, "We're Back Online!")) == 1, "back online must not be sent twice"
+
+    # SCHEDULE: typed time, preview with the exact scheduled text, confirm, restart, tick.
+    bot.handle(T._bot_cb(42, "mnt", first_name="Deizzen"))
+    bot.handle(T._bot_cb(42, "mnt:d:30", first_name="Deizzen"))
+    bot.handle(T._bot_cb(42, "mnt:a:all", first_name="Deizzen"))
+    bot.handle(T._bot_cb(42, "mnt:w:sched", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "SCHEDULE MAINTENANCE" in txt and "HH:MM" in txt, txt
+    assert "mnt:when" in _cb_list(api.markups()[-1])
+    T._assert_button_rules(api.markups()[-1], "schedule time prompt")
+    for bad in ("25:00", "22:60", "abc", "2200"):
+        bot.handle(T._bot_update(42, bad, first_name="Deizzen"))
+        assert "Send the time as HH:MM" in api.last_text(), (bad, api.last_text())
+    bot.handle(T._bot_update(42, "22:00", first_name="Deizzen"))
+    txt = api.last_text()
+    expected_preview = ("🛠️ Scheduled maintenance at 22:00,\n"
+                        "for about 30 minutes. Your connection\n"
+                        "may drop. Thank you for your patience 🙏")
+    assert "📢 PREVIEW" in txt and expected_preview in txt, txt
+    assert "👥 Audience: Everyone (3 users)" in txt, txt
+    assert "🕒 Starts: " in txt and "22:00" in txt, txt
+    send_btn = [b for row in api.markups()[-1]["inline_keyboard"] for b in row][0]
+    assert send_btn["text"] == "✅ Send to 3 Users", send_btn
+    nid4 = int(send_btn["callback_data"].split(":")[-1])
+    T._assert_button_rules(api.markups()[-1], "scheduled preview")
+    db = DB()
+    try:
+        row = mn.get_notice(db, nid4)
+        assert row["status"] == "pending" and row["message"] == expected_preview, row
+        start_at = mn._parse(row["start_at"])
+        assert start_at is not None and (start_at - datetime.now(timezone.utc)).total_seconds() > 60
+    finally:
+        db.close()
+    # Confirm -> scheduled (not sent yet).
+    bot.handle(T._bot_cb(42, f"mnt:send:{nid4}", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "NOTICE SCHEDULED" in txt and "Starts: " in txt and "30 minutes" in txt, txt
+    assert "Everyone (3 users)" in txt, txt
+    cbs = _cb_list(api.markups()[-1])
+    assert f"mnt:cancel:{nid4}" in cbs and "mnt" in cbs, cbs
+    T._assert_button_rules(api.markups()[-1], "scheduled confirm screen")
+    assert not _user_texts(api, 8401, "Scheduled maintenance"), "scheduled notice must wait"
+    db = DB()
+    try:
+        assert mn.get_notice(db, nid4)["status"] == "scheduled"
+    finally:
+        db.close()
+    # Home shows the scheduled notice with a cancel button.
+    bot.handle(T._bot_cb(42, "mnt", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "⏳ Scheduled:" in txt and "30 minutes" in txt, txt
+    cbs = _cb_list(api.markups()[-1])
+    assert f"mnt:cancel:{nid4}" in cbs, cbs
+    T._assert_button_rules(api.markups()[-1], "notice home with scheduled notice")
+    # A tick before the start time does nothing.
+    assert bot._tick_maintenance_notices(now=start_at - timedelta(minutes=1)) == []
+    assert not _user_texts(api, 8401, "Scheduled maintenance")
+    # After a restart (new bot object), the due tick sends once and reports to admin.
+    api_after = T._FakeTelegram()
+    bot2 = T._make_bot(api_after)
+    with patch("time.sleep", side_effect=lambda s: None):
+        reps = bot2._tick_maintenance_notices(now=start_at + timedelta(seconds=5))
+    assert len(reps) == 1 and reps[0].get("sent") == 3 and reps[0].get("failed") == 0, reps
+    for tg in (8401, 8402, 8403):
+        assert _user_texts(api_after, tg, "Scheduled maintenance at 22:00") == [expected_preview], tg
+    admin_msgs = [t for c, t, _m in api_after.sent if str(c) == "42"]
+    assert admin_msgs and "SCHEDULED NOTICE SENT" in admin_msgs[-1] and "✅ Sent: 3" in admin_msgs[-1], admin_msgs
+    db = DB()
+    try:
+        row = mn.get_notice(db, nid4)
+        assert row["status"] == "sent" and int(row["sent"]) == 3 and int(row["failed"]) == 0, row
+    finally:
+        db.close()
+    # Another tick never sends a duplicate.
+    with patch("time.sleep", side_effect=lambda s: None):
+        assert bot2._tick_maintenance_notices(now=start_at + timedelta(minutes=2)) == []
+    for tg in (8401, 8402, 8403):
+        assert len(_user_texts(api_after, tg, "Scheduled maintenance at 22:00")) == 1
+    # Admin gets the report screen buttons after a scheduled send.
+    bot.handle(T._bot_cb(42, f"mnt:send:{nid4}", first_name="Deizzen"))
+    assert "📬 DELIVERY REPORT" in api.last_text() and "✅ Sent: 3" in api.last_text()
+
+    # Cancel a scheduled notice before it is due: nothing is sent.
+    api2 = T._FakeTelegram()
+    bot3 = T._make_bot(api2)
+    bot3.handle(T._bot_cb(42, "mnt", first_name="Deizzen"))
+    bot3.handle(T._bot_cb(42, "mnt:d:30", first_name="Deizzen"))
+    bot3.handle(T._bot_cb(42, "mnt:a:active", first_name="Deizzen"))
+    bot3.handle(T._bot_cb(42, "mnt:w:sched", first_name="Deizzen"))
+    bot3.handle(T._bot_update(42, "23:30", first_name="Deizzen"))
+    send_btn = [b for row in api2.markups()[-1]["inline_keyboard"] for b in row][0]
+    nid5 = int(send_btn["callback_data"].split(":")[-1])
+    bot3.handle(T._bot_cb(42, f"mnt:send:{nid5}", first_name="Deizzen"))
+    assert "NOTICE SCHEDULED" in api2.last_text()
+    db = DB()
+    try:
+        row = mn.get_notice(db, nid5)
+        assert row["status"] == "scheduled"
+        due_at = mn._parse(row["start_at"])
+    finally:
+        db.close()
+    bot3.handle(T._bot_cb(42, f"mnt:cancel:{nid5}", first_name="Deizzen"))
+    txt = api2.last_text()
+    assert "Notice cancelled" in txt and "NOTICE SCHEDULED" not in txt, txt
+    db = DB()
+    try:
+        assert mn.get_notice(db, nid5)["status"] == "cancelled"
+    finally:
+        db.close()
+    with patch("time.sleep", side_effect=lambda s: None):
+        assert bot3._tick_maintenance_notices(now=due_at + timedelta(minutes=1)) == []
+    assert not _user_texts(api2, 8401, "Scheduled maintenance at 23:30")
+    assert not _user_texts(api2, 8402, "Scheduled maintenance at 23:30")
+    # Cancelling an already sent notice does nothing.
+    bot3.handle(T._bot_cb(42, f"mnt:cancel:{nid4}", first_name="Deizzen"))
+    assert "can no longer be cancelled" in api2.last_text(), api2.last_text()
+    # Interrupted send resumes only the missing recipients after a restart.
+    db = DB()
+    try:
+        nid6 = mn.create_notice(db, "all", mn._now(), 30, mn.notice_text(30))
+        assert mn.claim(db, nid6, "pending", "sending")
+        db.conn.execute(
+            "INSERT INTO bot_maintenance_deliveries(notice_id, kind, tg_id, status, detail, sent_at) "
+            "VALUES (?,?,?,?,?,?)",
+            (nid6, "notice", 8401, "sent", "", mn._now()))
+        db.conn.commit()
+    finally:
+        db.close()
+    api3 = T._FakeTelegram()
+    bot4 = T._make_bot(api3)
+    with patch("time.sleep", side_effect=lambda s: None):
+        reps = bot4._tick_maintenance_notices()
+    assert len(reps) == 1 and reps[0].get("processed") == 2, reps
+    assert not _user_texts(api3, 8401, "Maintenance starts now"), "already delivered user skipped"
+    assert len(_user_texts(api3, 8402, "Maintenance starts now")) == 1
+    assert len(_user_texts(api3, 8403, "Maintenance starts now")) == 1
+    db = DB()
+    try:
+        row = mn.get_notice(db, nid6)
+        assert row["status"] == "sent" and int(row["sent"]) == 3 and int(row["failed"]) == 0, row
+    finally:
+        db.close()
+    _clear_notice_state()
+    T._bot_clean_slate()
