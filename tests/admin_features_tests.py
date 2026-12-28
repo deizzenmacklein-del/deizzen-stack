@@ -35,6 +35,8 @@ def register(suite_module):
          test_server_alerts_restart_admin_only_screens),
         ("sales_dashboard_totals_history_csv_expiring",
          test_sales_dashboard_totals_history_csv_expiring),
+        ("torrent_blocking_xray_ssh_suspend_warn_clear",
+         test_torrent_blocking_xray_ssh_suspend_warn_clear),
     ]
 
 
@@ -1313,4 +1315,275 @@ def test_sales_dashboard_totals_history_csv_expiring():
     assert "No subscribers expiring" in api3.last_text(), api3.last_text()
     # money format with thousands separator
     assert sl.money(6450) == "Ksh 6,450" and sl.money(800) == "Ksh 800"
+    T._bot_clean_slate()
+
+
+# ------------------------------------------------------------------ feature 5
+
+def _clear_torrent_state():
+    from stack.db import DB
+    from stack import torrent as tb
+    db = DB()
+    try:
+        db.conn.execute("DELETE FROM bot_settings WHERE key LIKE 'torrent%'")
+        db.conn.execute("DELETE FROM bot_torrent_attempts")
+        db.conn.execute("DELETE FROM bot_torrent_daily")
+        db.conn.commit()
+    finally:
+        db.close()
+    tb.reset_seen()
+
+
+def test_torrent_blocking_xray_ssh_suspend_warn_clear():
+    from stack.db import DB
+    from stack import torrent as tb, xray_accounts as xa, account_limits as al
+    T = TS
+    T._bot_clean_slate()
+    _clear_torrent_state()
+    base = _base_xray_cfg()
+    base["outbounds"] = [{"protocol": "freedom", "tag": "direct"}]
+    base["routing"] = {"rules": [
+        {"type": "field", "domain": ["example.com"], "outboundTag": "direct"}]}
+    # Xray rules: sniffing + bittorrent routing rule + blackhole outbound
+    on_cfg, changed = tb.apply_xray_block(base, True)
+    assert changed is True
+    rules = on_cfg["routing"]["rules"]
+    assert rules[0] == {"type": "field", "protocol": ["bittorrent"], "outboundTag": "block"}, rules
+    assert {"type": "field", "domain": ["example.com"], "outboundTag": "direct"} in rules
+    assert any(o.get("tag") == "block" and o.get("protocol") == "blackhole"
+               for o in on_cfg["outbounds"])
+    for inb in on_cfg["inbounds"]:
+        sn = inb["sniffing"]
+        assert sn["enabled"] is True, sn
+        assert {"http", "tls", "quic"}.issubset(set(sn["destOverride"])), sn
+    again, changed2 = tb.apply_xray_block(on_cfg, True)
+    assert changed2 is False
+    assert sum(1 for r in again["routing"]["rules"] if "bittorrent" in (r.get("protocol") or [])) == 1
+    off_cfg, changed3 = tb.apply_xray_block(on_cfg, False)
+    assert changed3 is True
+    assert not any(r.get("protocol") == ["bittorrent"] for r in off_cfg["routing"]["rules"])
+    assert {"type": "field", "domain": ["example.com"], "outboundTag": "direct"} in off_cfg["routing"]["rules"]
+    _o2, changed4 = tb.apply_xray_block(off_cfg, False)
+    assert changed4 is False
+    assert len(base["routing"]["rules"]) == 1, "input config must not be mutated"
+    # set_blocking persists, reverts on failure, and keeps unrelated config
+    db = DB()
+    saved = {}
+
+    def fake_activate(cfg, path, previous=None):
+        saved["cfg"] = json.loads(json.dumps(cfg))
+
+    def fake_load(*_a, **_k):
+        return json.loads(json.dumps(saved.get("cfg", base)))
+
+    with patch.object(xa, "xray_config_path", return_value=Path("/tmp/xray-test.json")), \
+         patch.object(xa, "_load_config", side_effect=fake_load), \
+         patch.object(xa, "_save_validate_activate", side_effect=fake_activate):
+        res = tb.set_blocking(db, True)
+        assert res["changed"] is True and res["enabled"] is True
+        assert tb.is_on(db) is True
+        assert any("bittorrent" in (r.get("protocol") or []) for r in saved["cfg"]["routing"]["rules"])
+        res = tb.set_blocking(db, False)
+        assert res["changed"] is True and tb.is_on(db) is False
+        assert not any("bittorrent" in (r.get("protocol") or []) for r in saved["cfg"]["routing"]["rules"])
+        tb.set_on_setting(db, False)
+        with patch.object(xa, "_save_validate_activate", side_effect=RuntimeError("xray test failed")):
+            try:
+                tb.set_blocking(db, True)
+                raise AssertionError("set_blocking should fail when xray rejects the config")
+            except RuntimeError:
+                pass
+        assert tb.is_on(db) is False, "a failed apply must not flip the setting"
+    db.close()
+    # bot screen + toggle flow
+    _clear_torrent_state()
+    api = T._FakeTelegram()
+    bot = T._make_bot(api)
+    now_utc = datetime.now(timezone.utc)
+    today = now_utc.date()
+    fixed = datetime.combine(today, datetime.min.time(), tzinfo=timezone.utc) + timedelta(hours=10)
+    db = DB()
+    aid_john = T._db_ssh_account(db, "john", tg_id=8201, days=20)
+    aid_mary = T._db_ssh_account(db, "mary", days=15)
+    now_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    xid = db.conn.execute(
+        "INSERT INTO accounts (username, protocol, status, created_at) VALUES (?,?,?,?)",
+        ("xuser", "vless", "active", now_iso)).lastrowid
+    db.conn.commit()
+    tb.record_attempt(db, aid_john, "john", "ssh", count=9, now=fixed)
+    tb.record_attempt(db, aid_mary, "mary", "ssh", count=3, now=fixed)
+    exp_john = db.conn.execute("SELECT expires_at FROM accounts WHERE id=?", (aid_john,)).fetchone()[0]
+    exp_x = db.conn.execute("SELECT expires_at FROM accounts WHERE id=?", (xid,)).fetchone()[0]
+    db.close()
+    bot.handle(T._bot_cb(42, "ap", first_name="Deizzen"))
+    assert "tb" in _cb_list(api.markups()[-1]), _cb_list(api.markups()[-1])
+    bot.handle(T._bot_cb(42, "tb", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "TORRENT BLOCKING: ON" in txt and "Blocked today: 12" in txt, txt
+    assert "Top account: john (9)" in txt, txt
+    assert "SSH is only partly protected" in txt and "No browsing history" in txt, txt
+    cbs = _cb_list(api.markups()[-1])
+    for want in ("tb:off", "tb:list", f"tb:sus:{aid_john}", "ap"):
+        assert want in cbs, (want, cbs)
+    T._assert_button_rules(api.markups()[-1], "torrent screen")
+    saved = {"cfg": json.loads(json.dumps(on_cfg))}
+    with patch.object(xa, "xray_config_path", return_value=Path("/tmp/xray-test.json")), \
+         patch.object(xa, "_load_config", side_effect=fake_load), \
+         patch.object(xa, "_save_validate_activate", side_effect=fake_activate):
+        bot.handle(T._bot_cb(42, "tb:off", first_name="Deizzen"))
+        txt = api.last_text()
+        assert "TORRENT BLOCKING: OFF" in txt and "blocking is OFF" in txt, txt
+        assert not any("bittorrent" in (r.get("protocol") or []) for r in saved["cfg"]["routing"]["rules"])
+        db = DB()
+        assert tb.is_on(db) is False
+        db.close()
+        assert "tb:on" in _cb_list(api.markups()[-1])
+        with patch.object(xa, "_save_validate_activate", side_effect=RuntimeError("bad xray")):
+            bot.handle(T._bot_cb(42, "tb:on", first_name="Deizzen"))
+        assert "Could not change Torrent blocking" in api.last_text(), api.last_text()
+        assert "bad xray" in api.last_text(), api.last_text()
+        db = DB()
+        assert tb.is_on(db) is False, "failed toggle stays OFF"
+        db.close()
+        bot.handle(T._bot_cb(42, "tb:on", first_name="Deizzen"))
+        txt = api.last_text()
+        assert "TORRENT BLOCKING: ON" in txt and "Blocking is ON" in txt, txt
+        assert any("bittorrent" in (r.get("protocol") or []) for r in saved["cfg"]["routing"]["rules"])
+        db = DB()
+        assert tb.is_on(db) is True
+        db.close()
+    # per-user list and user screen
+    bot.handle(T._bot_cb(42, "tb:list", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "TORRENT PER-USER VIEW" in txt and "john" in txt and "mary" in txt, txt
+    cbs = _cb_list(api.markups()[-1])
+    assert f"tb:u:{aid_john}" in cbs and f"tb:u:{aid_mary}" in cbs and "tb" in cbs, cbs
+    T._assert_button_rules(api.markups()[-1], "torrent list")
+    bot.handle(T._bot_cb(42, f"tb:u:{aid_john}", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "TORRENT USER: john" in txt and "Attempts: 9 (today: 9)" in txt, txt
+    assert "Last attempt: today, 10:00" in txt and "Warning sent: never" in txt, txt
+    cbs = _cb_list(api.markups()[-1])
+    for want in (f"tb:warn:{aid_john}", f"tb:sus:{aid_john}", f"tb:clear:{aid_john}", "tb:list"):
+        assert want in cbs, (want, cbs)
+    T._assert_button_rules(api.markups()[-1], "torrent user screen")
+    # Warn sends the exact warning to the owner and records it
+    bot.handle(T._bot_cb(42, f"tb:warn:{aid_john}", first_name="Deizzen"))
+    assert "Warning sent" in api.last_text(), api.last_text()
+    msgs = [(t, m) for c, t, m in api.sent if str(c) == "8201"]
+    assert msgs and msgs[-1][0] == "⚠️ Torrenting isn't allowed. Repeated attempts may suspend your account.", msgs
+    assert "Warning sent: today" in api.last_text(), api.last_text()
+    # Suspend asks first; Cancel changes nothing
+    bot.handle(T._bot_cb(42, f"tb:sus:{aid_john}", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "SUSPEND JOHN?" in txt and "reversible and adds no days" in txt, txt
+    cbs = _cb_list(api.markups()[-1])
+    assert cbs == [f"tb:sus:{aid_john}:yes", f"tb:u:{aid_john}"], cbs
+    T._assert_button_rules(api.markups()[-1], "torrent suspend confirm")
+
+    def fake_off(db2, username):
+        db2.conn.execute("UPDATE accounts SET status='suspended' WHERE username=?", (username,))
+        db2.conn.commit()
+        return {"ok": True}
+
+    with patch.object(al, "turn_off_ssh", side_effect=fake_off) as m_off:
+        bot.handle(T._bot_cb(42, f"tb:u:{aid_john}", first_name="Deizzen"))
+        assert not m_off.called, "Cancel must not suspend"
+        bot.handle(T._bot_cb(42, f"tb:sus:{aid_john}:yes", first_name="Deizzen"))
+        assert m_off.called
+        assert "no days were added" in api.last_text(), api.last_text()
+    db = DB()
+    row = db.conn.execute("SELECT status, expires_at FROM accounts WHERE id=?", (aid_john,)).fetchone()
+    assert row["status"] == "suspended", row
+    assert row["expires_at"] == exp_john, "suspension must not add days"
+    db.close()
+    with patch.object(al, "turn_off_ssh") as m_off:
+        bot.handle(T._bot_cb(42, f"tb:sus:{aid_john}:yes", first_name="Deizzen"))
+        assert not m_off.called, "already suspended account is not suspended again"
+        assert "not active" in api.last_text(), api.last_text()
+    # Xray suspend is reversible and adds no days
+    with patch.object(al, "set_xray_account_enabled", return_value=True) as m_x:
+        bot.handle(T._bot_cb(42, f"tb:sus:{xid}:yes", first_name="Deizzen"))
+        assert m_x.called
+        assert m_x.call_args[0][1:] == ("vless", "xuser", False), m_x.call_args
+        assert "no days were added" in api.last_text(), api.last_text()
+    db = DB()
+    assert db.conn.execute("SELECT expires_at FROM accounts WHERE id=?", (xid,)).fetchone()[0] == exp_x
+    db.close()
+    # Clear attempts removes the account's rows and updates today's numbers
+    bot.handle(T._bot_cb(42, f"tb:clear:{aid_john}", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "Attempts cleared" in txt and "Attempts: 0 (today: 0)" in txt, txt
+    db = DB()
+    assert db.conn.execute("SELECT 1 FROM bot_torrent_attempts WHERE account_id=?", (aid_john,)).fetchone() is None
+    assert db.conn.execute("SELECT 1 FROM bot_torrent_daily WHERE account_id=?", (aid_john,)).fetchone() is None
+    db.close()
+    bot.handle(T._bot_cb(42, "tb", first_name="Deizzen"))
+    txt = api.last_text()
+    assert "Blocked today: 3" in txt and "Top account: mary (3)" in txt, txt
+    # SSH detection: dedupe, port filter, never auto-suspend, no browsing history
+    db = DB()
+    tb.reset_seen()
+    fixed2 = datetime.combine(today, datetime.min.time(), tzinfo=timezone.utc) + timedelta(hours=11)
+    res = tb.scan_ssh_attempts(
+        db, now=fixed2,
+        sockets=[(200, 6881, "9.9.9.9:6881"), (200, 6881, "9.9.9.9:6881"),
+                 (201, 6882, "9.9.9.9:6882"), (202, 80, "9.9.9.9:80")],
+        user_lookup=lambda pid: "mary")
+    assert res == [{"account_id": aid_mary, "username": "mary", "protocol": "ssh", "count": 2}], res
+    assert tb.attempt_info(db, aid_mary)["attempts"] == 5
+    res2 = tb.scan_ssh_attempts(db, now=fixed2 + timedelta(minutes=1),
+                                sockets=[(200, 6881, "9.9.9.9:6881")],
+                                user_lookup=lambda pid: "mary")
+    assert res2 == [], "the same open socket is not counted twice"
+    res3 = tb.scan_ssh_attempts(db, now=fixed2 + timedelta(minutes=12),
+                                sockets=[(200, 6881, "9.9.9.9:6881")],
+                                user_lookup=lambda pid: "mary")
+    assert res3 and res3[0]["count"] == 1, res3
+    row = db.conn.execute("SELECT status FROM accounts WHERE id=?", (aid_mary,)).fetchone()
+    assert row["status"] == "active", "detection must never suspend automatically"
+    cols_attempts = {r[1] for r in db.conn.execute("PRAGMA table_info(bot_torrent_attempts)")}
+    cols_daily = {r[1] for r in db.conn.execute("PRAGMA table_info(bot_torrent_daily)")}
+    db.close()
+    assert cols_attempts == {"account_id", "username", "protocol", "attempts", "last_at", "warned_at"}, cols_attempts
+    assert cols_daily == {"day", "account_id", "count"}, cols_daily
+    # tick skips when OFF and scans when ON; startup applies the rules once
+    db = DB()
+    tb.set_on_setting(db, False)
+    db.close()
+    with patch.object(tb, "scan_ssh_attempts") as m_scan:
+        assert bot._tick_torrent() is None and not m_scan.called
+    db = DB()
+    tb.set_on_setting(db, True)
+    db.close()
+    with patch.object(tb, "scan_ssh_attempts", return_value=[{"account_id": aid_mary}]) as m_scan:
+        assert bot._tick_torrent() == [{"account_id": aid_mary}] and m_scan.called
+    db = DB()
+    db.conn.execute("DELETE FROM bot_settings WHERE key='torrent_xray_applied'")
+    db.conn.commit()
+    saved["cfg"] = json.loads(json.dumps(base))
+    with patch.object(xa, "xray_config_path", return_value=Path("/tmp/xray-test.json")), \
+         patch.object(xa, "_load_config", side_effect=fake_load), \
+         patch.object(xa, "_save_validate_activate", side_effect=fake_activate) as m_act:
+        r1 = tb.ensure_applied(db)
+        assert r1.get("ok") and m_act.call_count == 1, r1
+        r2 = tb.ensure_applied(db)
+        assert r2.get("changed") is False and m_act.call_count == 1, r2
+    db.close()
+    # non-admin cannot touch any torrent action
+    sent_before = len(api.sent)
+    for cb in ("tb", "tb:on", "tb:off", "tb:list", f"tb:u:{aid_mary}",
+               f"tb:warn:{aid_mary}", f"tb:sus:{aid_mary}", f"tb:sus:{aid_mary}:yes",
+               f"tb:clear:{aid_mary}"):
+        api2 = T._FakeTelegram()
+        bot2 = T._make_bot(api2)
+        bot2.handle(T._bot_cb(7005, cb, first_name="Eve"))
+        assert "DEIZZEN only" in api2.last_text(), (cb, api2.last_text())
+    assert len(api.sent) == sent_before
+    db = DB()
+    assert tb.is_on(db) is True
+    assert tb.attempt_info(db, aid_mary)["attempts"] > 0
+    db.close()
+    _clear_torrent_state()
+    _purge_accounts(["john", "mary", "xuser"])
     T._bot_clean_slate()

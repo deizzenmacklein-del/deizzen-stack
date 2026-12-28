@@ -103,7 +103,7 @@ ADMIN_CALLBACK_PREFIXES = (
     "rq", "rs", "rc", "rn", "us:", "ud:", "ua:", "pl", "aa:", "ad:",
     "af:", "sv", "so", "sw", "aj:", "bc", "ba:", "bd:", "alrt", "lg:",
     "bk", "bu:", "br:", "bf:", "mt", "aq:", "rr:", "tp:", "sp:", "sb:", "pr:",
-    "vx", "sa", "sl",
+    "vx", "sa", "sl", "tb",
 )
 ADMIN_CALLBACKS = ("ap", "soon:admin")
 OWNER_FLOWS = (
@@ -2148,8 +2148,9 @@ def admin_panel_markup(pending_count, renewal_count=0, topup_count=0, paid_count
         [_btn(f"💰 Paid Requests ({paid_count})", "pr:0"), _btn("🖥️ Server", "sv")],
         [_btn("🔔 Alerts", "alrt"), _btn("📢 Broadcast", "bc")],
         [_btn("💰 Sales", "sl"), _btn("🖥️ VPS Expiry", "vx")],
-        [_btn("📜 Activity Log", "lg:0"), _btn("💾 Backup", "bk")],
-        [_btn("⏸️ Maintenance", "mt"), _btn("🏠 Main Menu", "m:main")],
+        [_btn("🛡️ Torrent", "tb"), _btn("📜 Activity Log", "lg:0")],
+        [_btn("💾 Backup", "bk"), _btn("⏸️ Maintenance", "mt")],
+        [_btn("🏠 Main Menu", "m:main")],
     ])
 
 
@@ -2855,6 +2856,8 @@ class Bot:
                 self._handle_server_alert_callback(db, chat_id, message_id, user, data)
             elif data == "sl" or data.startswith("sl:"):
                 self._handle_sales_callback(db, chat_id, message_id, user, data)
+            elif data == "tb" or data.startswith("tb:"):
+                self._handle_torrent_callback(db, chat_id, message_id, user, data)
             elif data.startswith("lg:"):
                 try:
                     _pg = int(data.split(":", 1)[1])
@@ -8904,6 +8907,221 @@ class Bot:
         buttons.append([_btn("⬅️ Back", "ap"), _btn("🏠 Main Menu", "m:main")])
         self._show(chat_id, message_id, "\n".join(lines), markup=inline(buttons))
 
+    # -- torrent blocking (feature 5) ----------------------------------------
+    def _show_torrent(self, db, chat_id, message_id, note=""):
+        from . import torrent as tb
+        tz = self._admin_tz_name(db)
+        on = tb.is_on(db)
+        today = tb.blocked_today(db, tz)
+        top = tb.top_today(db, tz)
+        lines = [f"<b>🛡️ TORRENT BLOCKING: {'ON' if on else 'OFF'}</b>", ""]
+        if note:
+            lines.append(note)
+            lines.append("")
+        lines.append(f"🚫 Blocked today: {today}")
+        if top:
+            lines.append(f"⚠️ Top account: {esc(top['username'])} ({int(top['count'])})")
+        else:
+            lines.append("✅ No attempts today")
+        lines.append("")
+        lines.append(tb.XRAY_NOTE if on else "ℹ️ Xray: blocking is OFF. Turn it on to block BitTorrent.")
+        lines.append(tb.SSH_LIMIT_NOTE)
+        btns = []
+        if on:
+            btns.append(_btn("🔴 Turn Off", "tb:off"))
+        else:
+            btns.append(_btn("🟢 Turn On", "tb:on"))
+        if top and (top.get("status") or "active") == "active":
+            btns.append(_btn(f"👤 Suspend {top['username'][:12]}", f"tb:sus:{top['account_id']}"))
+        btns += [_btn("👤 Per-User View", "tb:list"), _btn("⬅️ Back", "ap")]
+        self._show(chat_id, message_id, "\n".join(lines), markup=inline([btns]))
+
+    def _show_torrent_list(self, db, chat_id, message_id):
+        from . import torrent as tb, snapshot as sn
+        tz = self._admin_tz_name(db)
+        rows = tb.list_accounts(db, tz)
+        lines = ["<b>📋 TORRENT PER-USER VIEW</b>", ""]
+        btns = []
+        if not rows:
+            lines.append("No attempts recorded yet 🎉")
+        for r in rows:
+            when = sn.short_admin_time(r.get("last_at"), tz) if r.get("last_at") else "never"
+            status = (r.get("status") or "active")
+            extra = "" if status == "active" else f" · {esc(status)}"
+            lines.append(
+                f"👤 {esc(r['username'])} ({esc(r['protocol'])}) · 🚫 {int(r['attempts'])} "
+                f"attempts · today {int(r['today'])} · last {when}{extra}")
+            btns.append(_btn(f"👤 {str(r['username'])[:12]} ({int(r['attempts'])})",
+                             f"tb:u:{r['account_id']}"))
+        btns += [_btn("⬅️ Back", "tb"), _btn("🏠 Main Menu", "m:main")]
+        self._show(chat_id, message_id, "\n".join(lines), markup=inline([btns]))
+
+    def _show_torrent_user(self, db, chat_id, message_id, account_id, note=""):
+        from . import torrent as tb, snapshot as sn
+        tz = self._admin_tz_name(db)
+        try:
+            aid = int(account_id)
+        except (TypeError, ValueError):
+            self._show_torrent_list(db, chat_id, message_id)
+            return
+        info = tb.attempt_info(db, aid, tz)
+        row = db.conn.execute(
+            "SELECT id, username, protocol, status FROM accounts WHERE id=?", (aid,)).fetchone()
+        if not row and not info.get("attempts"):
+            self._show_torrent_list(db, chat_id, message_id)
+            return
+        name = row["username"] if row else info.get("username") or f"#{aid}"
+        proto = ((row["protocol"] if row else info.get("protocol")) or "").upper()
+        lines = [f"<b>👤 TORRENT USER: {esc(name)}</b>", ""]
+        if note:
+            lines.append(note)
+            lines.append("")
+        lines.append(f"🗂️ Protocol: {esc(proto)}"
+                     + (f" · Status: {esc(row['status'])}" if row else ""))
+        lines.append(f"🚫 Attempts: {int(info['attempts'])} (today: {int(info['today'])})")
+        last = sn.short_admin_time(info["last_at"], tz) if info.get("last_at") else "never"
+        warn = sn.short_admin_time(info["warned_at"], tz) if info.get("warned_at") else "never"
+        lines.append(f"🕒 Last attempt: {last}")
+        lines.append(f"⚠️ Warning sent: {warn}")
+        self._show(chat_id, message_id, "\n".join(lines),
+                   markup=inline([
+                       [_btn("⚠️ Warn User", f"tb:warn:{aid}"), _btn("⛔ Suspend User", f"tb:sus:{aid}")],
+                       [_btn("🧹 Clear Attempts", f"tb:clear:{aid}"), _btn("⬅️ Back", "tb:list")],
+                   ]))
+
+    def _handle_torrent_callback(self, db, chat_id, message_id, admin, data):
+        from . import torrent as tb, bot_store as bs
+        if data == "tb":
+            self._save_state(db, chat_id, None)
+            self._show_torrent(db, chat_id, message_id)
+            return
+        if data in ("tb:on", "tb:off"):
+            want = data == "tb:on"
+            try:
+                res = tb.set_blocking(db, want)
+                bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.torrent_block",
+                                "on" if want else "off")
+                note = ("✅ Blocking is ON — Xray now blocks BitTorrent."
+                        if want else "✅ Blocking is OFF — Xray rules were removed.")
+            except Exception as exc:
+                note = f"💙 Could not change Torrent blocking: {esc(str(exc))}"
+            self._show_torrent(db, chat_id, message_id, note=note)
+            return
+        if data == "tb:list":
+            self._show_torrent_list(db, chat_id, message_id)
+            return
+        if data.startswith("tb:u:"):
+            self._show_torrent_user(db, chat_id, message_id, data.split(":", 2)[2])
+            return
+        if data.startswith("tb:sus:"):
+            rest = data[len("tb:sus:"):]
+            confirm = rest.endswith(":yes")
+            aid_raw = rest[:-4] if confirm else rest
+            try:
+                aid = int(aid_raw)
+            except ValueError:
+                self._show_torrent_list(db, chat_id, message_id)
+                return
+            row = db.conn.execute(
+                "SELECT id, username, protocol, status FROM accounts WHERE id=?",
+                (aid,)).fetchone()
+            if not row:
+                self._show_torrent_list(db, chat_id, message_id)
+                return
+            if (row["status"] or "") != "active":
+                self._show_torrent_user(db, chat_id, message_id, aid,
+                                        note="⚠️ This account is not active.")
+                return
+            name = row["username"]
+            if not confirm:
+                self._show(chat_id, message_id,
+                           f"<b>⚠️ SUSPEND {esc(name.upper())}?</b>\n\n"
+                           "This turns off the account. It is reversible and adds no days.",
+                           markup=inline([
+                               [_btn("✅ Yes, suspend", f"tb:sus:{aid}:yes"),
+                                _btn("❌ Cancel", f"tb:u:{aid}")],
+                           ]))
+                return
+            from . import account_limits as al
+            try:
+                if row["protocol"] == "ssh":
+                    al.turn_off_ssh(db, name)
+                else:
+                    al.set_xray_account_enabled(db, row["protocol"], name, False)
+                bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.torrent_suspend", name,
+                                row["protocol"])
+                note = "⛔ Account suspended. It is reversible from Accounts; no days were added."
+            except Exception as exc:
+                note = f"💙 Suspend failed: {esc(str(exc))}"
+            self._show_torrent_user(db, chat_id, message_id, aid, note=note)
+            return
+        if data.startswith("tb:warn:"):
+            try:
+                aid = int(data.split(":", 2)[2])
+            except ValueError:
+                self._show_torrent_list(db, chat_id, message_id)
+                return
+            row = db.conn.execute(
+                "SELECT id, username, protocol, status FROM accounts WHERE id=?",
+                (aid,)).fetchone()
+            if not row:
+                self._show_torrent_list(db, chat_id, message_id)
+                return
+            own = db.conn.execute(
+                "SELECT tg_id FROM bot_ownership WHERE account_id=?", (aid,)).fetchone()
+            warning = "⚠️ Torrenting isn't allowed. Repeated attempts may suspend your account."
+            if not own:
+                note = "⚠️ No Telegram user is linked to this account."
+            else:
+                try:
+                    self._send(int(own["tg_id"]), warning)
+                    tb.mark_warned(db, aid)
+                    bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.torrent_warn",
+                                    row["username"])
+                    note = "✅ Warning sent to the account owner."
+                except Exception:
+                    note = "💙 Could not send the warning."
+            self._show_torrent_user(db, chat_id, message_id, aid, note=note)
+            return
+        if data.startswith("tb:clear:"):
+            try:
+                aid = int(data.split(":", 2)[2])
+            except ValueError:
+                self._show_torrent_list(db, chat_id, message_id)
+                return
+            tb.clear_account(db, aid)
+            bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.torrent_clear", str(aid))
+            self._show_torrent_user(db, chat_id, message_id, aid,
+                                    note="🧹 Attempts cleared.")
+            return
+        self._show_torrent(db, chat_id, message_id)
+
+    def _tick_torrent(self, now=None):
+        from . import torrent as tb
+        db = self._db()
+        try:
+            if not tb.is_on(db):
+                return None
+            return tb.scan_ssh_attempts(db, now=now, tz_name=self._admin_tz_name(db))
+        except Exception as exc:
+            print(f"telegram torrent tick error: {exc!r}", file=sys.stderr, flush=True)
+            return None
+        finally:
+            db.close()
+
+    def _startup_torrent(self):
+        from . import torrent as tb
+        db = self._db()
+        try:
+            res = tb.ensure_applied(db)
+            if isinstance(res, dict) and res.get("ok") is False:
+                print(f"torrent block apply error: {res.get('error')}",
+                      file=sys.stderr, flush=True)
+        except Exception as exc:
+            print(f"torrent startup error: {exc!r}", file=sys.stderr, flush=True)
+        finally:
+            db.close()
+
     # -- sales dashboard (feature 4) -----------------------------------------
     def _sales_user_label(self, r):
         name = r.get("first_name") or "User"
@@ -10213,6 +10431,7 @@ class Bot:
             self.startup_backup_check()
         except Exception as exc:
             print(f"telegram startup backup check error: {exc!r}", file=sys.stderr, flush=True)
+        self._startup_torrent()
         offset = None
         last_reminder = 0
         while True:
@@ -10231,6 +10450,7 @@ class Bot:
                     self._tick_reminders()
                     self._tick_service_alerts()
                     self._tick_vps_expiry()
+                    self._tick_torrent()
                 except Exception as exc:
                     print(f"telegram reminder error: {exc!r}", file=sys.stderr, flush=True)
                 try:
