@@ -102,10 +102,10 @@ CB_LIMIT = 64
 ADMIN_CALLBACK_PREFIXES = (
     "rq", "rs", "rc", "rn", "us:", "ud:", "ua:", "pl", "aa:", "ad:",
     "af:", "sv", "so", "sw", "aj:", "bc", "ba:", "bd:", "alrt", "lg:",
-    "bk", "bu:", "br:", "bf:", "mt", "aq:", "rr:", "tp:", "sp:", "sb:", "pr:",
-    "vx", "sa", "sl", "tb", "rf", "mnt",
+    "bk", "bu:", "br:", "bf:", "mt", "aq:", "rr:", "tp:", "sp:", "spl", "sb:", "pr:",
+    "vx", "sa", "sl", "tb", "rf", "mnt", "spl",
 )
-ADMIN_CALLBACKS = ("ap", "soon:admin")
+ADMIN_CALLBACKS = ("ap", "soon:admin", "spl")
 OWNER_FLOWS = (
     "ask_user", "ask_wait", "admin_account_password", "plan_edit",
     "admin_search", "broadcast", "backup_restore", "server_live",
@@ -2233,7 +2233,7 @@ def admin_panel_markup(pending_count, renewal_count=0, topup_count=0, paid_count
         [_btn("🛡️ Torrent", "tb"), _btn("🎁 Referrals", "rf")],
         [_btn("📜 Activity Log", "lg:0"), _btn("💾 Backup", "bk")],
         [_btn("⏸️ Maintenance", "mt"), _btn("📢 Notice", "mnt")],
-        [_btn("🏠 Main Menu", "m:main")],
+        [_btn("⚡ Speed Limits", "spl"), _btn("🏠 Main Menu", "m:main")],
     ])
 
 
@@ -2885,6 +2885,8 @@ class Bot:
                 self._handle_timezone_callback(db, chat_id, message_id, user, data)
             elif data == "ap":
                 self._show_admin_panel(db, chat_id, message_id)
+            elif data == "spl" or data.startswith("spl:"):
+                self._handle_speed_limits(db, chat_id, message_id, user, data)
             elif data == "db":
                 if is_owner or status == "approved":
                     self._show_dashboard(db, chat_id, message_id, user)
@@ -8101,6 +8103,8 @@ class Bot:
             self._save_state(db, chat_id, None)
             self._show_admin_accounts(db, chat_id, message_id, 0)
             return
+        return_to = (st or {}).get("return_to")
+        back_cb = f"spl:a:{row['id']}" if return_to == "spl" else f"ad:{row['id']}"
         raw = str(text or "").strip().lower()
         if raw in ("unlimited", "none", "off", "unlimited speed"):
             raw = "0"
@@ -8110,14 +8114,14 @@ class Bot:
             self._show(chat_id, message_id,
                        "⚠️ Please type a speed in Mbps (1 or more), for example 5 or 2.5 — "
                        "or type 0 to remove the limit.",
-                       markup=inline([[_btn("⬅️ Back", f"ad:{row['id']}")]]))
+                       markup=inline([[_btn("⬅️ Back", back_cb)]]))
             return
         try:
             result = al.edit_limits(db, "ssh", row["username"], speed_mbps=value)
         except Exception as exc:
             self._show(chat_id, message_id,
                        f"💙 Couldn't set the speed limit: {esc(str(exc))}",
-                       markup=inline([[_btn("⬅️ Back", f"ad:{row['id']}")]]))
+                       markup=inline([[_btn("⬅️ Back", back_cb)]]))
             return
         self._save_state(db, chat_id, None)
         bs.log_activity(db, f"tg:{admin['tg_id']}", "bot.account_speed",
@@ -8129,7 +8133,10 @@ class Bot:
             detail = speed_info.get("error") or speed_info.get("tc_error")
             if detail:
                 note += f"\n⚠️ {esc(str(detail))}"
-        self._show_admin_account(db, chat_id, message_id, row["id"], note=note)
+        if return_to == "spl":
+            self._show_speed_limit_account(db, chat_id, message_id, row["id"], note=note)
+        else:
+            self._show_admin_account(db, chat_id, message_id, row["id"], note=note)
 
     # plans -------------------------------------------------------------------
     PLAN_EDIT_FIELDS = {
@@ -8775,6 +8782,132 @@ class Bot:
         # Never broadcast to the owner themselves; honour Announcements switches.
         return [u for u in users if str(u["tg_id"]) != self.admin_id
                 and alerts_prefs(db, u["tg_id"]).get("ann", True)]
+
+    def _show_speed_limits(self, db, chat_id, message_id, page=0, note=None):
+        from . import bot_store as bs
+        rows = db.conn.execute(
+            "SELECT * FROM accounts WHERE protocol='ssh' AND status!='deleted' ORDER BY username").fetchall()
+        accts = [dict(r) for r in rows]
+        pages = max(1, (len(accts) + PAGE_SIZE - 1) // PAGE_SIZE)
+        page = min(max(0, page), pages - 1)
+        chunk = accts[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
+        lines = ["<b>⚡ SSH Speed Limits</b>", ""]
+        if note:
+            lines += [note, ""]
+        lines.append("Tap an account to set its per-device speed. Speed applies to each device separately, not shared.")
+        lines.append("")
+        buttons = []
+        for a in chunk:
+            kbps = int(a.get("rate_limit_kbps") or 0)
+            speed_txt = f"{kbps / 1024:g} Mbps" if kbps else "Unlimited"
+            status = (a.get("status") or "active").lower()
+            dot = {"active": "🟢", "suspended": "⏸️", "expired": "🔴"}.get(status, "⚪")
+            lines.append(f"{dot} {esc(a['username'])} · {esc(speed_txt)} per device")
+            buttons.append(_btn(f"⚡ {a['username']}", f"spl:a:{a['id']}"))
+        if not chunk:
+            lines.append("No SSH accounts yet. Create one first 😊")
+        if page > 0:
+            buttons.append(_btn("◀️ Prev", f"spl:p:{page - 1}"))
+        if page < pages - 1:
+            buttons.append(_btn("▶️ Next", f"spl:p:{page + 1}"))
+        buttons += [_btn("⬅️ Back", "ap"), _btn("🏠 Main Menu", "m:main")]
+        self._show(chat_id, message_id, "\n".join(lines).rstrip(),
+                   markup=inline(_rows_of(buttons)))
+
+    def _show_speed_limit_account(self, db, chat_id, message_id, account_id, note=None):
+        row = self._admin_account_row(db, account_id)
+        if not row or row.get("protocol") != "ssh":
+            self._show_speed_limits(db, chat_id, message_id)
+            return
+        username = row["username"]
+        kbps = int(row.get("rate_limit_kbps") or 0)
+        current = f"{kbps / 1024:g} Mbps per device" if kbps else "Unlimited"
+        lines = [
+            "<b>⚡ SSH speed limit</b>", "",
+            f"Account: <code>{esc(username)}</code>",
+            f"Current: {esc(current)}", "",
+            "Choose a preset or type a custom speed in Mbps per device.",
+            "Type 0 or unlimited to remove the limit. This applies to each device separately, not shared.",
+        ]
+        if note:
+            lines += ["", note]
+        rows = [
+            [_btn("1 Mbps", f"spl:s:{row['id']}:1"), _btn("2 Mbps", f"spl:s:{row['id']}:2")],
+            [_btn("5 Mbps", f"spl:s:{row['id']}:5"), _btn("10 Mbps", f"spl:s:{row['id']}:10")],
+            [_btn("20 Mbps", f"spl:s:{row['id']}:20"), _btn("50 Mbps", f"spl:s:{row['id']}:50")],
+            [_btn("Unlimited", f"spl:s:{row['id']}:0"), _btn("✏️ Custom", f"spl:c:{row['id']}")],
+            [_btn("⬅️ Back", "spl"), _btn("🏠 Main Menu", "m:main")],
+        ]
+        self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
+
+    def _handle_speed_limits(self, db, chat_id, message_id, user, data):
+        from . import bot_store as bs
+        from . import account_limits as al
+        if not self._is_owner(user["tg_id"]):
+            self._route_home(db, chat_id, message_id, user, False)
+            return
+        parts = data.split(":")
+        # spl | spl:p:<page> | spl:a:<id> | spl:s:<id>:<mbps> | spl:c:<id>
+        if len(parts) == 1 or (len(parts) == 2 and parts[1] == "0"):
+            self._show_speed_limits(db, chat_id, message_id)
+            return
+        if len(parts) == 3 and parts[1] == "p":
+            try:
+                page = int(parts[2])
+            except ValueError:
+                page = 0
+            self._show_speed_limits(db, chat_id, message_id, page=page)
+            return
+        if len(parts) == 3 and parts[1] == "a":
+            self._show_speed_limit_account(db, chat_id, message_id, parts[2])
+            return
+        if len(parts) == 4 and parts[1] == "s":
+            row = self._admin_account_row(db, parts[2])
+            if not row or row.get("protocol") != "ssh":
+                self._show_speed_limits(db, chat_id, message_id)
+                return
+            try:
+                value = al.validate_speed_mbps(parts[3])
+            except Exception:
+                self._show_speed_limit_account(db, chat_id, message_id, row["id"],
+                                               note="⚠️ Invalid speed. Use 0 or 1 Mbps and above.")
+                return
+            try:
+                result = al.edit_limits(db, "ssh", row["username"], speed_mbps=value)
+            except Exception as exc:
+                self._show_speed_limit_account(db, chat_id, message_id, row["id"],
+                                               note=f"💙 Couldn't set the speed limit: {esc(str(exc))}")
+                return
+            speed_message = (f"{value:g} Mbps per device" if value else "Unlimited")
+            note = f"✅ SSH speed limit set to {esc(speed_message)}."
+            speed_info = (result or {}).get("speed") if isinstance(result, dict) else None
+            if isinstance(speed_info, dict):
+                detail = speed_info.get("error") or speed_info.get("tc_error")
+                if detail:
+                    note += f"\n⚠️ {esc(str(detail))}"
+            bs.log_activity(db, f"tg:{user['tg_id']}", "bot.speed_limit",
+                            f"ssh/{row['username']}={value:g}")
+            self._show_speed_limit_account(db, chat_id, message_id, row["id"], note=note)
+            return
+        if len(parts) == 3 and parts[1] == "c":
+            row = self._admin_account_row(db, parts[2])
+            if not row or row.get("protocol") != "ssh":
+                self._show_speed_limits(db, chat_id, message_id)
+                return
+            self._save_state(db, chat_id, {"flow": "admin_account_speed", "account_id": row["id"],
+                                           "return_to": "spl"})
+            kbps = int(row.get("rate_limit_kbps") or 0)
+            current = f"{kbps / 1024:g} Mbps per device" if kbps else "Unlimited"
+            self._show(chat_id, message_id,
+                       f"<b>⚡ SSH speed limit</b>\n\n"
+                       f"Account: <code>{esc(row['username'])}</code>\n"
+                       f"Current: {esc(current)}\n\n"
+                       "Type a speed in Mbps per device (for example: 5 or 2.5), "
+                       "or type 0 / unlimited to remove the limit.\n"
+                       "This limit applies to each device separately, not shared.",
+                       markup=inline([[_btn("⬅️ Back", f"spl:a:{row['id']}")]]))
+            return
+        self._show_speed_limits(db, chat_id, message_id)
 
     def _handle_broadcast(self, db, chat_id, message_id, admin, data):
         from . import bot_store as bs
