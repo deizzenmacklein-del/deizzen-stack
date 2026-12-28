@@ -77,40 +77,125 @@ def act_server(w):
 
 def act_online(w):
     lines = ui.section("👥 ONLINE VPN ACCOUNTS", w)
-    lines.append(ui.row(f"{ui.H}VPN ACCOUNTS ONLINE{ui.R}", w))
-    lines.append(ui.divider(w))
     db = None
+    presence = None
+    protocol_rows = []
+    load_error = None
     try:
         from .db import DB
         from .online import snapshot
         db = DB()
         presence = snapshot(db)
-        rows = sysinfo.protocols(presence=presence)
-        for row in rows:
-            online = row.get("online", "—")
-            names = row.get("online_accounts", [])
-            names_text = ", ".join(names[:4]) + ("…" if len(names) > 4 else "")
-            lines.append(ui.row(f"  {ui.C}{row['name']:<8}{ui.R} "
-                                f"{ui.L}{online} online{ui.R}"
-                                f"{' — ' + names_text if names else ''}", w))
-        lines.append(ui.row(f"{ui.L}Xray presence from live StatsService; SSH from live managed sessions.{ui.R}", w))
-        if not presence["xray"]["available"]:
-            lines.append(ui.row(f"{ui.L}Xray API unavailable; check service/API address and statsUserOnline policy.{ui.R}", w))
-        lines.append(ui.divider(w))
-        lines.append(ui.row(f"{ui.H}ADMIN SSH (not VPN accounts){ui.R}", w))
-        admin = presence["ssh"]["admin_sessions"]
-        if admin:
-            for session in admin[:6]:
-                lines.append(ui.row(f"  {ui.C}{session['user']}@{session['tty']}{ui.R} "
-                                    f"{ui.L}from {session['source']}{ui.R}", w))
-        else:
-            lines.append(ui.row(f"{ui.L}No separate admin SSH sessions.{ui.R}", w))
+        protocol_rows = sysinfo.protocols(presence=presence)
     except Exception as e:
-        lines.append(ui.row(f"{ui.L}Presence unavailable: {e}{ui.R}", w))
+        load_error = e
     finally:
         if db is not None:
             db.close()
-    lines.append(ui.row(f"{ui.L}This screen refreshes automatically every 5 seconds.{ui.R}", w))
+
+    if load_error is not None:
+        lines.append(ui.row(f"{ui.L}⚠️ Online status is not available right now.{ui.R}", w))
+        lines.append(ui.row(f"{ui.L}Please try again in a few seconds.{ui.R}", w))
+        lines.append(ui.box_bot(w))
+        return lines
+
+    inner = w - 2
+    by_name = {row.get("name"): row for row in protocol_rows}
+    specs = [("SSH", "🔐"), ("Trojan", "🔷"), ("VLESS", "🚀"), ("VMess", "💎")]
+    ssh_ok = bool((presence.get("ssh") or {}).get("available", True))
+    xray_ok = bool((presence.get("xray") or {}).get("available", True))
+
+    def _online_count(label):
+        if label == "SSH" and not ssh_ok:
+            return None
+        row = by_name.get(label)
+        if not row:
+            return None
+        val = row.get("online", "—")
+        if isinstance(val, bool):
+            return int(val)
+        if isinstance(val, int):
+            return val
+        try:
+            return int(str(val))
+        except (TypeError, ValueError):
+            return None
+
+    counts = [_online_count(label) for label, _icon in specs]
+    if all(n is not None for n in counts):
+        total_txt = f"{ui.G}🟢 {sum(counts)} online now{ui.R}"
+    else:
+        total_txt = f"{ui.L}⚪ Total online: —{ui.R}"
+    head_left = f"{ui.H}📊 VPN ACCOUNTS ONLINE{ui.R}"
+    if ui.vlen(head_left) + ui.vlen(total_txt) + 2 <= inner:
+        gap = " " * (inner - ui.vlen(head_left) - ui.vlen(total_txt))
+        lines.append(ui.row(f"{head_left}{gap}{total_txt}", w))
+    else:
+        lines.append(ui.row(head_left, w))
+        lines.append(ui.row(total_txt, w))
+    lines.append(ui.divider(w))
+
+    for label, icon in specs:
+        row = by_name.get(label)
+        count = _online_count(label)
+        names = (row or {}).get("online_accounts") or []
+        if not row:
+            lines.append(ui.row(
+                f"  {ui.V}{icon} {label:<8}{ui.R} {ui.L}⚪ Not configured{ui.R}", w))
+            continue
+        if count is None:
+            status = f"{ui.L}⚪ —{ui.R}"
+        elif count > 0:
+            status = f"{ui.G}🟢 {count} online{ui.R}"
+        else:
+            status = f"{ui.L}⚪ 0 online{ui.R}"
+        names_text = ", ".join(str(n) for n in names[:4])
+        if len(names) > 4:
+            names_text += f" +{len(names) - 4} more"
+        name_col = f" {ui.L}—{ui.R} {ui.C}{names_text}{ui.R}" if names_text else ""
+        lines.append(ui.row(
+            f"  {ui.V}{icon} {label:<8}{ui.R} {status}{name_col}", w))
+
+    if not xray_ok:
+        lines.append(ui.row(
+            f"{ui.L}🟡 Xray online count is not available right now. Check Xray.{ui.R}", w))
+    if not ssh_ok:
+        lines.append(ui.row(
+            f"{ui.L}🟡 SSH online count is not available right now. Check SSH.{ui.R}", w))
+
+    stamp = datetime.now().strftime("%H:%M:%S")
+    note = f"{ui.L}🔄 Live view refreshes automatically every 5 seconds.{ui.R}"
+    clock = f"{ui.L}🕒 Updated {stamp}{ui.R}"
+    if ui.vlen(note) + ui.vlen(clock) + 2 <= inner:
+        gap = " " * (inner - ui.vlen(note) - ui.vlen(clock))
+        lines.append(ui.row(f"{note}{gap}{clock}", w))
+    else:
+        lines.append(ui.row(note, w))
+        lines.append(ui.row(clock, w))
+
+    lines.append(ui.divider(w))
+    lines.append(ui.row(f"{ui.H}🔐 ADMIN SSH SESSIONS{ui.R}", w))
+    lines.append(ui.row(f"{ui.L}Server logins that are not VPN accounts.{ui.R}", w))
+    admin = (presence.get("ssh") or {}).get("admin_sessions") or []
+    unique, seen = [], set()
+    for session in admin:
+        key = (session.get("user"), session.get("tty"))
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(session)
+    for session in unique[:6]:
+        user = session.get("user", "—")
+        tty = session.get("tty", "—")
+        source = session.get("source", "—") or "—"
+        if source == "ssh":
+            source = "SSH session"
+        lines.append(ui.row(
+            f"  {ui.V}👤 {user}{ui.R}  {ui.L}💻 {tty}{ui.R}  {ui.C}🌐 {source}{ui.R}", w))
+    if len(unique) > 6:
+        lines.append(ui.row(f"{ui.L}  … and {len(unique) - 6} more admin session(s){ui.R}", w))
+    if not unique:
+        lines.append(ui.row(f"{ui.L}  ✅ No admin SSH sessions right now.{ui.R}", w))
     lines.append(ui.box_bot(w))
     return lines
 
