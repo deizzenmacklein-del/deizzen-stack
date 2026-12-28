@@ -5,6 +5,7 @@ Registered by tests/test_suite.py, which passes itself in so that the
 shared helpers (_FakeTelegram, _make_bot, ...) and the same test DB are
 used. Run the whole suite with: python3 tests/test_suite.py
 """
+import io
 import json
 import tarfile
 from datetime import datetime, timedelta, timezone
@@ -25,6 +26,8 @@ def register(suite_module):
          test_backup_bot_flow_admin_only_empty_damaged),
         ("backup_auto_tick_and_pinned_found_startup",
          test_backup_auto_tick_and_pinned_found_startup),
+        ("backup_restore_skips_bot_env_and_keeps_admin_owner",
+         test_backup_restore_skips_bot_env_and_keeps_admin_owner),
         ("vps_expiry_screen_dates_admin_only",
          test_vps_expiry_screen_dates_admin_only),
         ("vps_expiry_reminders_snooze_nodate_grant_warning",
@@ -427,6 +430,8 @@ def test_backup_auto_tick_and_pinned_found_startup():
     # prepare a real snapshot file with data, then wipe the DB
     T._db_ssh_account(db, "bkpinned1", days=15, password="pw-pin")
     T._approve_user(7777, "Pin", "pin")
+    bs.upsert_user(db, 42, "Deizzen", "")
+    bs.set_user_status(db, 42, "new")
     snap = sn.create_snapshot(db, now="2026-12-18T03:00:00Z")
     db.conn.execute("DELETE FROM accounts")
     db.conn.execute("DELETE FROM bot_users")
@@ -497,6 +502,7 @@ def test_backup_auto_tick_and_pinned_found_startup():
             assert db.conn.execute(
                 "SELECT COUNT(*) FROM accounts WHERE username='bkpinned1'").fetchone()[0] == 1
             assert bs.get_user(db, 7777) is not None
+            assert bs.get_user(db, 42)["status"] == "approved"
             db.close()
         finally:
             for p in patches:
@@ -528,6 +534,7 @@ def test_backup_auto_tick_and_pinned_found_startup():
     # old users-only pinned backup is still restorable
     old_file = src_dir / "bot-users.json"
     old_file.write_text(json.dumps([
+        {"tg_id": 42, "first_name": "Deizzen", "status": "new"},
         {"tg_id": 8801, "first_name": "Old", "status": "approved"},
         {"tg_id": 8802, "first_name": "Old2", "status": "approved"},
     ]))
@@ -558,6 +565,7 @@ def test_backup_auto_tick_and_pinned_found_startup():
         db = DB()
         assert bs.get_user(db, 8801) is not None and bs.get_user(db, 8802) is not None
         assert bs.get_user(db, 8801)["status"] == "approved"
+        assert bs.get_user(db, 42)["status"] == "approved"
         db.close()
     # auto tick: unchanged data = no new backup; changed data = one backup
     _clear_backup_settings()
@@ -626,6 +634,92 @@ def test_backup_auto_tick_and_pinned_found_startup():
     _purge_accounts(["bkpinned1", "bkauto1", "bkauto2", "bkauto3"])
     from stack import state as st
     _state_set(SERVER_MESSAGE="", VPS_EXPIRY="")
+
+
+def test_backup_restore_skips_bot_env_and_keeps_admin_owner():
+    from stack.db import DB
+    from stack import backup_manager as bm, bot_store as bs
+    T = TS
+    T._bot_clean_slate()
+    _clear_backup_settings()
+    _cleanup_backups()
+    # A legacy backup may still contain bot.env with an old ADMIN_ID.
+    # Restoring it must never overwrite bot.env or any secret file.
+    bdir = bm.backups_dir()
+    path = bdir / "backup-legacy-env-test.tar.gz"
+    copied = []
+    try:
+        with tarfile.open(path, "w:gz") as tf:
+            manifest = json.dumps({"version": "1", "kind": "backup"}).encode()
+            mi = tarfile.TarInfo("manifest.json")
+            mi.size = len(manifest)
+            tf.addfile(mi, io.BytesIO(manifest))
+            files = {
+                "etc/deizzen-stack/bot.env": b"BOT_TOKEN=old-token\nADMIN_ID=999999\n",
+                "etc/deizzen-stack/secret.conf": b"BOT_TOKEN=another-old-secret\n",
+                "etc/deizzen-stack/notes.txt": b"keep me\n",
+            }
+            for name, data in files.items():
+                ti = tarfile.TarInfo(name)
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+
+        def fake_copy(src, dst, *args, **kwargs):
+            copied.append(str(dst))
+            return dst
+
+        real_mkdir = Path.mkdir
+
+        def fake_mkdir(self, *args, **kwargs):
+            if str(self).startswith(("/etc/", "/usr/", "/var/")):
+                return None
+            return real_mkdir(self, *args, **kwargs)
+
+        with patch.object(bm, "create_backup", return_value={"filename": "safety.tar.gz"}), \
+             patch.object(bm.shutil, "copy2", side_effect=fake_copy), \
+             patch.object(Path, "mkdir", fake_mkdir):
+            res = bm.restore_backup(path.name, restart_services=False)
+        assert not any(str(d).endswith("bot.env") for d in copied), copied
+        assert not any(str(d).endswith("secret.conf") for d in copied), copied
+        assert any(str(d).endswith("notes.txt") for d in copied), copied
+        assert res["failed_files"] == [], res
+    finally:
+        path.unlink(missing_ok=True)
+        _cleanup_backups()
+    # The admin row is approved as soon as ADMIN_ID is seen, and How It
+    # Works never tells the owner or approved users to request access.
+    api = T._FakeTelegram()
+    bot = T._make_bot(api)
+    bot.handle(T._bot_update(42, "/start", first_name="Deizzen"))
+    db = DB()
+    try:
+        assert bs.get_user(db, 42)["status"] == "approved"
+    finally:
+        db.close()
+    bot.handle(T._bot_cb(42, "h", first_name="Deizzen"))
+    assert "Request Access" not in api.last_text(), api.last_text()
+    assert "You are the owner" in api.last_text(), api.last_text()
+    cbs = T._last_callbacks(api)
+    assert "ra" not in cbs and "up" in cbs and "ap" in cbs, cbs
+    T._assert_button_rules(api.markups()[-1], "owner how")
+    # Even an old Request Access button from an earlier message sends the
+    # owner straight to the owner menu.
+    bot.handle(T._bot_cb(42, "ra", first_name="Deizzen"))
+    cbs = T._last_callbacks(api)
+    assert "ap" in cbs and "ra" not in cbs, cbs
+    T._approve_user(8803, "Ama")
+    api2 = T._FakeTelegram()
+    bot2 = T._make_bot(api2)
+    bot2.handle(T._bot_cb(8803, "h", first_name="Ama"))
+    assert "Request Access" not in api2.last_text(), api2.last_text()
+    assert "ra" not in T._last_callbacks(api2), api2.texts()
+    T._assert_button_rules(api2.markups()[-1], "approved how")
+    api3 = T._FakeTelegram()
+    bot3 = T._make_bot(api3)
+    bot3.handle(T._bot_cb(8804, "h", first_name="New"))
+    assert "Request Access" in api3.last_text(), api3.last_text()
+    assert "ra" in T._last_callbacks(api3), api3.texts()
+    T._bot_clean_slate()
 
 
 # ------------------------------------------------------------------ feature 2

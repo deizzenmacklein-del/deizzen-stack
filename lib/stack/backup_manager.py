@@ -287,6 +287,15 @@ def restore_backup(filename, restart_services=True):
                 for f in ssub.rglob("*"):
                     if not f.is_file(): continue
                     nm = f.name
+                    if subtree == "etc/deizzen-stack":
+                        # Never bring back bot secrets or an old ADMIN_ID.
+                        if nm in ("bot.env", ".bot.env") or nm.endswith(".env"):
+                            continue
+                        try:
+                            if b"BOT_TOKEN" in f.read_bytes()[:4096]:
+                                continue
+                        except OSError:
+                            continue
                     if subtree.endswith("system") and not nm.startswith("deizzen"):
                         continue
                     if subtree.endswith("sites-available") and not nm.startswith("deizzen"):

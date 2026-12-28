@@ -818,7 +818,30 @@ def welcome_markup(role="new"):
     return inline(rows)
 
 
-def how_text():
+def how_text(role="new"):
+    if role == "owner":
+        return (
+            "<b>💡 Getting connected is simple!</b>\n\n"
+            "👑 You are the owner — no access request is needed ✅\n"
+            "1️⃣ Tap 👤 User Panel to open your panel and create accounts.\n"
+            "2️⃣ Tap 🛡️ Admin Panel for users, plans, payments, backups and settings.\n"
+            "3️⃣ Pick 🔐 SSH or 🧬 Xray (Trojan, VLESS or VMess).\n"
+            "4️⃣ Choose your username, password, days, data and devices 😊\n"
+            "5️⃣ Copy your details into HTTP Custom, HTTP Injector or NetMod — v2rayNG works for Trojan, VMess and VLESS too 📲\n"
+            "6️⃣ Connect and enjoy 🌍\n\n"
+            f"🤝 Need a hand? Message DEIZZEN: <code>{OWNER_LINK}</code>"
+        )
+    if role == "approved":
+        return (
+            "<b>💡 Getting connected is simple!</b>\n\n"
+            "✅ Your access is already approved — you can start right away.\n"
+            "1️⃣ Tap 👤 User Panel to open your panel.\n"
+            "2️⃣ Pick 🔐 SSH or 🧬 Xray (Trojan, VLESS or VMess).\n"
+            "3️⃣ Choose your username, password, days, data and devices 😊\n"
+            "4️⃣ Copy your details into HTTP Custom, HTTP Injector or NetMod — v2rayNG works for Trojan, VMess and VLESS too 📲\n"
+            "5️⃣ Connect and enjoy 🌍\n\n"
+            f"🤝 Still stuck? Message DEIZZEN: <code>{OWNER_LINK}</code>"
+        )
     return (
         "<b>💡 Getting connected is simple!</b>\n\n"
         "1️⃣ Tap 🚀 Request Access to ask to join.\n"
@@ -832,7 +855,17 @@ def how_text():
     )
 
 
-def how_markup():
+def how_markup(role="new"):
+    if role == "owner":
+        return inline([
+            [_btn("👤 User Panel", "up"), _btn("🛡️ Admin Panel", "ap")],
+            [_btn("⬅️ Back", "w")],
+        ])
+    if role == "approved":
+        return inline([
+            [_btn("👤 User Panel", "up"), _contact_btn("💬 Contact")],
+            [_btn("⬅️ Back", "w")],
+        ])
     return inline([
         [_btn("🚀 Request Access", "ra")],
         [_contact_btn("💬 Contact")],
@@ -2480,6 +2513,8 @@ class Bot:
             existing = bs.get_user(db, user_id)
             user = bs.upsert_user(db, user_id, first_name, username)
             is_owner = self._is_owner(user_id)
+            if is_owner:
+                user = bs.ensure_owner(db, user_id, first_name, username)
             self._ensure_start_keyboard(chat_id)
 
             cmd = text.split()[0].lower() if text else ""
@@ -2703,6 +2738,8 @@ class Bot:
             from . import bot_store as bs
             user = bs.upsert_user(db, user_id, first_name, username)
             is_owner = self._is_owner(user_id)
+            if is_owner:
+                user = bs.ensure_owner(db, user_id, first_name, username)
             self._ensure_start_keyboard(chat_id)
             status = user.get("status") or "new"
 
@@ -2755,7 +2792,8 @@ class Bot:
                     self._route_home(db, chat_id, message_id, user, is_owner)
             elif data == "h":
                 if is_owner or status in ("new", "approved"):
-                    self._show(chat_id, message_id, how_text(), markup=how_markup())
+                    role = "owner" if is_owner else ("approved" if status == "approved" else "new")
+                    self._show(chat_id, message_id, how_text(role), markup=how_markup(role))
                 else:
                     self._route_home(db, chat_id, message_id, user, is_owner)
             elif data == "ra":
@@ -2972,7 +3010,10 @@ class Bot:
     def _handle_request_access(self, db, chat_id, message_id, user, is_owner):
         from . import bot_store as bs
         status = user.get("status") or "new"
-        if is_owner or status == "approved":
+        if is_owner:
+            self._show_main(db, chat_id, message_id, user, True)
+            return
+        if status == "approved":
             self._show(chat_id, message_id, approved_text(user.get("first_name")),
                        markup=status_markup(user.get("first_name"), "approved"))
             return
@@ -9800,6 +9841,9 @@ class Bot:
     def _run_manual_backup(self, db, chat_id, message_id, admin):
         from . import snapshot as sn, bot_store as bs
         try:
+            bs.ensure_owner(db, int(self.admin_id),
+                            (admin or {}).get("first_name") or "Deizzen",
+                            (admin or {}).get("username") or "")
             snap = sn.create_snapshot(db, notes="telegram bot manual backup")
         except Exception as exc:
             self._show(chat_id, message_id,
@@ -9967,6 +10011,9 @@ class Bot:
             return
         fresh = self._db()
         try:
+            bs.ensure_owner(fresh, int(self.admin_id),
+                            (admin or {}).get("first_name") or "Deizzen",
+                            (admin or {}).get("username") or "")
             self._show_restore_progress(chat_id, message_id,
                                         {"users": "done", "ssh": "run", "xray": "run", "tests": "wait"})
             rebuild = sn.rebuild_from_db(fresh)
@@ -10074,6 +10121,7 @@ class Bot:
         import tempfile
         db = self._db()
         try:
+            bs.ensure_owner(db, int(self.admin_id), "Deizzen", "")
             cnt = sn.counts(db)
             others = db.conn.execute("SELECT COUNT(*) FROM bot_users WHERE tg_id != ?",
                                      (int(self.admin_id),)).fetchone()[0]
@@ -10117,7 +10165,7 @@ class Bot:
                         "created_at": meta.get("created_at") or "",
                         "counts": meta.get("counts") or {}}
             try:
-                bs.upsert_user(db, int(self.admin_id), "Deizzen", "")
+                bs.ensure_owner(db, int(self.admin_id), "Deizzen", "")
             except Exception:
                 pass
             self._save_state(db, int(self.admin_id), {"flow": "backup_found", **info})
@@ -10142,6 +10190,10 @@ class Bot:
         from . import snapshot as sn, bot_store as bs
         db = self._db()
         try:
+            try:
+                bs.ensure_owner(db, int(self.admin_id), "Deizzen", "")
+            except Exception:
+                pass
             if bs.get_setting(db, "backup_auto", "1") == "0":
                 return None
             cnt = sn.counts(db)

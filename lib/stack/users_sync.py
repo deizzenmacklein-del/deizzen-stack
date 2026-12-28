@@ -19,6 +19,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from datetime import datetime, timezone
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -337,6 +338,32 @@ def apply_rows(conn, saved):
             conn.execute(sql, values)
 
 
+def _ensure_owner_row(conn, admin):
+    """Keep the configured ADMIN_ID row approved. Never creates the row."""
+    try:
+        tg_id = int(admin)
+        cols = columns(conn)
+        if "status" not in cols:
+            return False
+        row = conn.execute("SELECT status FROM bot_users WHERE tg_id=?", (tg_id,)).fetchone()
+        if not row or (row["status"] or "") == "approved":
+            return False
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if "updated_at" in cols:
+            conn.execute("UPDATE bot_users SET status='approved', updated_at=? WHERE tg_id=?",
+                         (now, tg_id))
+        else:
+            conn.execute("UPDATE bot_users SET status='approved' WHERE tg_id=?", (tg_id,))
+        conn.commit()
+        return True
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return False
+
+
 def _restore_from_pin(db, client, admin, state, state_file):
     """Restore a pinned backup if one exists. Returns (state, restored, count)."""
     chat = client.call("getChat", {"chat_id": admin})
@@ -358,6 +385,7 @@ def _restore_from_pin(db, client, admin, state, state_file):
         raise ValueError("pinned bot-users.json is not valid JSON") from None
     saved = validate_rows(saved)
     apply_rows(db.conn, saved)
+    _ensure_owner_row(db.conn, admin)
     # Keep the existing pinned backup on a fresh VPS when it already matches
     # the restored database; a later full sync uploads only if data differs.
     new_state = {"ready": True, "msg": pin.get("message_id"), "hash": digest(saved)}
@@ -420,6 +448,7 @@ def run_sync(restore_only=False, enable_timer=False):
             if not state.get("ready"):
                 state, restored, restored_count = _restore_from_pin(
                     db, TelegramClient(token), admin, state, state_file)
+            _ensure_owner_row(conn, admin)
             result = {"ok": True, "configured": True, "restored": restored,
                       "restored_count": restored_count, "saved": False}
             if restore_only:

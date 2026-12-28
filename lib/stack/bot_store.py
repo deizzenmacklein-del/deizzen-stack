@@ -184,6 +184,31 @@ def set_user_status(db, tg_id, status):
     return get_user(db, tg_id)
 
 
+def ensure_owner(db, tg_id, first_name="", username=""):
+    """Create or repair the owner row so ADMIN_ID is never left as 'new'."""
+    ensure_bot_columns(db)
+    user = get_user(db, tg_id)
+    if not user:
+        user = upsert_user(db, tg_id, first_name or "Deizzen", username or "")
+    sets, params = [], []
+    if (user.get("status") or "") != "approved":
+        sets.append("status='approved'")
+    if first_name and not (user.get("first_name") or ""):
+        sets.append("first_name=?")
+        params.append(first_name)
+    if username and not (user.get("username") or ""):
+        sets.append("username=?")
+        params.append(username)
+    if sets:
+        sets.append("updated_at=?")
+        params.append(_now())
+        params.append(int(tg_id))
+        db.conn.execute(f"UPDATE bot_users SET {', '.join(sets)} WHERE tg_id=?", params)
+        db.conn.commit()
+        user = get_user(db, tg_id)
+    return user
+
+
 def request_access(db, tg_id):
     """Move a user to 'pending' (one pending request per user)."""
     user = get_user(db, tg_id)
