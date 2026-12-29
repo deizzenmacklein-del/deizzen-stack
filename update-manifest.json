@@ -1,0 +1,10 @@
+{
+  "runtimeVersion": "1.0.0",
+  "version": "1.0.0",
+  "branch": "preview",
+  "channel": "preview",
+  "groupId": "4e4d9514-49ee-4e7e-9666-9b25b8a8f892",
+  "commit": "917cdcf2a314512c6716f7784d6e9f1dcda4a48a",
+  "publishedAt": "2026-12-29T23:05:08.250Z",
+  "apkRelease": "https://github.com/deizzenmacklein-del/deizzen-stack-android/releases/latest"
+}
