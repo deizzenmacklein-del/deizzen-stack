@@ -11,7 +11,8 @@
     "backgroundColor": "#030918",
     "updates": {
       "checkAutomatically": "ON_LOAD",
-      "fallbackToCacheTimeout": 0
+      "fallbackToCacheTimeout": 0,
+      "url": "https://u.expo.dev/222e43bc-0f09-4c08-a96f-ce7c176270a4"
     },
     "ios": {
       "supportsTablet": true,
@@ -41,8 +42,9 @@
     ],
     "extra": {
       "eas": {
-        "projectId": ""
+        "projectId": "222e43bc-0f09-4c08-a96f-ce7c176270a4"
       }
-    }
+    },
+    "owner": "deizzen"
   }
 }
