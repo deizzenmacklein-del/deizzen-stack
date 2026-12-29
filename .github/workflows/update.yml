@@ -1,0 +1,151 @@
+name: Publish OTA update
+
+# Publishes an over-the-air update with Expo Update (EAS Update) on every push
+# to `preview`. No new APK and no reinstall are needed.
+
+on:
+  push:
+    branches: [preview]
+
+concurrency:
+  group: ota-preview
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    name: Publish OTA update to preview channel
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check for EXPO_TOKEN
+        run: |
+          if [ -z "${{ secrets.EXPO_TOKEN }}" ]; then
+            echo "::error::EXPO_TOKEN is missing. Add it in GitHub: Settings > Secrets and variables > Actions > New repository secret. See README.md."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Setup EAS CLI
+        uses: expo/expo-github-action@v9
+        with:
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Link Expo project (first run only)
+        run: |
+          if ! node -e 'const a=require("./app.json");process.exit(a.expo.extra?.eas?.projectId?0:1)'; then
+            eas init --non-interactive --force
+          fi
+          eas update:configure --non-interactive
+          if [ -n "$(git status --porcelain app.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add app.json
+            git commit -m "chore: link Expo project [skip ci]"
+            git push
+          fi
+
+      - name: Publish OTA update
+        env:
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          MSG=$(printf '%s' "$COMMIT_MSG" | head -n 1)
+          if [ -z "$MSG" ]; then MSG="Update from ${{ github.sha }}"; fi
+          eas update --branch preview --platform android --message "$MSG" --non-interactive --json > update.json 2> update.log || { tail -80 update.log; exit 1; }
+          tail -20 update.log || true
+
+      - name: Read previous manifest
+        run: |
+          if git cat-file -e HEAD:update-manifest.json 2>/dev/null; then
+            git show HEAD:update-manifest.json > update-manifest.prev.json
+          fi
+
+      - name: Write update manifest
+        run: |
+          node - <<'NODE'
+          const fs = require('fs');
+          const app = require('./app.json').expo;
+          let update = {};
+          try {
+            const raw = JSON.parse(fs.readFileSync('update.json', 'utf8'));
+            update = Array.isArray(raw) ? raw[raw.length - 1] : raw;
+          } catch (e) {
+            console.log('Could not read update.json:', e.message);
+          }
+          const [repoOwner, repoName] = (process.env.GITHUB_REPOSITORY || '').split('/');
+          const manifest = {
+            runtimeVersion: app.runtimeVersion || '1.0.0',
+            version: app.version || '1.0.0',
+            branch: 'preview',
+            channel: 'preview',
+            groupId: update?.group || update?.id || null,
+            commit: process.env.GITHUB_SHA,
+            publishedAt: new Date().toISOString(),
+            apkRelease: `https://github.com/${repoOwner}/${repoName}/releases/latest`,
+          };
+          fs.writeFileSync('update-manifest.json', JSON.stringify(manifest, null, 2) + '\n');
+
+          let previousRuntime = '';
+          try {
+            previousRuntime = JSON.parse(fs.readFileSync(process.env.PREVIOUS_MANIFEST || '/dev/null', 'utf8')).runtimeVersion || '';
+          } catch (e) {
+            previousRuntime = '';
+          }
+          const nativeChanged = previousRuntime && previousRuntime !== manifest.runtimeVersion;
+
+          const lines = [
+            '## OTA update published',
+            '',
+            `- App version: \`${manifest.version}\``,
+            `- Native runtime: \`${manifest.runtimeVersion}\``,
+            `- Branch / channel: \`preview\``,
+            `- Update group: \`${manifest.groupId ?? 'unknown'}\``,
+            `- Commit: \`${manifest.commit}\``,
+          ];
+          if (nativeChanged) {
+            lines.push(
+              '',
+              `**Native runtime changed** from \`${previousRuntime}\` to \`${manifest.runtimeVersion}\`. The old APK cannot run this update. A new APK is built by the "Build APK" workflow; install it from Releases. The app also shows "needs a newer APK" when you tap Check for updates.`
+            );
+          }
+          lines.push(
+            '',
+            'To get this update on your phone: open the app, go to **Profile > Check for updates**. The app downloads the update and restarts.',
+            ''
+          );
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join('\n') + '\n');
+
+          if (nativeChanged) {
+            fs.appendFileSync(process.env.GITHUB_ENV, 'NATIVE_CHANGED=true\n');
+          } else {
+            fs.appendFileSync(process.env.GITHUB_ENV, 'NATIVE_CHANGED=false\n');
+          }
+          NODE
+        env:
+          PREVIOUS_MANIFEST: update-manifest.prev.json
+
+      - name: Commit update manifest
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add update-manifest.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: record OTA update [skip ci]"
+            git push
+          fi

@@ -1,0 +1,93 @@
+# Deizzen Stack — Android app
+
+React Native (Expo) client for Deizzen Stack.
+
+**Stage 1 (this version): design only.** The home screen matches `design/home.png` with sample data. There is no server connection. Other tabs show "Coming soon". Profile has **Check for updates** and the current version number.
+
+## What is in the app
+
+- `App.tsx` — fonts (Poppins), splash screen, tab state, hidden status bar (no phone frame, no status bar).
+- `src/components/Background.tsx` — space background: navy gradient, planet with glowing limb, bottom horizon glow, stars. Pure vector, no bitmaps.
+- `src/components/ProfileCard.tsx` — Deizzen User card, Premium pill, "Days Left: 24", camera badge.
+- `src/components/StatRow.tsx` — Server (1) and Online Users (248) cards.
+- `src/components/ServerHealthCard.tsx` — 98% ring, glowing line chart, CPU / RAM / Speed row.
+- `src/components/TileRow.tsx` — Protocols and Quick Actions tiles.
+- `src/components/Header.tsx`, `Logo.tsx`, `GlowCard.tsx` — header, brand mark, vector avatar, glass cards.
+- `src/components/BottomBar.tsx` — Home, Users, center +, Servers, Profile.
+- `src/screens/HomeScreen.tsx` — the home screen (design match).
+- `src/screens/ComingSoonScreen.tsx` — Users, Servers and the center + tab.
+- `src/screens/ProfileScreen.tsx` — profile, version, **Check for updates**.
+- `src/updates.ts` — over-the-air update logic (Expo Update / `expo-updates`).
+- `assets/` — app icon, adaptive icon, splash icon (all generated from the brand mark, small PNGs).
+
+All data on the home screen is sample data (1 server, 248 users, 98%, 32%, 48%, 145 Mbps, 3 notifications, 24 days left).
+
+## Run locally
+
+```sh
+npm install
+npx expo start
+```
+
+Type check: `npx tsc --noEmit`. Web preview (for layout checks only): `npx expo export --platform web --output-dir dist-web`.
+
+## Version and native runtime
+
+- `expo.version` in `app.json` — displayed in Profile (currently `1.0.0`).
+- `expo.runtimeVersion` in `app.json` — tells which APK can run which over-the-air update (currently `1.0.0`).
+- Update channel: `preview` (set in `eas.json` build profile and used by the OTA workflow).
+
+**Bump `runtimeVersion` when native parts change:** add or remove a native module in `package.json`, upgrade Expo SDK or React Native, change `app.json` native settings (icon, splash, permissions, package name, plugins), or change files in `assets/` used by native code. After a bump, the Build APK workflow makes a new APK. JS/TS-only changes need no bump and go out over the air.
+
+## Add EXPO_TOKEN to GitHub Secrets (step by step)
+
+The workflows need an Expo access token. Never put it in a file in this repo.
+
+1. Sign in at https://expo.dev with the account that should own the project.
+2. Open https://expo.dev/settings/access-tokens (Account settings > Access tokens).
+3. Click **Create token**. Give it a name such as `deizzen-stack-android-github` and copy the token. You see it only once.
+4. Open https://github.com/deizzenmacklein-del/deizzen-stack-android in a browser.
+5. Click **Settings** > **Secrets and variables** > **Actions**.
+6. Under **Repository secrets**, click **New repository secret**.
+7. Name it exactly `EXPO_TOKEN`. Paste the token in **Secret**. Click **Add secret**.
+8. Make sure the repository has the `preview` branch. Push or open a pull request to `preview` to start the workflows.
+
+The workflows read the token as `${{ secrets.EXPO_TOKEN }}`. No token, key or password is stored in the code.
+
+## GitHub Actions
+
+### 1. `Build APK` (`.github/workflows/build-apk.yml`)
+
+- Runs on a push to `preview` that changes native files (`app.json`, `eas.json`, `package.json`, `package-lock.json`, `assets/**`) or manually from **Actions > Build APK > Run workflow**.
+- Builds one installable APK with Expo Build (EAS Build, profile `preview`, `buildType: apk`, internal distribution, channel `preview`).
+- Downloads the APK and attaches it to a GitHub Release tagged `apk-r<runtimeVersion>-<run number>`.
+- First run links the Expo project automatically (`eas init`, `eas update:configure`) and commits `projectId` / `updates.url` back to `app.json` (not a secret).
+
+### 2. `Publish OTA update` (`.github/workflows/update.yml`)
+
+- Runs on every push to `preview`.
+- Publishes an Expo Update with `eas update --branch preview --platform android` (JS bundle and assets only).
+- Writes `update-manifest.json` (public, no secrets) with the runtime version and update group, and commits it back with `[skip ci]`.
+- If `runtimeVersion` differs from the previous manifest, the job summary says that a new APK is needed, and the "Build APK" workflow publishes it.
+
+## "Check for updates" in the app
+
+Profile > **Check for updates**:
+
+1. Reads `update-manifest.json` from the `preview` branch.
+2. If the newest update needs a newer native runtime than this APK has, it shows "The newest update needs a newer APK…" and an **Open GitHub Releases** button. It does not download that update.
+3. Otherwise it calls `Updates.checkForUpdateAsync()`. If an update exists, it downloads it with `Updates.fetchUpdateAsync()` and restarts the app with `Updates.reloadAsync()`.
+4. With no update it shows "You have the latest update. Version 1.0.0."
+
+In Expo Go or a development session, updates are disabled, so the app shows that updates work only in the installed APK.
+
+## Mobile data
+
+- No bitmap photos or background images: the background, glow, chart and avatar are vector code. Only the app icon, adaptive icon and splash icon are PNGs (a few KB each).
+- Only 4 Poppins font weights (400, 500, 600, 700) are bundled.
+- OTA updates contain only the Android JS bundle, the fonts and the icon font. No source maps, no iOS bundle.
+- `Runtime` is pinned in `app.json` so Expo Update never sends an incompatible update to an old APK.
+
+## Reference
+
+`deizzenmacklein-del/deizzen-stack` was read only as a reference for naming and protocol names (SSH, Trojan, VLESS, VMess). No code, passwords, tokens, keys or user data were copied from it.
