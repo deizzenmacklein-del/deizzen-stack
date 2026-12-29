@@ -655,6 +655,63 @@ async def _pump_guarded(cr, cw, br, bw, counters=None, peer_port=None):
         for t in (t1, t2):
             if not t.done(): t.cancel()
 
+class _ClientFilter:
+    """Wrap a client reader so only bytes from the real SSH banner on
+    are yielded. Leading HTTP blocks (any verb, any number, split across
+    writes) are consumed and discarded. Bounded so a banner-less client
+    cannot buffer forever.
+    """
+    def __init__(self, reader, prefix=b""):
+        self.reader = reader
+        self.buf = prefix or b""
+        self.found = False
+        self.closed = False
+        self.cap = 65536
+
+    async def read(self, n=65536):
+        if self.closed:
+            return b""
+        while not self.found:
+            if self.buf.startswith(b"SSH-2.0-") or self.buf.startswith(b"SSH-1.99-"):
+                self.found = True
+                break
+            if _is_extra_http_block(self.buf[:CAP]):
+                h_end = self.buf.find(b"\r\n\r\n")
+                if h_end >= 0:
+                    self.buf = self.buf[h_end + 4:]
+                    continue
+                # partial HTTP block: read more
+            elif not _looks_partial_http(self.buf):
+                # Not an HTTP block (and not a partial one): forward as-is.
+                self.found = True
+                break
+            if len(self.buf) >= self.cap:
+                self.closed = True
+                return b""
+            try:
+                chunk = await asyncio.wait_for(self.reader.read(65536), 5.0)
+            except Exception:
+                self.closed = True
+                return b""
+            if not chunk:
+                self.closed = True
+                return b""
+            self.buf += chunk
+        if self.closed:
+            return b""
+        if not self.found:
+            self.closed = True
+            return b""
+        if self.buf:
+            out = self.buf[:n]
+            self.buf = self.buf[n:]
+            return out
+        try:
+            return await self.reader.read(n)
+        except Exception:
+            self.closed = True
+            return b""
+
 async def _handle(cr, cw, th, tp):
     bw = None
     _t0 = None
@@ -777,10 +834,10 @@ async def _handle(cr, cw, th, tp):
             else:
                 cw.write(_tunnel_response(headers) + banner)
             await cw.drain()
-            if extra:
-                leftover = _consume_until_ssh_banner_bytes(extra)
-                if leftover:
-                    bw.write(leftover); await bw.drain()
+            # Do not forward `extra` to sshd here. It may contain
+            # stray HTTP blocks ahead of the real SSH banner; the client
+            # filter below discards them and forwards only SSH bytes.
+            client_filter = _ClientFilter(cr, extra)
         else:
             bw.write(buf); await bw.drain()
         _stage = "pump"
@@ -795,8 +852,12 @@ async def _handle(cr, cw, th, tp):
         # Non-WebSocket tunnels use the HTTP-guarded pump so a late
         # second payload block can never poison sshd, whenever it
         # arrives. WebSocket tunnels keep the plain raw pump.
-        if http and not _is_websocket_upgrade(headers):
-            await _pump_guarded(cr, cw, br, bw, _counters, _backend_port)
+        if http:
+            src = client_filter
+            if _is_websocket_upgrade(headers):
+                await _pump(src, cw, br, bw, _counters, _backend_port)
+            else:
+                await _pump_guarded(src, cw, br, bw, _counters, _backend_port)
         else:
             await _pump(cr, cw, br, bw, _counters, _backend_port)
         _ledger_record(_backend_port, _counters[0][0], _counters[1][0])
