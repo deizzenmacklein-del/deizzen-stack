@@ -17,28 +17,29 @@ import { C } from './src/theme';
 
 SplashScreen.preventAutoHideAsync().catch(() => {});
 
+const SOON = {
+  users: { title: 'Users', icon: 'account-group' },
+  servers: { title: 'Servers', icon: 'server' },
+  plus: { title: 'Quick Actions', icon: 'plus-circle' },
+} as const;
+
 function Root() {
   const insets = useSafeAreaInsets();
   const [tab, setTab] = useState<TabKey>('home');
   const topInset = Math.max(insets.top, 4);
 
-  let screen: React.ReactNode;
-  if (tab === 'home') {
-    screen = <HomeScreen topInset={topInset} />;
-  } else if (tab === 'profile') {
-    screen = <ProfileScreen topInset={topInset} />;
-  } else if (tab === 'users') {
-    screen = <ComingSoonScreen title="Users" icon="account-group" topInset={topInset} />;
-  } else if (tab === 'servers') {
-    screen = <ComingSoonScreen title="Servers" icon="server" topInset={topInset} />;
-  } else {
-    screen = <ComingSoonScreen title="Quick Actions" icon="plus-circle" topInset={topInset} />;
-  }
-
   return (
     <View style={styles.root}>
       <Background />
-      <View style={styles.screen}>{screen}</View>
+      <View style={styles.screen}>
+        {tab === 'home' ? (
+          <HomeScreen topInset={topInset} />
+        ) : tab === 'profile' ? (
+          <ProfileScreen topInset={topInset} />
+        ) : (
+          <ComingSoonScreen {...SOON[tab]} topInset={topInset} />
+        )}
+      </View>
       <BottomBar active={tab} onChange={setTab} />
     </View>
   );

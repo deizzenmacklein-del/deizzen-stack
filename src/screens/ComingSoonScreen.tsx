@@ -20,9 +20,7 @@ export function ComingSoonScreen({ title, icon, topInset }: Props) {
             <MaterialCommunityIcons name={icon as any} size={38} color="#4FC0FF" />
           </View>
           <Text style={styles.comingSoon}>Coming soon</Text>
-          <Text style={styles.sub}>
-            {title} will arrive in a later stage. This screen uses sample data only.
-          </Text>
+          <Text style={styles.sub}>{title} will arrive in a later stage.</Text>
         </GlowCard>
       </View>
     </View>

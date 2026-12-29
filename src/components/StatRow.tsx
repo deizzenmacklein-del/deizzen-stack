@@ -40,6 +40,6 @@ const styles = StyleSheet.create({
   },
   iconWrap: { width: 42, alignItems: 'center' },
   textWrap: { marginLeft: 8, flex: 1 },
-  value: { fontFamily: F.b, fontSize: 25, lineHeight: 30, color: C.white },
+  value: { fontFamily: F.b, fontSize: 27, lineHeight: 32, color: C.white },
   label: { fontFamily: F.r, fontSize: 13, lineHeight: 18, color: C.textDim },
 });

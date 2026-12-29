@@ -8,7 +8,7 @@ export function Header() {
   return (
     <View style={styles.row}>
       <View style={styles.brand}>
-        <CloudStackLogo width={64} height={43} />
+        <CloudStackLogo width={70} height={47} />
         <View style={styles.titleWrap}>
           <Text style={styles.deizzen}>DEIZZEN</Text>
           <Text style={styles.stack}>STACK</Text>
@@ -33,19 +33,19 @@ const styles = StyleSheet.create({
     paddingBottom: 12,
   },
   brand: { flexDirection: 'row', alignItems: 'center' },
-  titleWrap: { marginLeft: 8 },
+  titleWrap: { marginLeft: 7 },
   deizzen: {
     fontFamily: F.b,
-    fontSize: 22,
-    lineHeight: 25,
-    letterSpacing: 0.6,
+    fontSize: 26,
+    lineHeight: 29,
+    letterSpacing: 0.4,
     color: C.white,
   },
   stack: {
     fontFamily: F.b,
-    fontSize: 22,
-    lineHeight: 25,
-    letterSpacing: 1.4,
+    fontSize: 26,
+    lineHeight: 29,
+    letterSpacing: 1.2,
     color: C.cyan,
   },
   bellWrap: { width: 40, height: 40, alignItems: 'center', justifyContent: 'center' },

@@ -3,7 +3,7 @@ import { Linking, Pressable, ScrollView, StyleSheet, Text, View } from 'react-na
 import { LinearGradient } from 'expo-linear-gradient';
 import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
 import { GlowCard } from '../components/GlowCard';
-import { AvatarPortrait } from '../components/Logo';
+import { Avatar } from '../components/Avatar';
 import {
   APP_VERSION,
   CHANNEL,
@@ -69,7 +69,7 @@ export function ProfileScreen({ topInset }: { topInset: number }) {
 
       <GlowCard radius={22} style={styles.card} contentStyle={styles.profileCard}>
         <View style={styles.avatarRing}>
-          <AvatarPortrait size={62} />
+          <Avatar size={62} />
         </View>
         <View style={styles.profileText}>
           <Text style={styles.name}>Deizzen User</Text>

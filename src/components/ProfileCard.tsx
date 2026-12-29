@@ -4,7 +4,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
 import Svg, { Circle, Defs, RadialGradient, Stop } from 'react-native-svg';
 import { GlowCard } from './GlowCard';
-import { AvatarPortrait } from './Logo';
+import { Avatar } from './Avatar';
 import { C, F } from '../theme';
 
 function CardEarth() {
@@ -34,7 +34,7 @@ export function ProfileCard() {
       <CardEarth />
       <View style={styles.avatarOuter}>
         <View style={styles.avatarInner}>
-          <AvatarPortrait size={78} />
+          <Avatar size={72} />
         </View>
         <View style={styles.camBadge}>
           <MaterialCommunityIcons name="camera" size={14} color={C.white} />
@@ -81,9 +81,9 @@ const styles = StyleSheet.create({
   },
   earth: { position: 'absolute', top: 0, right: 0, width: '100%', height: 124 },
   avatarOuter: {
-    width: 94,
-    height: 94,
-    borderRadius: 47,
+    width: 88,
+    height: 88,
+    borderRadius: 44,
     borderWidth: 2,
     borderColor: '#5CBCFF',
     alignItems: 'center',
@@ -96,9 +96,9 @@ const styles = StyleSheet.create({
     elevation: 8,
   },
   avatarInner: {
-    width: 84,
-    height: 84,
-    borderRadius: 42,
+    width: 78,
+    height: 78,
+    borderRadius: 39,
     borderWidth: 1.5,
     borderColor: '#2D8CFF',
     alignItems: 'center',

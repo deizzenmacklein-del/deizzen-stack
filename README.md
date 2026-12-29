@@ -12,13 +12,13 @@ React Native (Expo) client for Deizzen Stack.
 - `src/components/StatRow.tsx` — Server (1) and Online Users (248) cards.
 - `src/components/ServerHealthCard.tsx` — 98% ring, glowing line chart, CPU / RAM / Speed row.
 - `src/components/TileRow.tsx` — Protocols and Quick Actions tiles.
-- `src/components/Header.tsx`, `Logo.tsx`, `GlowCard.tsx` — header, brand mark, vector avatar, glass cards.
+- `src/components/Header.tsx`, `Logo.tsx`, `GlowCard.tsx`, `Avatar.tsx` — header, brand mark, glass cards, sample photo avatar.
 - `src/components/BottomBar.tsx` — Home, Users, center +, Servers, Profile.
 - `src/screens/HomeScreen.tsx` — the home screen (design match).
 - `src/screens/ComingSoonScreen.tsx` — Users, Servers and the center + tab.
 - `src/screens/ProfileScreen.tsx` — profile, version, **Check for updates**.
 - `src/updates.ts` — over-the-air update logic (Expo Update / `expo-updates`).
-- `assets/` — app icon, adaptive icon, splash icon (all generated from the brand mark, small PNGs).
+- `assets/` — app icon, adaptive icon, splash icon (generated from the brand mark) and `avatar.jpg` (sample photo, 256x256, about 9 KB).
 
 All data on the home screen is sample data (1 server, 248 users, 98%, 32%, 48%, 145 Mbps, 3 notifications, 24 days left).
 
@@ -83,7 +83,7 @@ In Expo Go or a development session, updates are disabled, so the app shows that
 
 ## Mobile data
 
-- No bitmap photos or background images: the background, glow, chart and avatar are vector code. Only the app icon, adaptive icon and splash icon are PNGs (a few KB each).
+- The background, glow, chart and brand mark are vector code, not images. The only bitmap is the sample avatar (about 9 KB) plus the icon, adaptive icon and splash icon (a few KB each).
 - Only 4 Poppins font weights (400, 500, 600, 700) are bundled.
 - OTA updates contain only the Android JS bundle, the fonts and the icon font. No source maps, no iOS bundle.
 - `Runtime` is pinned in `app.json` so Expo Update never sends an incompatible update to an old APK.
