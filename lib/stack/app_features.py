@@ -122,6 +122,12 @@ def ensure_schema(db):
         ("trial_ended", "INTEGER NOT NULL DEFAULT 0"),
         ("plan_key", "TEXT NOT NULL DEFAULT ''"),
         ("plan_expires_at", "TEXT"),
+        ("last_seen", "TEXT"),
+        ("bio", "TEXT NOT NULL DEFAULT ''"),
+        ("avatar_url", "TEXT NOT NULL DEFAULT ''"),
+        ("show_online", "INTEGER NOT NULL DEFAULT 1"),
+        ("show_last_active", "INTEGER NOT NULL DEFAULT 1"),
+        ("allow_messages_from", "TEXT NOT NULL DEFAULT 'everyone'"),
     )
     for name, ddl in adds:
         if name not in cols:
@@ -211,6 +217,48 @@ def ensure_schema(db):
             deleted_at TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_community_comments_post ON community_comments(post_id, id);
+        CREATE TABLE IF NOT EXISTS conversations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT NOT NULL DEFAULT 'direct',
+            title TEXT NOT NULL DEFAULT '',
+            created_by INTEGER,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_conversations_updated ON conversations(updated_at);
+        CREATE TABLE IF NOT EXISTS conversation_members (
+            conversation_id INTEGER NOT NULL,
+            acct_id INTEGER NOT NULL,
+            joined_at TEXT NOT NULL,
+            last_read_id INTEGER NOT NULL DEFAULT 0,
+            muted INTEGER NOT NULL DEFAULT 0,
+            pinned INTEGER NOT NULL DEFAULT 0,
+            archived INTEGER NOT NULL DEFAULT 0,
+            wallpaper TEXT NOT NULL DEFAULT '',
+            theme TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (conversation_id, acct_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_conv_members_acct ON conversation_members(acct_id);
+        CREATE TABLE IF NOT EXISTS direct_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id INTEGER NOT NULL,
+            sender_acct_id INTEGER,
+            text TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL DEFAULT 'text',
+            created_at TEXT NOT NULL,
+            deleted_at TEXT,
+            edited_at TEXT,
+            reply_to_id INTEGER,
+            delivery_status TEXT NOT NULL DEFAULT 'sent'
+        );
+        CREATE INDEX IF NOT EXISTS idx_dm_conv_id ON direct_messages(conversation_id, id);
+        CREATE TABLE IF NOT EXISTS message_reactions (
+            message_id INTEGER NOT NULL,
+            acct_id INTEGER NOT NULL,
+            emoji TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (message_id, acct_id, emoji)
+        );
         """
     )
     db.conn.commit()
@@ -261,6 +309,11 @@ def who_from_handler(db, handler):
             # App-only accounts have no join approval step.
             accounts.approve_account(db, acct["id"])
             acct = accounts.get_account(db, acct["id"])
+        try:
+            db.conn.execute("UPDATE app_accounts SET last_seen=? WHERE id=?", (_now(), int(acct["id"])))
+            db.conn.commit()
+        except Exception:
+            pass
         return {
             "blocked": False,
             "kind": "app",
@@ -769,6 +822,16 @@ def handle_get(handler, path: str, db):
         m_comm_comments = re.match(r"^/api/app/community/posts/(\d+)/comments$", path)
         if m_comm_comments:
             return _get_community_comments(handler, db, who, int(m_comm_comments.group(1)))
+        if path == "/api/app/people":
+            return _get_people(handler, db, who)
+        m_user_profile = re.match(r"^/api/app/users/(\d+)/profile$", path)
+        if m_user_profile:
+            return _get_profile_public(handler, db, who, int(m_user_profile.group(1)))
+        if path == "/api/app/conversations":
+            return _get_conversations(handler, db, who)
+        m_conv_msgs = re.match(r"^/api/app/conversations/(\d+)/messages$", path)
+        if m_conv_msgs:
+            return _get_dm_messages(handler, db, who, int(m_conv_msgs.group(1)))
         if path == "/api/app/referrals":
             return _get_referrals(handler, db, who)
         if path.startswith("/api/admin/"):
@@ -799,6 +862,21 @@ def _get_home(handler, db, who):
     try:
         from stack import app_chat
         chat_unread = app_chat.get_unread(db, who.get("acct_id"))
+    except Exception:
+        pass
+    # add DM unread
+    try:
+        acct_id = who.get("acct_id")
+        if acct_id:
+            rows = db.conn.execute(
+                "SELECT m.conversation_id, m.last_read_id FROM conversation_members m WHERE m.acct_id=?", (int(acct_id),)).fetchall()
+            for r in rows:
+                cid = int(r["conversation_id"])
+                lr = int(r["last_read_id"] or 0)
+                c = db.conn.execute(
+                    "SELECT COUNT(*) FROM direct_messages WHERE conversation_id=? AND id>? AND sender_acct_id<>? AND deleted_at IS NULL",
+                    (cid, lr, int(acct_id))).fetchone()[0]
+                chat_unread += int(c or 0)
     except Exception:
         pass
     snap = {}
@@ -1209,6 +1287,8 @@ def handle_post(handler, path: str, db):
             return _post_speedtest(handler, db, who, body)
         if path == "/api/app/profile/timezone":
             return _post_timezone(handler, db, who, body)
+        if path == "/api/app/profile/community":
+            return _post_profile_community(handler, db, who, body)
         if path == "/api/app/profile/alerts":
             return _post_alerts(handler, db, who, body)
         if path == "/api/app/push/register":
@@ -1227,6 +1307,20 @@ def handle_post(handler, path: str, db):
         m_comm_comment = re.match(r"^/api/app/community/posts/(\d+)/comments$", path)
         if m_comm_comment:
             return _post_community_comment(handler, db, who, int(m_comm_comment.group(1)), body)
+        if path == "/api/app/conversations":
+            return _post_conversation(handler, db, who, body)
+        m_conv_send = re.match(r"^/api/app/conversations/(\d+)/messages$", path)
+        if m_conv_send:
+            return _post_dm_message(handler, db, who, int(m_conv_send.group(1)), body)
+        m_conv_read = re.match(r"^/api/app/conversations/(\d+)/read$", path)
+        if m_conv_read:
+            return _post_dm_read(handler, db, who, int(m_conv_read.group(1)), body)
+        m_conv_prefs = re.match(r"^/api/app/conversations/(\d+)/prefs$", path)
+        if m_conv_prefs:
+            return _post_conv_prefs(handler, db, who, int(m_conv_prefs.group(1)), body)
+        m_dm_delete = re.match(r"^/api/app/dm/(\d+)/delete$", path)
+        if m_dm_delete:
+            return _post_dm_delete(handler, db, who, int(m_dm_delete.group(1)))
         if path == "/api/app/chat/read":
             return _post_chat_read(handler, db, who, body)
         m_chat = re.match(r"^/api/app/chat/(\d+)/delete$", path)
@@ -2744,6 +2838,407 @@ def _community_author(who) -> str:
     if not name:
         name = "Member"
     return name[:40]
+
+
+# ---------------------------------------------------------------------------
+# Presence + user discovery (real persistence, polling-based updates).
+# ---------------------------------------------------------------------------
+def _is_online(last_seen) -> bool:
+    dt = _parse_ts(last_seen)
+    if not dt:
+        return False
+    secs = (_now_dt() - dt).total_seconds()
+    # A user is online when seen within the last 90 seconds.
+    return secs <= 90
+
+
+def _people_row(db, acct, me_acct_id) -> dict:
+    last_seen = acct.get("last_seen")
+    show_online = bool(int(acct.get("show_online") or 1))
+    show_last = bool(int(acct.get("show_last_active") or 1))
+    online = _is_online(last_seen) if show_online else None
+    name = str(acct.get("name") or "").strip() or str(acct.get("username") or "").strip() or "Member"
+    return {
+        "id": int(acct["id"]),
+        "username": acct.get("username") or "",
+        "display_name": name,
+        "bio": acct.get("bio") or "",
+        "avatar_url": acct.get("avatar_url") or "",
+        "online": online if show_online else False,
+        "last_seen": last_seen if show_last else None,
+        "show_online": show_online,
+        "is_me": int(acct["id"]) == int(me_acct_id),
+    }
+
+
+def _get_people(handler, db, who):
+    try:
+        from urllib.parse import parse_qs, urlsplit
+        qs = parse_qs(urlsplit(handler.path).query)
+        q = (qs.get("q") or [""])[0].strip().lower()
+        limit = int((qs.get("limit") or ["40"])[0])
+        offset = int((qs.get("offset") or ["0"])[0])
+    except Exception:
+        q = ""
+        limit = 40
+        offset = 0
+    limit = max(1, min(80, limit))
+    offset = max(0, offset)
+    me_acct_id = who.get("acct_id")
+    rows = db.conn.execute(
+        "SELECT * FROM app_accounts WHERE approved=1 ORDER BY last_seen DESC, id ASC LIMIT ? OFFSET ?",
+        (limit + offset + 10, 0)).fetchall()
+    out = []
+    for r in rows:
+        acct = dict(r)
+        if int(acct["id"]) == int(me_acct_id or -1):
+            continue
+        row = _people_row(db, acct, me_acct_id)
+        if q:
+            hay = (row["username"] + " " + row["display_name"] + " " + row["bio"]).lower()
+            if q not in hay:
+                continue
+        out.append(row)
+    # paginate in memory (small scale)
+    total = len(out)
+    page = out[offset:offset + limit]
+    online_now = [p for p in page if p.get("online")]
+    recent = [p for p in page if not p.get("online")]
+    _respond(handler, 200, {
+        "people": page,
+        "online_now": online_now,
+        "recent": recent,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "has_more": offset + limit < total,
+    })
+
+
+def _get_profile_public(handler, db, who, acct_id):
+    acct = accounts.get_account(db, int(acct_id))
+    if not acct:
+        return _err(handler, 404, "user_not_found", "User not found.")
+    me_acct_id = who.get("acct_id")
+    row = _people_row(db, acct, me_acct_id)
+    # include counts
+    post_count = db.conn.execute(
+        "SELECT COUNT(*) FROM community_posts WHERE author_acct_id=? AND deleted_at IS NULL", (int(acct_id),)).fetchone()[0]
+    row["post_count"] = int(post_count or 0)
+    _respond(handler, 200, {"profile": row})
+
+
+def _post_profile_community(handler, db, who, body):
+    acct_id = who.get("acct_id")
+    if not acct_id:
+        return _err(handler, 400, "app_account_required", "Log in again.")
+    fields = []
+    params = []
+    if "display_name" in body or "name" in body:
+        name = str(body.get("display_name") or body.get("name") or "").strip()
+        if name and len(name) <= 60:
+            fields.append("name=?")
+            params.append(name)
+    if "bio" in body:
+        bio = str(body.get("bio") or "").strip()[:280]
+        fields.append("bio=?")
+        params.append(bio)
+    if "avatar_url" in body:
+        fields.append("avatar_url=?")
+        params.append(str(body.get("avatar_url") or "").strip()[:500])
+    if "show_online" in body:
+        fields.append("show_online=?")
+        params.append(1 if body.get("show_online") else 0)
+    if "show_last_active" in body:
+        fields.append("show_last_active=?")
+        params.append(1 if body.get("show_last_active") else 0)
+    if "allow_messages_from" in body:
+        val = str(body.get("allow_messages_from") or "everyone").strip().lower()
+        if val in ("everyone", "followers", "nobody"):
+            fields.append("allow_messages_from=?")
+            params.append(val)
+    if fields:
+        params += [_now(), int(acct_id)]
+        db.conn.execute("UPDATE app_accounts SET " + ",".join(fields) + ", updated_at=? WHERE id=?", params)
+        db.conn.commit()
+    _respond(handler, 200, {"ok": True})
+
+
+# ---------------------------------------------------------------------------
+# Direct messaging (conversations + messages). Polling-based delivery.
+# ---------------------------------------------------------------------------
+def _get_or_create_conversation(db, acct_a, acct_b):
+    # Find an existing direct conversation between the two accounts.
+    rows = db.conn.execute(
+        "SELECT c.id FROM conversations c "
+        "JOIN conversation_members m1 ON m1.conversation_id=c.id AND m1.acct_id=? "
+        "JOIN conversation_members m2 ON m2.conversation_id=c.id AND m2.acct_id=? "
+        "WHERE c.kind='direct'", (int(acct_a), int(acct_b))).fetchall()
+    if rows:
+        return int(rows[0]["id"])
+    now = _now()
+    cur = db.conn.execute(
+        "INSERT INTO conversations(kind, title, created_by, created_at, updated_at) VALUES (?,?,?,?,?)",
+        ("direct", "", int(acct_a), now, now))
+    cid = int(cur.lastrowid)
+    db.conn.execute(
+        "INSERT INTO conversation_members(conversation_id, acct_id, joined_at) VALUES (?,?,?)",
+        (cid, int(acct_a), now))
+    db.conn.execute(
+        "INSERT INTO conversation_members(conversation_id, acct_id, joined_at) VALUES (?,?,?)",
+        (cid, int(acct_b), now))
+    db.conn.commit()
+    return cid
+
+
+def _conv_member(db, conv_id, acct_id):
+    return db.conn.execute(
+        "SELECT * FROM conversation_members WHERE conversation_id=? AND acct_id=?",
+        (int(conv_id), int(acct_id))).fetchone()
+
+
+def _list_conversations(db, who):
+    acct_id = who.get("acct_id")
+    if not acct_id:
+        return []
+    rows = db.conn.execute(
+        "SELECT c.* FROM conversations c "
+        "JOIN conversation_members m ON m.conversation_id=c.id AND m.acct_id=? "
+        "ORDER BY c.updated_at DESC", (int(acct_id),)).fetchall()
+    out = []
+    for r in rows:
+        cid = int(r["id"])
+        # other member
+        other = db.conn.execute(
+            "SELECT a.* FROM conversation_members m JOIN app_accounts a ON a.id=m.acct_id "
+            "WHERE m.conversation_id=? AND m.acct_id<>?", (cid, int(acct_id))).fetchone()
+        other_row = dict(other) if other else None
+        member = _conv_member(db, cid, acct_id)
+        # last message
+        last_msg = db.conn.execute(
+            "SELECT * FROM direct_messages WHERE conversation_id=? ORDER BY id DESC LIMIT 1", (cid,)).fetchone()
+        last = dict(last_msg) if last_msg else None
+        # unread count
+        last_read = int(member["last_read_id"]) if member else 0
+        unread = db.conn.execute(
+            "SELECT COUNT(*) FROM direct_messages WHERE conversation_id=? AND id>? AND sender_acct_id<>? AND deleted_at IS NULL",
+            (cid, last_read, int(acct_id))).fetchone()[0]
+        other_name = ""
+        other_online = False
+        other_last_seen = None
+        if other_row:
+            other_name = str(other_row.get("name") or "").strip() or str(other_row.get("username") or "").strip() or "Member"
+            other_online = _is_online(other_row.get("last_seen")) if int(other_row.get("show_online") or 1) else False
+            other_last_seen = other_row.get("last_seen") if int(other_row.get("show_last_active") or 1) else None
+        out.append({
+            "id": cid,
+            "kind": r["kind"],
+            "title": r["title"] or other_name,
+            "updated_at": r["updated_at"],
+            "other_user": {
+                "id": int(other_row["id"]) if other_row else None,
+                "username": other_row.get("username") if other_row else "",
+                "display_name": other_name,
+                "online": other_online,
+                "last_seen": other_last_seen,
+            } if other_row else None,
+            "last_message": {
+                "id": int(last["id"]),
+                "text": last["text"],
+                "sender_id": last["sender_acct_id"],
+                "created_at": last["created_at"],
+                "mine": int(last["sender_acct_id"]) == int(acct_id),
+            } if last else None,
+            "unread": int(unread or 0),
+            "muted": bool(int(member["muted"]) if member else 0),
+            "pinned": bool(int(member["pinned"]) if member else 0),
+            "archived": bool(int(member["archived"]) if member else 0),
+            "wallpaper": member["wallpaper"] if member else "",
+            "theme": member["theme"] if member else "",
+        })
+    return out
+
+
+def _get_conversations(handler, db, who):
+    convs = _list_conversations(db, who)
+    _respond(handler, 200, {"conversations": convs})
+
+
+def _post_conversation(handler, db, who, body):
+    acct_id = who.get("acct_id")
+    if not acct_id:
+        return _err(handler, 400, "app_account_required", "Log in again.")
+    other_id = body.get("user_id") or body.get("other_id")
+    try:
+        other_id = int(other_id)
+    except (TypeError, ValueError):
+        return _err(handler, 400, "invalid_user", "Pick a user.")
+    if other_id == int(acct_id):
+        return _err(handler, 400, "invalid_user", "Cannot message yourself.")
+    other = accounts.get_account(db, other_id)
+    if not other:
+        return _err(handler, 404, "user_not_found", "User not found.")
+    # privacy: allow_messages_from
+    allow = str(other.get("allow_messages_from") or "everyone")
+    if allow == "nobody":
+        return _err(handler, 403, "messages_disabled", "This user does not accept messages.")
+    cid = _get_or_create_conversation(db, acct_id, other_id)
+    _respond(handler, 200, {"ok": True, "conversation_id": cid})
+
+
+def _get_dm_messages(handler, db, who, conv_id):
+    acct_id = who.get("acct_id")
+    if not acct_id:
+        return _err(handler, 400, "app_account_required", "Log in again.")
+    member = _conv_member(db, conv_id, acct_id)
+    if not member:
+        return _err(handler, 403, "not_a_member", "You are not in this conversation.")
+    try:
+        from urllib.parse import parse_qs, urlsplit
+        qs = parse_qs(urlsplit(handler.path).query)
+        after = (qs.get("after") or [""])[0].strip()
+        after_id = int(after) if after.isdigit() else None
+        limit = int((qs.get("limit") or ["50"])[0])
+    except Exception:
+        after_id = None
+        limit = 50
+    limit = max(1, min(100, limit))
+    if after_id is not None:
+        rows = db.conn.execute(
+            "SELECT * FROM direct_messages WHERE conversation_id=? AND id>? ORDER BY id ASC LIMIT ?",
+            (int(conv_id), after_id, limit)).fetchall()
+    else:
+        rows = db.conn.execute(
+            "SELECT * FROM direct_messages WHERE conversation_id=? ORDER BY id DESC LIMIT ?",
+            (int(conv_id), limit)).fetchall()
+        rows = list(reversed(rows))
+    out = []
+    for r in rows:
+        r = dict(r)
+        reactions = db.conn.execute(
+            "SELECT emoji, acct_id FROM message_reactions WHERE message_id=?", (r["id"],)).fetchall()
+        rx = {}
+        for rr in reactions:
+            rx.setdefault(rr["emoji"], []).append(int(rr["acct_id"]))
+        deleted = bool(r["deleted_at"])
+        out.append({
+            "id": int(r["id"]),
+            "conversation_id": int(r["conversation_id"]),
+            "sender_id": r["sender_acct_id"],
+            "text": "Message removed" if deleted else (r["text"] or ""),
+            "kind": r["kind"],
+            "created_at": r["created_at"],
+            "deleted": deleted,
+            "edited": bool(r["edited_at"]),
+            "mine": int(r["sender_acct_id"]) == int(acct_id),
+            "reply_to_id": r["reply_to_id"],
+            "reactions": rx,
+            "delivery_status": r["delivery_status"],
+        })
+    # latest id
+    latest = db.conn.execute(
+        "SELECT COALESCE(MAX(id),0) FROM direct_messages WHERE conversation_id=?", (int(conv_id),)).fetchone()[0]
+    _respond(handler, 200, {"messages": out, "latest_id": int(latest or 0)})
+
+
+def _post_dm_message(handler, db, who, conv_id, body):
+    acct_id = who.get("acct_id")
+    if not acct_id:
+        return _err(handler, 400, "app_account_required", "Log in again.")
+    member = _conv_member(db, conv_id, acct_id)
+    if not member:
+        return _err(handler, 403, "not_a_member", "You are not in this conversation.")
+    text = str(body.get("text") or "").strip()
+    if not text:
+        return _err(handler, 400, "empty_message", "Type a message first.")
+    if len(text) > 4000:
+        return _err(handler, 400, "message_too_long", "Message is too long.")
+    reply_to = body.get("reply_to_id")
+    try:
+        reply_to = int(reply_to) if reply_to is not None else None
+    except (TypeError, ValueError):
+        reply_to = None
+    now = _now()
+    cur = db.conn.execute(
+        "INSERT INTO direct_messages(conversation_id, sender_acct_id, text, kind, created_at, reply_to_id, delivery_status) VALUES (?,?,?,?,?,?,?)",
+        (int(conv_id), int(acct_id), text, "text", now, reply_to, "sent"))
+    mid = int(cur.lastrowid)
+    db.conn.execute("UPDATE conversations SET updated_at=? WHERE id=?", (now, int(conv_id)))
+    db.conn.commit()
+    _respond(handler, 200, {"ok": True, "message": {
+        "id": mid, "conversation_id": int(conv_id), "sender_id": int(acct_id),
+        "text": text, "kind": "text", "created_at": now, "deleted": False,
+        "edited": False, "mine": True, "reply_to_id": reply_to,
+        "reactions": {}, "delivery_status": "sent",
+    }})
+
+
+def _post_dm_read(handler, db, who, conv_id, body):
+    acct_id = who.get("acct_id")
+    if not acct_id:
+        return _err(handler, 400, "app_account_required", "Log in again.")
+    member = _conv_member(db, conv_id, acct_id)
+    if not member:
+        return _err(handler, 403, "not_a_member", "You are not in this conversation.")
+    last_id = body.get("last_id")
+    try:
+        last_id = int(last_id) if last_id is not None else None
+    except (TypeError, ValueError):
+        last_id = None
+    if last_id is None:
+        row = db.conn.execute("SELECT COALESCE(MAX(id),0) FROM direct_messages WHERE conversation_id=?", (int(conv_id),)).fetchone()
+        last_id = int(row[0]) if row else 0
+    db.conn.execute(
+        "UPDATE conversation_members SET last_read_id=MAX(last_read_id, ?) WHERE conversation_id=? AND acct_id=?",
+        (last_id, int(conv_id), int(acct_id)))
+    db.conn.commit()
+    _respond(handler, 200, {"ok": True, "last_read_id": last_id})
+
+
+def _post_conv_prefs(handler, db, who, conv_id, body):
+    acct_id = who.get("acct_id")
+    if not acct_id:
+        return _err(handler, 400, "app_account_required", "Log in again.")
+    member = _conv_member(db, conv_id, acct_id)
+    if not member:
+        return _err(handler, 403, "not_a_member", "You are not in this conversation.")
+    fields = []
+    params = []
+    for key, col in (("muted", "muted"), ("pinned", "pinned"), ("archived", "archived"), ("wallpaper", "wallpaper"), ("theme", "theme")):
+        if key in body:
+            val = body[key]
+            if key in ("muted", "pinned", "archived"):
+                val = 1 if val else 0
+            fields.append(f"{col}=?")
+            params.append(val)
+    if fields:
+        params += [int(conv_id), int(acct_id)]
+        db.conn.execute(
+            "UPDATE conversation_members SET " + ",".join(fields) + " WHERE conversation_id=? AND acct_id=?",
+            params)
+        db.conn.commit()
+    _respond(handler, 200, {"ok": True})
+
+
+def _post_dm_delete(handler, db, who, msg_id):
+    acct_id = who.get("acct_id")
+    if not acct_id:
+        return _err(handler, 400, "app_account_required", "Log in again.")
+    row = db.conn.execute("SELECT * FROM direct_messages WHERE id=?", (int(msg_id),)).fetchone()
+    if not row:
+        return _err(handler, 404, "message_not_found", "Message not found.")
+    row = dict(row)
+    member = _conv_member(db, row["conversation_id"], acct_id)
+    if not member:
+        return _err(handler, 403, "not_a_member", "You are not in this conversation.")
+    if int(row["sender_acct_id"]) != int(acct_id) and not who.get("admin"):
+        return _err(handler, 403, "not_your_message", "Only the sender or admin can remove this message.")
+    if row["deleted_at"]:
+        _respond(handler, 200, {"ok": True})
+        return
+    db.conn.execute("UPDATE direct_messages SET deleted_at=? WHERE id=?", (_now(), int(msg_id)))
+    db.conn.commit()
+    _respond(handler, 200, {"ok": True})
 
 
 def _get_community_feed(handler, db, who):
