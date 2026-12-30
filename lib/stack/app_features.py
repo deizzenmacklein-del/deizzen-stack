@@ -176,6 +176,11 @@ def ensure_schema(db):
         bs.ensure_topup_table(db)
     except Exception:
         pass
+    try:
+        from stack import app_push
+        app_push.ensure_tables(db)
+    except Exception:
+        pass
 
 
 # --------------------------------------------------------------------------- identity
@@ -491,6 +496,12 @@ def _notify_app(db, app_account_id, kind, text):
             "INSERT INTO app_notifications(app_account_id, kind, text, created_at, seen) "
             "VALUES (?,?,?,?,0)", (app_account_id, kind, text, _now()))
         db.conn.commit()
+    except Exception:
+        pass
+    # Phone push for the same alert (expiry, data, announcements, payment decisions).
+    try:
+        from stack import app_push
+        app_push.notify_app_account(db, int(app_account_id), kind, text)
     except Exception:
         pass
 
@@ -971,6 +982,7 @@ def _get_profile(handler, db, who):
         "unread": sum(1 for n in notes if not n["seen"]),
         "mpesa": M_PESA_NUMBER, "owner": OWNER_HANDLE, "owner_link": OWNER_LINK,
         "whatsapp": WHATSAPP_LINK, "referral_code": _referral_code(db, who),
+        "push": _push_status(db, who),
     })
 
 
@@ -1079,6 +1091,10 @@ def handle_post(handler, path: str, db):
             return _post_timezone(handler, db, who, body)
         if path == "/api/app/profile/alerts":
             return _post_alerts(handler, db, who, body)
+        if path == "/api/app/push/register":
+            return _post_push_register(handler, db, who, body)
+        if path == "/api/app/push/unregister":
+            return _post_push_unregister(handler, db, who, body)
         if path == "/api/app/profile/notifications/seen":
             return _post_notifications_seen(handler, db, who, body)
         if path == "/api/app/profile/terms":
@@ -1610,6 +1626,54 @@ def _post_timezone(handler, db, who, body):
                         (tz_name, _now(), int(aid)))
         db.conn.commit()
     _respond(handler, 200, {"timezone": tz_name})
+
+
+def _push_status(db, who):
+    """Phone push state for the profile screen: devices linked to this app account."""
+    out = {"devices": 0, "available": True}
+    acct_id = who.get("acct_id")
+    if not acct_id:
+        out["available"] = False
+        out["hint"] = "Create an app account to use phone alerts."
+        return out
+    try:
+        from stack import app_push
+        out["devices"] = app_push.count_tokens(db, int(acct_id))
+    except Exception:
+        out["devices"] = 0
+    return out
+
+
+def _post_push_register(handler, db, who, body):
+    acct_id = who.get("acct_id")
+    if not acct_id:
+        return _err(handler, 400, "app_account_required", "Create an app account to use phone alerts.")
+    token = str(body.get("token") or "").strip()
+    platform = str(body.get("platform") or "android").strip().lower()
+    device_id = str(body.get("device_id") or "").strip()
+    try:
+        from stack import app_push
+        devices = app_push.register_token(db, int(acct_id), token, platform, device_id)
+    except ValueError:
+        return _err(handler, 400, "invalid_push_token", "The push token is not valid.")
+    except Exception:
+        return _err(handler, 500, "push_register_failed", "Could not save the push token.")
+    bs.log_activity(db, f"app:{acct_id}", "app.push_register", platform[:20],
+                    f"devices={devices}")
+    return _respond(handler, 200, {"ok": True, "devices": devices})
+
+
+def _post_push_unregister(handler, db, who, body):
+    acct_id = who.get("acct_id")
+    if not acct_id:
+        return _respond(handler, 200, {"ok": True, "devices": 0})
+    try:
+        from stack import app_push
+        devices = app_push.unregister_token(
+            db, int(acct_id), str(body.get("token") or ""), str(body.get("device_id") or ""))
+    except Exception:
+        return _err(handler, 500, "push_unregister_failed", "Could not remove the push token.")
+    return _respond(handler, 200, {"ok": True, "devices": devices})
 
 
 def _post_alerts(handler, db, who, body):

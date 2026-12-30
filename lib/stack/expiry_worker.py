@@ -91,6 +91,13 @@ def main():
             else:
                 failed += 1
                 print(f"FAILED {r['protocol']}/{r['username']}: {r.get('detail','')}", file=sys.stderr)
+        try:
+            from stack import app_push
+            push_sent = app_push.run_expiry_alerts(db)
+            for p in push_sent:
+                print(f"push expiry alert {p['kind']} -> app account {p['app_account_id']}")
+        except Exception as e:
+            print(f"push expiry alert error: {e}", file=sys.stderr)
     finally:
         db.close()
 

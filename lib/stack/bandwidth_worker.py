@@ -33,6 +33,12 @@ def main():
             mark = "SUSPENDED" if r["ok"] else "FAIL"
             print(f"{mark} {r['protocol']}/{r['username']}: "
                   f"used={r['used']} quota={r['quota']}")
+        try:
+            from stack import app_push
+            for p in app_push.run_data_alerts(db):
+                print(f"push data alert {p['kind']} -> app account {p['app_account_id']}")
+        except Exception as e:
+            print(f"push data alert error: {e}", file=sys.stderr)
         return 0
     except Exception as e:
         print(f"worker error: {e}", file=sys.stderr)

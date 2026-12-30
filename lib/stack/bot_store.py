@@ -623,6 +623,12 @@ def notify(db, tg_id, kind, text):
         "INSERT INTO bot_notifications(tg_id,kind,text,created_at,seen) VALUES(?,?,?,?,0)",
         (int(tg_id), kind, text, _now()))
     db.conn.commit()
+    # Phone push for app accounts linked to this Telegram ID. Never raises.
+    try:
+        from stack import app_push
+        app_push.push_for_tg(db, int(tg_id), kind, text)
+    except Exception:
+        pass
 
 
 def has_notification(db, tg_id, kind):
