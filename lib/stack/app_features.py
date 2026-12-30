@@ -90,6 +90,22 @@ def _admin_id():
         return None
 
 
+def _admin_tg_ids(db):
+    """Telegram IDs that hold an admin role: ADMIN_ID plus bot admins/owners."""
+    ids = set()
+    admin_id = _admin_id()
+    if admin_id:
+        ids.add(int(admin_id))
+    try:
+        for r in db.conn.execute(
+                "SELECT tg_id FROM bot_users WHERE status IN ('owner','admin')"):
+            if r["tg_id"]:
+                ids.add(int(r["tg_id"]))
+    except Exception:
+        pass
+    return ids
+
+
 def ensure_schema(db):
     """Make sure migration 17 columns/tables exist (idempotent)."""
     cols = {r[1] for r in db.conn.execute("PRAGMA table_info(app_accounts)")}
@@ -181,6 +197,11 @@ def ensure_schema(db):
         app_push.ensure_tables(db)
     except Exception:
         pass
+    try:
+        from stack import app_chat
+        app_chat.ensure_tables(db)
+    except Exception:
+        pass
 
 
 # --------------------------------------------------------------------------- identity
@@ -197,7 +218,7 @@ def who_from_handler(db, handler):
     ident = _api()._authenticate(handler, db)
     if not ident:
         return None
-    admin_id = _admin_id()
+    admin_ids = _admin_tg_ids(db)
     if "username_lc" in ident:
         acct = accounts.get_account(db, ident["id"])
         if not acct:
@@ -219,7 +240,7 @@ def who_from_handler(db, handler):
             "acct": acct,
             "acct_id": int(acct["id"]),
             "tg_id": tg,
-            "admin": bool(admin_id and tg and tg == int(admin_id)),
+            "admin": bool(tg and int(tg) in admin_ids),
         }
     tg = ident.get("tg_id")
     if not tg:
@@ -236,7 +257,7 @@ def who_from_handler(db, handler):
             return None
     acct_id = int(acct["id"]) if acct else None
     return {"blocked": False, "kind": "tg", "acct": acct, "acct_id": acct_id,
-            "tg_id": tg, "admin": bool(admin_id and tg == int(admin_id))}
+            "tg_id": tg, "admin": bool(tg in admin_ids)}
 
 
 def _plan_row(db, name=None, plan_id=None):
@@ -303,6 +324,8 @@ def _accounts_for(db, who):
 
 
 def _owns(db, who, account_id) -> bool:
+    if who.get("admin"):
+        return True  # admins manage all accounts (same as the Telegram owner panel)
     ids = _own_account_ids(db, who)
     if ids is None:
         return True
@@ -712,6 +735,8 @@ def handle_get(handler, path: str, db):
             return _get_profile(handler, db, who)
         if path == "/api/app/notifications":
             return _get_notifications(handler, db, who)
+        if path == "/api/app/chat":
+            return _get_chat(handler, db, who)
         if path == "/api/app/referrals":
             return _get_referrals(handler, db, who)
         if path.startswith("/api/admin/"):
@@ -738,6 +763,12 @@ def _get_home(handler, db, who):
     except Exception:
         stats = None
     unread = _unread_count(db, who)
+    chat_unread = 0
+    try:
+        from stack import app_chat
+        chat_unread = app_chat.get_unread(db, who.get("acct_id"))
+    except Exception:
+        pass
     snap = {}
     try:
         from stack import state as state_mod
@@ -751,7 +782,7 @@ def _get_home(handler, db, who):
     except Exception:
         pass
     _respond(handler, 200, {
-        "me": me, "health": health, "stats": stats, "unread": unread,
+        "me": me, "health": health, "stats": stats, "unread": unread, "chat_unread": chat_unread,
         "server": snap, "maintenance": maintenance,
         "protocols": [{"key": p, "label": PROTOCOL_LABEL[p]} for p in PROTOCOLS],
         "plans": _plans_public(),
@@ -796,6 +827,11 @@ def _get_account(handler, db, who, account_id):
     if not _owns(db, who, account_id):
         return _err(handler, 403, "not_your_account")
     data = account_detail(db, a, who)
+    data["admin_view"] = bool(who.get("admin"))
+    try:
+        data["owner"] = _owner_label(db, a)
+    except Exception:
+        data["owner"] = ""
     # Pending renewal/topup for this account
     reqs = [dict(r) for r in db.conn.execute(
         "SELECT id, kind, days, gb, status, created_at, decided_at FROM app_requests "
@@ -970,6 +1006,58 @@ def _get_alerts(db, who):
     return prefs
 
 
+def _get_chat(handler, db, who):
+    from urllib.parse import urlsplit, parse_qs
+    from stack import app_chat
+    qs = parse_qs(urlsplit(handler.path).query)
+    after_raw = (qs.get("after") or [""])[0].strip()
+    after = int(after_raw) if after_raw.isdigit() else None
+    messages, latest = app_chat.list_messages(db, who, after)
+    _respond(handler, 200, {
+        "room": app_chat.ROOM, "room_name": app_chat.ROOM_NAME,
+        "messages": messages, "latest_id": latest,
+        "unread": app_chat.get_unread(db, who.get("acct_id")),
+        "can_moderate": bool(who.get("admin")),
+        "me": {"id": who.get("acct_id"), "name": app_chat._sender_name(db, who)},
+    })
+
+
+def _post_chat(handler, db, who, body):
+    from stack import app_chat
+    message, err = app_chat.send_message(db, who, body.get("text"))
+    if err == "too_fast":
+        return _err(handler, 429, "too_fast", "Slow down. You are sending messages too fast.")
+    if err == "message_too_long":
+        return _err(handler, 400, "message_too_long", "Message is too long. Keep it under 1000 characters.")
+    if err:
+        return _err(handler, 400, err, "Type a message first." if err == "empty_message" else "Create an app account to chat.")
+    _respond(handler, 200, {"ok": True, "message": message})
+
+
+def _post_chat_read(handler, db, who, body):
+    from stack import app_chat
+    last_id = _int_field(body, "last_id", 0) or 0
+    if not last_id:
+        _, last_id = app_chat.list_messages(db, who, limit=1)
+    unread = app_chat.mark_read(db, who, last_id)
+    _respond(handler, 200, {"ok": True, "unread": unread})
+
+
+def _post_chat_delete(handler, db, who, msg_id):
+    from stack import app_chat
+    ok, err = app_chat.delete_message(db, who, msg_id)
+    if err == "message_not_found":
+        return _err(handler, 404, "message_not_found", "That message is gone.")
+    if err == "not_your_message":
+        return _err(handler, 403, "not_your_message", "Only the sender or the admin can remove this message.")
+    if who.get("admin"):
+        try:
+            bs.log_activity(db, f"tg:{who.get('tg_id')}", "admin.chat_delete", f"msg:{msg_id}")
+        except Exception:
+            pass
+    _respond(handler, 200, {"ok": True})
+
+
 def _get_profile(handler, db, who):
     me = _me_payload(db, who)
     ps = plan_state(db, who)
@@ -1097,6 +1185,13 @@ def handle_post(handler, path: str, db):
             return _post_push_unregister(handler, db, who, body)
         if path == "/api/app/profile/notifications/seen":
             return _post_notifications_seen(handler, db, who, body)
+        if path == "/api/app/chat":
+            return _post_chat(handler, db, who, body)
+        if path == "/api/app/chat/read":
+            return _post_chat_read(handler, db, who, body)
+        m_chat = re.match(r"^/api/app/chat/(\d+)/delete$", path)
+        if m_chat:
+            return _post_chat_delete(handler, db, who, int(m_chat.group(1)))
         if path == "/api/app/profile/terms":
             return _post_terms(handler, db, who, body)
         if path.startswith("/api/admin/"):
@@ -1391,6 +1486,28 @@ def _post_account_action(handler, db, who, account_id, body):
             if mbps is None or mbps < 0:
                 return _err(handler, 400, "invalid_speed", "Speed must be 0 (unlimited) or more.")
             result = al.edit_limits(db, proto, username, speed_mbps=mbps)
+        elif action in ("add_days", "reduce_days"):
+            days = _int_field(body, "days") or 0
+            if days < 1 or days > 365:
+                return _err(handler, 400, "invalid_days", "Days must be 1 to 365.")
+            delta = days if action == "add_days" else -days
+            result = al.adjust_expiry(db, proto, username, delta)
+        elif action == "topup":
+            if not who.get("admin"):
+                return _err(handler, 403, "forbidden", "Only the admin can apply a top-up directly.")
+            gb = _float_field(body, "gb")
+            if gb is None or gb <= 0 or gb > 5000:
+                return _err(handler, 400, "invalid_gb", "Enter data in GB.")
+            result = al.edit_limits(db, proto, username, add_quota_gb=gb)
+            try:
+                fresh_status = (_find_account(db, account_id) or {}).get("status")
+                if fresh_status == "suspended":
+                    if proto == "ssh":
+                        al.turn_on_ssh(db, username)
+                    else:
+                        al.set_xray_account_enabled(db, proto, username, True)
+            except Exception:
+                pass
         elif action == "delete":
             if body.get("confirm") is not True:
                 return _err(handler, 400, "confirm_required", "Confirm before deleting an account.")
@@ -2212,13 +2329,9 @@ def _admin_post(handler, db, who, path, body):
             res = al.adjust_expiry(db, a["protocol"], a["username"], delta)
             bs.log_activity(db, f"tg:{who.get('tg_id')}", f"admin.{action}", a["username"], f"days={days}")
             return _respond(handler, 200, {"ok": True, "result": res})
-        if action in ("on", "off"):
-            if a["protocol"] == "ssh":
-                res = al.turn_on_ssh(db, a["username"]) if action == "on" else al.turn_off_ssh(db, a["username"])
-            else:
-                res = al.set_xray_account_enabled(db, a["protocol"], a["username"], action == "on")
-            return _respond(handler, 200, {"ok": True, "result": res})
-        return _err(handler, 400, "invalid_action")
+        # Every other account action is the same as the account owner uses in the app;
+        # the admin role may act on any account.
+        return _post_account_action(handler, db, who, account_id, body)
 
     if path.startswith("/api/admin/orders/") and path.endswith("/decide"):
         parts = path.split("/")
