@@ -75,6 +75,15 @@ def create_pairing(db, code: str, source: str):
     return raw_code
 
 
+def _bot_url() -> str:
+    uname = (
+        os.environ.get("DEIZZEN_BOT_USERNAME")
+        or os.environ.get("BOT_USERNAME")
+        or ""
+    ).strip().lstrip("@")
+    return "https://t.me/" + uname if uname else ""
+
+
 def create_pairing_request(db, key: str = "app"):
     """Create a one-time 6-digit code and a phone-only secret.
 
@@ -109,6 +118,7 @@ def create_pairing_request(db, key: str = "app"):
             "pairing_id": "%d.%s" % (cur.lastrowid, source),
             "code": code,
             "expires_in": PAIRING_TTL_SECONDS,
+            "bot_url": _bot_url(),
         }
     raise RuntimeError("could not create code")
 
