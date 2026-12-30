@@ -62,7 +62,7 @@ The workflows read the token as `${{ secrets.EXPO_TOKEN }}`. No token, key or pa
 - Builds one installable APK with Expo Build (EAS Build, profile `preview`, `buildType: apk`, internal distribution, channel `preview`).
 - Downloads the APK, checks its signature, and attaches it to a GitHub Release tagged `apk-r<runtimeVersion>-<run number>`.
 - First run links the Expo project automatically (`eas init`, `eas update:configure`) and commits `projectId` / `updates.url` back to `app.json` (not a secret).
-- Manual runs can pick the `emulator` profile. That builds an x86_64 test APK for the Android emulator and uploads it as a workflow artifact. It does not create a Release.
+- Manual runs can pick the `armeabi-v7a` profile (32-bit APK, same signing key) or the `emulator` profile. The emulator profile builds an x86_64 test APK for the Android emulator and uploads it as a workflow artifact. It does not create a Release.
 
 ## APK size, CPU type and signing
 

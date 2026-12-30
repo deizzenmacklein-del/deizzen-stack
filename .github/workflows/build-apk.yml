@@ -4,9 +4,9 @@ name: Build APK
 # GitHub Release. Runs on a push to `preview` that touches native files, or
 # manually from the Actions tab.
 #
-# Manual runs can pick the `emulator` profile: that builds an x86_64 test APK
-# for the Android emulator and uploads it as a workflow artifact. It does not
-# create a GitHub Release.
+# Manual runs can pick the `armeabi-v7a` profile (32-bit APK) or the `emulator`
+# profile (x86_64 test APK for the Android emulator, uploaded as a workflow
+# artifact and not published as a Release).
 
 on:
   push:
@@ -22,11 +22,12 @@ on:
   workflow_dispatch:
     inputs:
       build_profile:
-        description: 'EAS build profile (preview = release APK, emulator = x86_64 test APK)'
+        description: 'EAS build profile (preview = arm64 APK, armeabi-v7a = 32-bit APK, emulator = x86_64 test APK)'
         default: 'preview'
         type: choice
         options:
           - preview
+          - armeabi-v7a
           - emulator
 
 concurrency:
@@ -176,7 +177,7 @@ jobs:
           fi
 
       - name: Upload test APK artifact
-        if: ${{ env.BUILD_PROFILE != 'preview' }}
+        if: ${{ env.BUILD_PROFILE == 'emulator' }}
         uses: actions/upload-artifact@v4
         with:
           name: apk-${{ env.BUILD_PROFILE }}-${{ github.run_number }}
@@ -184,7 +185,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        if: ${{ env.BUILD_PROFILE == 'preview' }}
+        if: ${{ env.BUILD_PROFILE != 'emulator' }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: apk-r${{ env.RUNTIME }}-${{ github.run_number }}
@@ -208,7 +209,7 @@ jobs:
           make_latest: true
 
       - name: Write job summary
-        if: ${{ env.BUILD_PROFILE == 'preview' }}
+        if: ${{ env.BUILD_PROFILE != 'emulator' }}
         run: |
           {
             echo "## APK release published"
