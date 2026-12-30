@@ -11,6 +11,8 @@
 # units in /etc/systemd/system). It never runs git in /opt, never deletes
 # extra installed files, and never touches /etc/deizzen-stack configs or the
 # database except an additive migration (v15) and /etc/deizzen-stack/app-api.env.
+# lib/stack/ssh_http.py is NOT installed from the repo: the installed copy stays
+# untouched (the ssh_http change is reviewed and deployed separately).
 #
 # It never touches deizzen-hostintel or deizzen-ssh-http.
 set -euo pipefail
@@ -80,6 +82,8 @@ import sys
 COPY_DIRS = ("lib", "bin", "tests", "docs", "systemd")
 COPY_FILES = ("README.md", "LICENSE", ".gitignore")
 SKIP_NAMES = {"__pycache__", ".git"}
+# Never copied: the installed copy stays as it is on the server.
+SKIP_FILES = {"lib/stack/ssh_http.py"}
 
 
 def _strip_comments(text):
@@ -207,7 +211,10 @@ def iter_repo_files(repo):
             for name in sorted(filenames):
                 if name.endswith(".pyc") or name in SKIP_NAMES:
                     continue
-                yield os.path.relpath(os.path.join(dirpath, name), repo)
+                rel = os.path.relpath(os.path.join(dirpath, name), repo)
+                if rel in SKIP_FILES:
+                    continue
+                yield rel
     for name in COPY_FILES:
         if os.path.isfile(os.path.join(repo, name)):
             yield name
@@ -216,6 +223,13 @@ def iter_repo_files(repo):
 def cmd_diff(repo, app):
     out = []
     repo_files = list(iter_repo_files(repo))
+    for rel in sorted(SKIP_FILES):
+        if os.path.isfile(os.path.join(repo, rel)):
+            dst = os.path.join(app, rel)
+            same = os.path.isfile(dst) and open(os.path.join(repo, rel), "rb").read() == open(dst, "rb").read()
+            note = ("installed copy kept, not replaced" if os.path.isfile(os.path.join(app, rel))
+                    else "not installed and left absent")
+            out.append(("SKIP", rel, note, same))
     for rel in repo_files:
         src = os.path.join(repo, rel)
         dst = os.path.join(app, rel)
@@ -227,7 +241,7 @@ def cmd_diff(repo, app):
                     out.append(("DIFF", rel))
             except OSError:
                 out.append(("DIFF", rel))
-    seen = set(repo_files)
+    seen = set(repo_files) | set(SKIP_FILES)
     for sub in COPY_DIRS:
         root = os.path.join(app, sub)
         if not os.path.isdir(root):
@@ -240,7 +254,13 @@ def cmd_diff(repo, app):
                 rel = os.path.relpath(os.path.join(dirpath, name), app)
                 if rel not in seen:
                     out.append(("LOCAL", rel))
-    print(json.dumps([{"kind": k, "path": p} for k, p in out]))
+    rows = []
+    for item in out:
+        if len(item) == 2:
+            rows.append({"kind": item[0], "path": item[1], "note": "", "same": False})
+        else:
+            rows.append({"kind": item[0], "path": item[1], "note": item[2], "same": item[3]})
+    print(json.dumps(rows))
 
 
 def cmd_sync(repo, app):
@@ -407,6 +427,7 @@ diff_kind() { printf '%s' "$DIFF_JSON" | "$PY" -c "import sys,json; d=json.load(
 DIFF_DIFF=$(diff_kind DIFF)
 DIFF_NEW=$(diff_kind NEW)
 DIFF_LOCAL=$(diff_kind LOCAL)
+DIFF_SKIP=$(printf '%s' "$DIFF_JSON" | "$PY" -c "import sys,json; d=json.load(sys.stdin); print('\n'.join(('same as repo' if x['same'] else 'differs from repo')+': '+x['path'] for x in d if x['kind']=='SKIP'))")
 count_lines() { if [ -z "$1" ]; then echo 0; else printf '%s\n' "$1" | wc -l | tr -d ' '; fi; }
 N_DIFF=$(count_lines "$DIFF_DIFF")
 N_NEW=$(count_lines "$DIFF_NEW")
@@ -465,6 +486,8 @@ print_plan() {
   if [ -n "$DIFF_NEW" ]; then printf '%s\n' "$DIFF_NEW" | sed 's/^/   NEW    /'; fi
   echo " installed-only files ($N_LOCAL) - kept untouched:"
   if [ -n "$DIFF_LOCAL" ]; then printf '%s\n' "$DIFF_LOCAL" | sed 's/^/   LOCAL  /'; fi
+  echo " kept as installed (not installed from repo):"
+  if [ -n "$DIFF_SKIP" ]; then printf '%s\n' "$DIFF_SKIP" | sed 's/^/   SKIP   /'; fi
   echo " systemd units to install/refresh  :${UNITS_TO_INSTALL:- none}"
   echo " /usr/local/bin/deizzen-users-sync : $([ "$USERS_SYNC_CHANGED" = 1 ] && echo 'will be refreshed' || echo 'unchanged')"
   echo " /usr/local/bin/menu symlink       : $([ "$MENU_CHANGED" = 1 ] && echo "will point to $APP_DIR/bin/menu" || echo 'unchanged')"
@@ -474,7 +497,7 @@ print_plan() {
   echo " new unit                          : $UNIT (runs $APP_DIR/lib/stack/app_api.py)"
   echo " nginx change                      : add /api location to $SERVING_FILE only, then nginx -t and reload"
   echo " bot                               : $BOT_SERVICE restore users, restart, check active"
-  echo " not touched                       : neverbandits, deizzen-hostintel, deizzen-ssh-http, other nginx locations"
+  echo " not touched                       : neverbandits, deizzen-hostintel, deizzen-ssh-http, installed lib/stack/ssh_http.py, other nginx locations"
   echo " checks                            : $LOCAL_URL and $PUBLIC_URL must return 200"
   echo " backups                           : $BACKUP_ROOT/<utc-time>/ (opt, database, units, nginx site, env)"
   echo " rollback                          : $BACKUP_ROOT/<utc-time>/rollback.sh (runs automatically on error)"
@@ -516,6 +539,11 @@ if [ -L "$MENU_LINK" ]; then readlink "$MENU_LINK" > "$BK/menu-link"; elif [ -e 
 if [ -f "$APP_ENV" ]; then cp -a "$APP_ENV" "$BK/app-api.env"; touch "$BK/had-app-env"; fi
 printf '%s\n' "$DIFF_DIFF" > "$BK/differing-files.txt"
 cp "$WORK/tools.py" "$BK/tools.py"
+if [ -f "$APP_DIR/lib/stack/ssh_http.py" ]; then
+  mkdir -p "$BK/kept"
+  cp -p "$APP_DIR/lib/stack/ssh_http.py" "$BK/kept/ssh_http.py"
+  sha256sum "$APP_DIR/lib/stack/ssh_http.py" > "$BK/ssh_http.py.sha256"
+fi
 
 cat > "$BK/rollback.sh" <<ROLLBACK
 #!/usr/bin/env bash
@@ -533,7 +561,7 @@ rm -f "\$SYSTEMD_DIR/\$APP_SERVICE"
 say "stopping bot for the database restore"
 systemctl stop "\$BOT_SERVICE" 2>/dev/null || true
 
-say "restoring /opt install"
+say "restoring /opt install (this also puts back the installed lib/stack/ssh_http.py)"
 rm -rf "\$APP_DIR"
 cp -a "\$BK/opt" "\$APP_DIR"
 
@@ -623,6 +651,10 @@ if [ -f "$REPO/requirements.txt" ] && [ -s "$REPO/requirements.txt" ]; then
 fi
 log "checking imports for new code (no new third-party packages; stdlib only)"
 PYTHONPATH="$APP_DIR/lib" "$PY" -c "import stack.app_api, stack.telegram_bot, stack.updater, stack.health, stack.online, stack.state, stack.paid_flow, sqlite3; print('[stage2] imports OK')"
+if [ -f "$BK/ssh_http.py.sha256" ]; then
+  sha256sum -c --status "$BK/ssh_http.py.sha256" || fail "installed lib/stack/ssh_http.py changed unexpectedly"
+  log "installed lib/stack/ssh_http.py is unchanged (not installed from repo)"
+fi
 
 # ----------------------------------------------------------- env + migrate ---
 log "writing $APP_ENV (mode 600; secrets are generated once and never printed)"
