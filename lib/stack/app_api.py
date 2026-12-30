@@ -1,0 +1,443 @@
+# app_api.py — Stage 2 app API: pairing codes, tokens, /api/me, /api/health, /api/stats, /api/notifications/unread
+# Loaded by lib/stack/__init__.py; live on panel.deizzen.net/api behind nginx. Secrets via env (never committed).
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import time
+from datetime import datetime, timezone, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import stack.db as _db
+import stack.health as _health
+import stack.online as _online
+import stack.state as _state
+from stack.bot_emoji import EMOJI as _E
+from stack.bot_store import get_setting, set_setting
+from stack.paid_flow import get_subscription, days_left, plan as _plan
+
+APP_API_PORT = int(os.environ.get("DEIZZEN_APP_API_PORT", "8443"))
+APP_API_HOST = os.environ.get("DEIZZEN_APP_API_HOST", "127.0.0.1")
+PAIRING_SECRET = os.environ.get("DEIZZEN_PAIRING_SECRET", "")
+TOKEN_SECRET = os.environ.get("DEIZZEN_TOKEN_SECRET", "")
+APP_API_MIGRATION_VERSION = 15
+PAIRING_TTL_SECONDS = 300  # 5 minutes
+PAIRING_RATE_LIMIT = int(os.environ.get("DEIZZEN_PAIRING_RATE_LIMIT", "5"))
+PAIRING_RATE_WINDOW = int(os.environ.get("DEIZZEN_PAIRING_RATE_WINDOW", "60"))
+
+_last_speed_result_lock = False
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _hash_pairing_code(code: str, secret: str) -> str:
+    return hashlib.sha256(f"{code}\x00{secret}".encode()).hexdigest()
+
+
+def _rate_limited(key: str) -> bool:
+    """Return True if the key has exceeded the pairing rate limit."""
+    now = time.time()
+    # We keep an in-memory window; not persisted across restarts (acceptable for rate limiting).
+    window = _rate_limited._window
+    if not hasattr(_rate_limited, "_window"):
+        _rate_limited._window = {}
+    win = _rate_limited._window
+    now_ts = now
+    # prune
+    win = {k: ts for k, ts in win.items() if ts > now_ts - PAIRING_RATE_WINDOW}
+    _rate_limited._window = win
+    cnt = sum(1 for ts in win.values() if ts > now_ts - PAIRING_RATE_WINDOW)
+    return cnt >= PAIRING_RATE_LIMIT
+
+
+def create_pairing(db, code: str, source: str):
+    if not PAIRING_SECRET:
+        raise RuntimeError("DEIZZEN_PAIRING_SECRET is not set")
+    raw_code = secrets.token_urlsafe(6)
+    hashed = _hash_pairing_code(raw_code, PAIRING_SECRET)
+    expires_at_dt = datetime.now(timezone.utc) + timedelta(seconds=PAIRING_TTL_SECONDS)
+    now_str = _now_iso()
+    expires_at_str = expires_at_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    db.conn.execute(
+        """INSERT INTO app_pairings (code_hash, source, created_at, expires_at, status)
+           VALUES (?,?,?,?,?)""",
+        (hashed, source, now_str, expires_at_str, "pending"),
+    )
+    db.conn.commit()
+    return raw_code
+
+
+def confirm_pairing(db, code: str, tg_id: int):
+    if not PAIRING_SECRET:
+        raise RuntimeError("DEIZZEN_PAIRING_SECRET is not set")
+    hashed = _hash_pairing_code(str(code), PAIRING_SECRET)
+    cur = db.conn.execute(
+        """UPDATE app_pairings
+           SET tg_id=?, status='confirmed', confirmed_at=?
+           WHERE code_hash=? AND status='pending'
+           AND created_at <= ? AND expires_at > ?""",
+        (int(tg_id), _now_iso(), hashed, _now_iso(), _now_iso()),
+    )
+    db.conn.commit()
+    return cur.rowcount > 0
+
+
+def consume_pairing(db, code: str):
+    if not PAIRING_SECRET:
+        raise RuntimeError("DEIZZEN_PAIRING_SECRET is not set")
+    hashed = _hash_pairing_code(str(code), PAIRING_SECRET)
+    cur = db.conn.execute(
+        """UPDATE app_pairings
+           SET status='consumed'
+           WHERE code_hash=? AND status='pending'""",
+        (hashed,),
+    )
+    db.conn.commit()
+    return cur.rowcount > 0
+
+
+def create_token(db, pairing_id: int, source: str) -> str:
+    cur = db.conn.execute(
+        "SELECT id, source, status, expires_at FROM app_pairings WHERE id=?",
+        (pairing_id,),
+    )
+    pairing = cur.fetchone()
+    if not pairing:
+        raise RuntimeError("pairing not found")
+    if pairing["status"] != "confirmed":
+        raise RuntimeError("pairing not confirmed")
+    if pairing["source"] != source:
+        raise RuntimeError("source mismatch")
+    if not pairing["expires_at"] or pairing["expires_at"] <= _now_iso():
+        raise RuntimeError("pairing expired")
+    token = secrets.token_urlsafe(48)
+    token_hash = hashlib.sha256(f"{token}\x00{TOKEN_SECRET}".encode()).hexdigest()
+    now_str = _now_iso()
+    db.conn.execute(
+        """INSERT INTO app_tokens (pairing_id, token_hash, source, created_at, revoked_at)
+           VALUES (?,?,?,?,?)""",
+        (pairing_id, token_hash, source, now_str, None),
+    )
+    db.conn.commit()
+    return token
+
+
+def verify_token(db, token: str) -> dict | None:
+    if not TOKEN_SECRET:
+        raise RuntimeError("DEIZZEN_TOKEN_SECRET is not set")
+    token_hash = hashlib.sha256(f"{token}\x00{TOKEN_SECRET}".encode()).hexdigest()
+    cur = db.conn.execute(
+        """SELECT a.id, a.pairing_id, a.source, a.created_at, a.revoked_at, p.tg_id
+           FROM app_tokens a JOIN app_pairings p ON p.id = a.pairing_id
+           WHERE a.token_hash=? AND a.revoked_at IS NULL
+           AND p.status='confirmed' AND p.expires_at > ?""",
+        (token_hash, _now_iso()),
+    )
+    row = cur.fetchone()
+    if not row:
+        return None
+    return {
+        "id": row["id"],
+        "pairing_id": row["pairing_id"],
+        "source": row["source"],
+        "created_at": row["created_at"],
+        "tg_id": row["tg_id"],
+    }
+
+
+def revoke_token(db, token: str) -> bool:
+    if not TOKEN_SECRET:
+        raise RuntimeError("DEIZZEN_TOKEN_SECRET is not set")
+    token_hash = hashlib.sha256(f"{token}\x00{TOKEN_SECRET}".encode()).hexdigest()
+    cur = db.conn.execute(
+        """UPDATE app_tokens
+           SET revoked_at=?
+           WHERE token_hash=? AND revoked_at IS NULL""",
+        (_now_iso(), token_hash),
+    )
+    db.conn.commit()
+    return cur.rowcount > 0
+
+
+def me_data(db, tg_id: int) -> dict:
+    user = db.conn.execute(
+        "SELECT tg_id, first_name, username, status, plan_id FROM bot_users WHERE tg_id=?",
+        (tg_id,),
+    ).fetchone()
+    if not user:
+        return {"tg_id": tg_id, "is_signed_in": False, "error": "Not available"}
+    sub = get_subscription(db, tg_id)
+    days = days_left(sub) if sub else 0
+    plan_key = sub.get("plan_key") if sub else None
+    plan = _plan(plan_key) if plan_key else None
+    tier = "free"
+    if sub and sub.get("status") == "active":
+        tier = "premium"
+    elif user["status"] == "owner":
+        tier = "owner"
+    return {
+        "tg_id": user["tg_id"],
+        "first_name": user["first_name"] or "\u2014",
+        "username": user["username"] or "",
+        "status": user["status"] or "new",
+        "tier": tier,
+        "plan": plan["label"] if plan else ((sub or {}).get("plan_label") or ""),
+        "days_left": days,
+        "subscription_active": bool(sub and sub.get("status") == "active"),
+    }
+
+
+def health_data() -> dict:
+    passed, total, pct = _health.score()
+    server_up = _server_up()
+    mph = _last_speed_mph()
+    return {
+        "score_percent": pct,
+        "checks_passed": passed,
+        "checks_total": total,
+        "server_up": server_up,
+        "speed_mbps": mph,
+    }
+
+
+
+def _server_up() -> bool:
+    try:
+        # health.score returns (passed, total, pct); server_up derived from checks if available.
+        passed, total, pct = _health.score()
+        # If health exposes a server_up check, use it; else assume True when checks run.
+        if hasattr(_health, "server_up"):
+            return _health.server_up()
+        # best-effort: treat server as up if score can be computed (no exception).
+        return True
+    except Exception:
+        return False
+
+
+def _last_speed_mph() -> float | None:
+    global _last_speed_result_lock
+    if _last_speed_result_lock:
+        return _last_speed_result_lock
+    try:
+        from . import speed_liver as _speed_liver
+        mph = _speed_liver.public_state().get("download_mbps")
+        if mph is not None:
+            _last_speed_result_lock = mph
+            return mph
+    except Exception:
+        pass
+    try:
+        from . import speed_live as _speed_live
+        mph = _speed_live.public_state().get("download_mbps")
+        if mph is not None:
+            _last_speed_result_lock = mph
+            return mph
+    except Exception:
+        pass
+    return None
+
+
+
+def _state_snapshot(db):
+    try:
+        if hasattr(_state, "snapshot"):
+            return _state.snapshot(db)
+        # fallback: derive from known tables
+        n_active = db.conn.execute("SELECT COUNT(*) FROM accounts WHERE active=1").fetchone()[0]
+        n_total = db.conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0]
+        return {"server_count": 1, "active_accounts": n_active, "total_accounts": n_total}
+    except Exception:
+        return {"server_count": 1, "active_accounts": 0, "total_accounts": 0}
+
+def stats_data(db, tg_id: int) -> dict:
+    # Public totals only; never per-user details.
+    s = _state_snapshot(db)
+    online = _online_count_verified(db)
+    return {
+        "server_count": s.get("server_count") or 0,
+        "active_accounts": s.get("active_accounts") or 0,
+        "total_accounts": s.get("total_accounts") or 0,
+        "online_users": online if online is not None else 0,
+    }
+
+
+def _online_count_verified(db):
+    try:
+        snap = _online.snapshot(db)
+        ssh_users = snap.get("ssh", {}).get("users") or []
+        xray_emails = snap.get("xray", {}).get("accounts") or []
+        union = set(str(u) for u in ssh_users) | set(str(e) for e in xray_emails)
+        return len(union)
+    except Exception:
+        return None
+
+
+def notifications_unread(db, tg_id: int) -> dict:
+    row = db.conn.execute(
+        "SELECT COUNT(*) AS c FROM bot_notifications WHERE tg_id=? AND seen=0",
+        (int(tg_id),),
+    ).fetchone()
+    return {"unread": row["c"]}
+
+
+def _handle_me(handler: BaseHTTPRequestHandler, db):
+    try:
+        tg_id = _parse_tg_id(handler)
+    except Exception:
+        _respond(handler, 400, {"error": "Not available"})
+        return
+    if not tg_id:
+        _respond(handler, 401, {"error": "Not available"})
+        return
+    try:
+        data = me_data(db, tg_id)
+    except Exception:
+        _respond(handler, 500, {"error": "Not available"})
+        return
+    _respond(handler, 200, data)
+
+
+def _handle_health(handler: BaseHTTPRequestHandler):
+    try:
+        data = health_data()
+    except Exception:
+        _respond(handler, 500, {"error": "Not available"})
+        return
+    _respond(handler, 200, data)
+
+
+def _handle_stats(handler: BaseHTTPRequestHandler, db):
+    try:
+        data = stats_data(db, 0)
+    except Exception:
+        _respond(handler, 500, {"error": "Not available"})
+        return
+    _respond(handler, 200, data)
+
+
+def _handle_notifications(handler: BaseHTTPRequestHandler, db):
+    try:
+        tg_id = _parse_tg_id(handler)
+    except Exception:
+        _respond(handler, 400, {"error": "Not available"})
+        return
+    if not tg_id:
+        _respond(handler, 401, {"error": "Not available"})
+        return
+    try:
+        data = notifications_unread(db, tg_id)
+    except Exception:
+        _respond(handler, 500, {"error": "Not available"})
+        return
+    _respond(handler, 200, data)
+
+
+def _parse_tg_id(handler: BaseHTTPRequestHandler) -> int | None:
+    auth = handler.headers.get("Authorization", "")
+    if auth.startswith("Bearer "):
+        tok = auth.split(" ", 1)[1]
+        try:
+            v = verify_token(handler.server._db, tok)
+        except Exception:
+            return None
+        if v:
+            return v["tg_id"]
+    # fallback: query param
+    qs = urlsplit(handler.path).query
+    params = {}
+    for pair in qs.split("&"):
+        if "=" in pair:
+            k, val = pair.split("=", 1)
+            params[k] = val
+    if "tg_id" in params:
+        try:
+            return int(params["tg_id"])
+        except ValueError:
+            return None
+    return None
+
+
+def _respond(handler: BaseHTTPRequestHandler, code: int, body: dict):
+    handler.send_response(code)
+    handler.send_header("Content-Type", "application/json")
+    handler.end_headers()
+    handler.wfile.write(json.dumps(body, ensure_ascii=False).encode("utf-8"))
+
+
+class AppAPIHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        return  # quiet
+
+    def do_GET(self):
+        db = getattr(self.server, "_db", None)
+        path = urlsplit(self.path).path.rstrip("/")
+        if path == "/api/health":
+            _handle_health(self)
+        elif path == "/api/me":
+            _handle_me(self, db)
+        elif path == "/api/stats":
+            _handle_stats(self, db)
+        elif path == "/api/notifications/unread":
+            _handle_notifications(self, db)
+        else:
+            _respond(self, 404, {"error": "Not available"})
+
+    def do_POST(self):
+        self.do_GET()
+
+
+@_db._migration(APP_API_MIGRATION_VERSION, "app API: pairings, tokens, last speed cache")
+def _migration_fn(db):
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS app_pairings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code_hash TEXT NOT NULL,
+            source TEXT NOT NULL,
+            tg_id INTEGER,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            confirmed_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_app_pairings_code_hash ON app_pairings(code_hash);
+        CREATE INDEX IF NOT EXISTS idx_app_pairings_status ON app_pairings(status);
+        CREATE TABLE IF NOT EXISTS app_tokens (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pairing_id INTEGER NOT NULL,
+            token_hash TEXT NOT NULL,
+            source TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            revoked_at TEXT,
+            FOREIGN KEY(pairing_id) REFERENCES app_pairings(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_app_tokens_token_hash ON app_tokens(token_hash);
+        CREATE INDEX IF NOT EXISTS idx_app_tokens_pairing ON app_tokens(pairing_id);
+    """)
+    db.commit()
+
+
+# ---------------------------------------------------------------------------
+# Standalone dev server (not used in production — panel.deizzen.net/api is
+# served by the main stack process via the nginx /api proxy). Kept here so
+# the module can be run directly for local smoke tests.
+# ---------------------------------------------------------------------------
+if __name__ == "__main__":
+    import stack.app_api  # ensure migration 15 registered
+    import stack.db as db
+    d = db.DB()
+    server = ThreadingHTTPServer((APP_API_HOST, APP_API_PORT), AppAPIHandler)
+    server._db = d
+    print(f"app API dev server on http://{APP_API_HOST}:{APP_API_PORT} (pid {os.getpid()})")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        server.shutdown()
+        d.close()
