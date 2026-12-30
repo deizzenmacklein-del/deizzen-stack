@@ -245,22 +245,40 @@ if __name__ == "__main__":
 class TestPhonePairingFlow(unittest.TestCase):
     def test_request_confirm_claim(self):
         d, api, _ = _make_db()
+        old_name = os.environ.get("DEIZZEN_BOT_USERNAME")
+        os.environ["DEIZZEN_BOT_USERNAME"] = "DeizzenVPSBot"
         try:
             api._rate_limited._window = {}
             req = api.create_pairing_request(d, "test-key")
-            self.assertEqual(len(req["code"]), 6)
-            self.assertRegex(req["code"], r"^[0-9]{6}$")
+            # Random single-use Telegram start parameter (32 chars, URL safe).
+            self.assertEqual(len(req["code"]), 32)
+            self.assertRegex(req["code"], r"^[A-Za-z0-9_-]{32}$")
             self.assertEqual(req["expires_in"], 300)
+            self.assertEqual(req["bot_url"], "https://t.me/DeizzenVPSBot?start=" + req["code"])
             self.assertTrue(api.pairing_pending(d, req["code"]))
             with self.assertRaises(RuntimeError):
                 api.claim_pairing(d, req["pairing_id"])
+            # The first Telegram user who opens the link owns it.
+            self.assertTrue(api.pairing_open(d, req["code"], 123456789))
+            self.assertTrue(api.pairing_open(d, req["code"], 123456789))
+            self.assertFalse(api.pairing_open(d, req["code"], 999999999))
+            self.assertFalse(api.confirm_pairing(d, req["code"], 999999999))
             self.assertTrue(api.confirm_pairing(d, req["code"], 123456789))
+            self.assertFalse(api.confirm_pairing(d, req["code"], 123456789))
             self.assertFalse(api.pairing_pending(d, req["code"]))
+            self.assertFalse(api.pairing_open(d, req["code"], 123456789))
+            # Only the phone holding pairing_id + source can claim, and only once.
+            with self.assertRaises(RuntimeError):
+                api.claim_pairing(d, req["pairing_id"] + "x")
             token = api.claim_pairing(d, req["pairing_id"])
             self.assertEqual(api.verify_token(d, token)["tg_id"], 123456789)
             with self.assertRaises(RuntimeError):
-                api.claim_pairing(d, req["pairing_id"] + "x")
+                api.claim_pairing(d, req["pairing_id"])
         finally:
+            if old_name is None:
+                os.environ.pop("DEIZZEN_BOT_USERNAME", None)
+            else:
+                os.environ["DEIZZEN_BOT_USERNAME"] = old_name
             d.close()
 
     def test_rate_limit_per_key(self):

@@ -2580,25 +2580,41 @@ class Bot:
                         print(f"referral capture error: {exc!r}", file=sys.stderr, flush=True)
                 self._handle_start(db, chat_id, message_id, user, is_owner)
                 return
-            # Stage 2: phone sign-in pairing code (from the Deizzen Stack app).
+            # Stage 2: phone sign-in start link (from the Deizzen Stack app).
             try:
                 from . import app_api as _app_api
+                parts = text.split()
                 link_code = None
-                if cmd == "/link" and len(text.split()) > 1:
-                    link_code = text.split()[1].strip()
-                elif text and not cmd.startswith("/") and _app_api.pairing_pending(db, text.strip()):
+                if cmd == "/start" and len(parts) > 1 and not parts[1].lower().startswith("ref_"):
+                    cand = parts[1].strip()
+                    if _app_api.pairing_open(db, cand, user_id):
+                        link_code = cand
+                    elif _app_api.pairing_pending(db, cand):
+                        self._show(
+                            chat_id, message_id,
+                            "<b>This sign-in link is already in use</b>\n\n"
+                            "Another Telegram account opened this link. Nothing was linked.\n\n"
+                            "Open the Deizzen Stack app and tap <b>Sign in with Telegram</b> again.",
+                        )
+                        return
+                elif cmd == "/link" and len(parts) > 1:
+                    cand = parts[1].strip()
+                    if _app_api.pairing_open(db, cand, user_id):
+                        link_code = cand
+                elif text and not cmd.startswith("/") and _app_api.pairing_open(db, text.strip(), user_id):
                     link_code = text.strip()
-                if link_code and _app_api.pairing_pending(db, link_code):
+                if link_code:
                     self._save_state(db, chat_id, {"flow": "app_link", "code": link_code})
+                    code_line = ("Code: <code>" + esc(link_code) + "</code>\n\n") if len(link_code) <= 8 else ""
                     self._show(
                         chat_id, message_id,
                         "<b>\U0001F4F1 Link this phone?</b>\n\n"
-                        "Code: <code>" + esc(link_code) + "</code>\n\n"
+                        + code_line +
                         "Approve only if <b>you</b> started sign-in in the Deizzen Stack app right now.\n"
-                        "\u26A0\uFE0F Never approve someone else's code. If another person sent you this code, "
+                        "\u26A0\uFE0F Never approve someone else's sign-in. If another person sent you this link, "
                         "reply <b>NO</b>.\n\n"
                         "Reply <b>YES</b> to link this phone, or <b>NO</b> to cancel. "
-                        "The code works once and expires in 5 minutes.",
+                        "The link works once and expires in 5 minutes.",
                     )
                     return
             except Exception as exc:
@@ -2785,8 +2801,9 @@ class Bot:
             else:
                 self._show(
                     chat_id, message_id,
-                    "<b>Code expired or already used</b>\n\n"
-                    "Open the app and start sign-in again. A code works one time and expires in 5 minutes.",
+                    "<b>Link expired or already used</b>\n\n"
+                    "Open the Deizzen Stack app and tap <b>Sign in with Telegram</b> again. "
+                    "A link works one time and expires in 5 minutes.",
                 )
         else:
             self._show(chat_id, message_id, "<b>\u274C Cancelled</b>\n\nNo phone was linked.")

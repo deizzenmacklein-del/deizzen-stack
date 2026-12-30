@@ -106,21 +106,27 @@ def create_pairing(db, code: str, source: str):
     return raw_code
 
 
-def _bot_url() -> str:
+def _bot_url(start_param: str = "") -> str:
     uname = (
         os.environ.get("DEIZZEN_BOT_USERNAME")
         or os.environ.get("BOT_USERNAME")
         or _file_secret("DEIZZEN_BOT_USERNAME")
         or ""
     ).strip().lstrip("@")
-    return "https://t.me/" + uname if uname else ""
+    base = "https://t.me/" + uname if uname else ""
+    if base and start_param:
+        return base + "?start=" + start_param
+    return base
 
 
 def create_pairing_request(db, key: str = "app"):
-    """Create a one-time 6-digit code and a phone-only secret.
+    """Create a one-time random Telegram start link and a phone-only secret.
 
-    Returns {"pairing_id", "code", "expires_in"}.
-    Only the caller that holds pairing_id can claim the token later.
+    Returns {"pairing_id", "code", "expires_in", "bot_url"}.
+    `code` is the random start parameter that goes into the Telegram deep link
+    (https://t.me/<bot>?start=<code>). It works once, expires in 5 minutes and
+    binds to the first Telegram user who opens it. Only the phone that holds
+    `pairing_id` (with its random source secret) can collect the token.
     """
     if not _pairing_secret():
         raise RuntimeError("DEIZZEN_PAIRING_SECRET is not set")
@@ -132,7 +138,7 @@ def create_pairing_request(db, key: str = "app"):
     expires_str = expires_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     source = secrets.token_urlsafe(24)
     for _ in range(10):
-        code = "%06d" % secrets.randbelow(1000000)
+        code = secrets.token_urlsafe(24)  # 32 chars: valid Telegram start parameter
         hashed = _hash_pairing_code(code, _pairing_secret())
         clash = db.conn.execute(
             "SELECT 1 FROM app_pairings WHERE code_hash=? AND status='pending' AND expires_at > ?",
@@ -150,7 +156,7 @@ def create_pairing_request(db, key: str = "app"):
             "pairing_id": "%d.%s" % (cur.lastrowid, source),
             "code": code,
             "expires_in": PAIRING_TTL_SECONDS,
-            "bot_url": _bot_url(),
+            "bot_url": _bot_url(code),
         }
     raise RuntimeError("could not create code")
 
@@ -162,6 +168,32 @@ def pairing_pending(db, code: str) -> bool:
     row = db.conn.execute(
         "SELECT 1 FROM app_pairings WHERE code_hash=? AND status='pending' AND expires_at > ?",
         (hashed, _now_iso()),
+    ).fetchone()
+    return row is not None
+
+
+def pairing_open(db, code: str, tg_id: int) -> bool:
+    """Bind an unused start link to this Telegram user and return True.
+
+    The first Telegram user who opens the link owns it. Another user gets False.
+    """
+    if not _pairing_secret():
+        return False
+    hashed = _hash_pairing_code(str(code), _pairing_secret())
+    now_str = _now_iso()
+    cur = db.conn.execute(
+        """UPDATE app_pairings SET tg_id=?
+           WHERE code_hash=? AND status='pending' AND tg_id IS NULL
+           AND created_at <= ? AND expires_at > ?""",
+        (int(tg_id), hashed, now_str, now_str),
+    )
+    db.conn.commit()
+    if cur.rowcount > 0:
+        return True
+    row = db.conn.execute(
+        """SELECT 1 FROM app_pairings
+           WHERE code_hash=? AND status='pending' AND tg_id=? AND expires_at > ?""",
+        (hashed, int(tg_id), now_str),
     ).fetchone()
     return row is not None
 
@@ -189,8 +221,9 @@ def confirm_pairing(db, code: str, tg_id: int):
         """UPDATE app_pairings
            SET tg_id=?, status='confirmed', confirmed_at=?
            WHERE code_hash=? AND status='pending'
+           AND (tg_id IS NULL OR tg_id=?)
            AND created_at <= ? AND expires_at > ?""",
-        (int(tg_id), _now_iso(), hashed, _now_iso(), _now_iso()),
+        (int(tg_id), _now_iso(), hashed, int(tg_id), _now_iso(), _now_iso()),
     )
     db.conn.commit()
     return cur.rowcount > 0
@@ -218,15 +251,24 @@ def create_token(db, pairing_id: int, source: str) -> str:
     pairing = cur.fetchone()
     if not pairing:
         raise RuntimeError("pairing not found")
-    if pairing["status"] != "confirmed":
-        raise RuntimeError("pairing not confirmed")
     if pairing["source"] != source:
         raise RuntimeError("source mismatch")
+    if pairing["status"] != "confirmed":
+        raise RuntimeError("pairing not confirmed")
     if not pairing["expires_at"] or pairing["expires_at"] <= _now_iso():
         raise RuntimeError("pairing expired")
+    # Single use: only the first claim can change confirmed -> consumed.
+    now_str = _now_iso()
+    claimed = db.conn.execute(
+        """UPDATE app_pairings SET status='consumed'
+           WHERE id=? AND source=? AND status='confirmed' AND expires_at > ?""",
+        (pairing_id, source, now_str),
+    )
+    if claimed.rowcount != 1:
+        db.conn.commit()
+        raise RuntimeError("pairing already claimed")
     token = secrets.token_urlsafe(48)
     token_hash = hashlib.sha256(f"{token}\x00{_token_secret()}".encode()).hexdigest()
-    now_str = _now_iso()
     db.conn.execute(
         """INSERT INTO app_tokens (pairing_id, token_hash, source, created_at, revoked_at)
            VALUES (?,?,?,?,?)""",
@@ -244,7 +286,7 @@ def verify_token(db, token: str) -> dict | None:
         """SELECT a.id, a.pairing_id, a.source, a.created_at, a.revoked_at, p.tg_id
            FROM app_tokens a JOIN app_pairings p ON p.id = a.pairing_id
            WHERE a.token_hash=? AND a.revoked_at IS NULL
-           AND p.status='confirmed' AND p.expires_at > ?""",
+           AND p.status IN ('confirmed','consumed') AND p.expires_at > ?""",
         (token_hash, _now_iso()),
     )
     row = cur.fetchone()
