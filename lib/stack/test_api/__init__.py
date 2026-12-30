@@ -240,3 +240,38 @@ class TestRateLimit(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPhonePairingFlow(unittest.TestCase):
+    def test_request_confirm_claim(self):
+        d, api, _ = _make_db()
+        try:
+            api._rate_limited._window = {}
+            req = api.create_pairing_request(d, "test-key")
+            self.assertEqual(len(req["code"]), 6)
+            self.assertRegex(req["code"], r"^[0-9]{6}$")
+            self.assertEqual(req["expires_in"], 300)
+            self.assertTrue(api.pairing_pending(d, req["code"]))
+            with self.assertRaises(RuntimeError):
+                api.claim_pairing(d, req["pairing_id"])
+            self.assertTrue(api.confirm_pairing(d, req["code"], 123456789))
+            self.assertFalse(api.pairing_pending(d, req["code"]))
+            token = api.claim_pairing(d, req["pairing_id"])
+            self.assertEqual(api.verify_token(d, token)["tg_id"], 123456789)
+            with self.assertRaises(RuntimeError):
+                api.claim_pairing(d, req["pairing_id"] + "x")
+        finally:
+            d.close()
+
+    def test_rate_limit_per_key(self):
+        d, api, _ = _make_db()
+        try:
+            api._rate_limited._window = {}
+            limit = int(os.environ.get("DEIZZEN_PAIRING_RATE_LIMIT", "5"))
+            for _ in range(limit):
+                api.create_pairing_request(d, "burst-key")
+            with self.assertRaises(RuntimeError):
+                api.create_pairing_request(d, "burst-key")
+            self.assertIn("code", api.create_pairing_request(d, "other-key"))
+        finally:
+            d.close()

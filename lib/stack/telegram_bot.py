@@ -2580,6 +2580,30 @@ class Bot:
                         print(f"referral capture error: {exc!r}", file=sys.stderr, flush=True)
                 self._handle_start(db, chat_id, message_id, user, is_owner)
                 return
+            # Stage 2: phone sign-in pairing code (from the Deizzen Stack app).
+            try:
+                from . import app_api as _app_api
+                link_code = None
+                if cmd == "/link" and len(text.split()) > 1:
+                    link_code = text.split()[1].strip()
+                elif text and not cmd.startswith("/") and _app_api.pairing_pending(db, text.strip()):
+                    link_code = text.strip()
+                if link_code and _app_api.pairing_pending(db, link_code):
+                    self._save_state(db, chat_id, {"flow": "app_link", "code": link_code})
+                    self._show(
+                        chat_id, message_id,
+                        "<b>\U0001F4F1 Link this phone?</b>\n\n"
+                        "Code: <code>" + esc(link_code) + "</code>\n\n"
+                        "Approve only if <b>you</b> started sign-in in the Deizzen Stack app right now.\n"
+                        "\u26A0\uFE0F Never approve someone else's code. If another person sent you this code, "
+                        "reply <b>NO</b>.\n\n"
+                        "Reply <b>YES</b> to link this phone, or <b>NO</b> to cancel. "
+                        "The code works once and expires in 5 minutes.",
+                    )
+                    return
+            except Exception as exc:
+                print(f"app link detect error: {exc!r}", file=sys.stderr, flush=True)
+
             # Typed input only matters inside an active flow.
             st = self._load_state(db, chat_id) or {}
             flow = st.get("flow")
@@ -2598,6 +2622,9 @@ class Bot:
             if flow in OWNER_FLOWS and not is_owner:
                 self._save_state(db, chat_id, None)
                 self._route_home(db, chat_id, message_id, user, is_owner)
+                return
+            if flow == "app_link":
+                self._handle_app_link_text(db, chat_id, message_id, user, st, text)
                 return
             if flow == "paid_reply" and is_owner:
                 self._handle_paid_reply_text(db, chat_id, message_id, user, st, text)
@@ -2729,6 +2756,41 @@ class Bot:
             self._show_welcome(chat_id, message_id, user, is_owner)
         else:
             self._route_home(db, chat_id, message_id, user, is_owner)
+
+    def _handle_app_link_text(self, db, chat_id, message_id, user, st, text):
+        """Confirm or cancel a phone sign-in code. Never approves without a YES."""
+        code = str(st.get("code") or "")
+        answer = (text or "").strip().lower()
+        try:
+            tg_id = int(user["tg_id"])
+            is_owner = self._is_owner(tg_id)
+        except Exception:
+            tg_id = 0
+            is_owner = False
+        self._save_state(db, chat_id, None)
+        if answer in ("yes", "y", "ok", "confirm"):
+            ok = False
+            try:
+                from . import app_api as _app_api
+                ok = _app_api.confirm_pairing(db, code, tg_id)
+            except Exception as exc:
+                print(f"app link confirm error: {exc!r}", file=sys.stderr, flush=True)
+            if ok:
+                self._show(
+                    chat_id, message_id,
+                    "<b>\u2705 Phone linked</b>\n\n"
+                    "Return to the Deizzen Stack app. It signs in now.\n\n"
+                    "If this was not you, sign out in the app at once.",
+                )
+            else:
+                self._show(
+                    chat_id, message_id,
+                    "<b>Code expired or already used</b>\n\n"
+                    "Open the app and start sign-in again. A code works one time and expires in 5 minutes.",
+                )
+        else:
+            self._show(chat_id, message_id, "<b>\u274C Cancelled</b>\n\nNo phone was linked.")
+        self._route_home(db, chat_id, message_id, user, is_owner)
 
     def _route_home(self, db, chat_id, message_id, user, is_owner):
         status = (user.get("status") or "new") if user else "new"

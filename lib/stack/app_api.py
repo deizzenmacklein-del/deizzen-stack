@@ -43,19 +43,19 @@ def _hash_pairing_code(code: str, secret: str) -> str:
 
 
 def _rate_limited(key: str) -> bool:
-    """Return True if the key has exceeded the pairing rate limit."""
+    """Record one attempt for the key. Return True if the key is over the limit."""
     now = time.time()
-    # We keep an in-memory window; not persisted across restarts (acceptable for rate limiting).
-    window = _rate_limited._window
-    if not hasattr(_rate_limited, "_window"):
-        _rate_limited._window = {}
-    win = _rate_limited._window
-    now_ts = now
-    # prune
-    win = {k: ts for k, ts in win.items() if ts > now_ts - PAIRING_RATE_WINDOW}
-    _rate_limited._window = win
-    cnt = sum(1 for ts in win.values() if ts > now_ts - PAIRING_RATE_WINDOW)
-    return cnt >= PAIRING_RATE_LIMIT
+    win = getattr(_rate_limited, "_window", None)
+    if win is None:
+        win = {}
+        _rate_limited._window = win
+    stamps = [ts for ts in win.get(key, []) if ts > now - PAIRING_RATE_WINDOW]
+    if len(stamps) >= PAIRING_RATE_LIMIT:
+        win[key] = stamps
+        return True
+    stamps.append(now)
+    win[key] = stamps
+    return False
 
 
 def create_pairing(db, code: str, source: str):
@@ -73,6 +73,70 @@ def create_pairing(db, code: str, source: str):
     )
     db.conn.commit()
     return raw_code
+
+
+def create_pairing_request(db, key: str = "app"):
+    """Create a one-time 6-digit code and a phone-only secret.
+
+    Returns {"pairing_id", "code", "expires_in"}.
+    Only the caller that holds pairing_id can claim the token later.
+    """
+    if not PAIRING_SECRET:
+        raise RuntimeError("DEIZZEN_PAIRING_SECRET is not set")
+    if _rate_limited(key):
+        raise RuntimeError("rate limited")
+    now_dt = datetime.now(timezone.utc)
+    expires_dt = now_dt + timedelta(seconds=PAIRING_TTL_SECONDS)
+    now_str = _now_iso()
+    expires_str = expires_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    source = secrets.token_urlsafe(24)
+    for _ in range(10):
+        code = "%06d" % secrets.randbelow(1000000)
+        hashed = _hash_pairing_code(code, PAIRING_SECRET)
+        clash = db.conn.execute(
+            "SELECT 1 FROM app_pairings WHERE code_hash=? AND status='pending' AND expires_at > ?",
+            (hashed, now_str),
+        ).fetchone()
+        if clash:
+            continue
+        cur = db.conn.execute(
+            "INSERT INTO app_pairings (code_hash, source, created_at, expires_at, status) "
+            "VALUES (?,?,?,?,?)",
+            (hashed, source, now_str, expires_str, "pending"),
+        )
+        db.conn.commit()
+        return {
+            "pairing_id": "%d.%s" % (cur.lastrowid, source),
+            "code": code,
+            "expires_in": PAIRING_TTL_SECONDS,
+        }
+    raise RuntimeError("could not create code")
+
+
+def pairing_pending(db, code: str) -> bool:
+    if not PAIRING_SECRET:
+        return False
+    hashed = _hash_pairing_code(str(code), PAIRING_SECRET)
+    row = db.conn.execute(
+        "SELECT 1 FROM app_pairings WHERE code_hash=? AND status='pending' AND expires_at > ?",
+        (hashed, _now_iso()),
+    ).fetchone()
+    return row is not None
+
+
+def claim_pairing(db, pairing_id: str):
+    """Exchange the phone-only pairing_id for a token after the bot confirmed."""
+    if not TOKEN_SECRET:
+        raise RuntimeError("DEIZZEN_TOKEN_SECRET is not set")
+    raw = str(pairing_id or "")
+    if "." not in raw:
+        raise RuntimeError("bad pairing id")
+    pid_s, source = raw.split(".", 1)
+    try:
+        pid = int(pid_s)
+    except ValueError:
+        raise RuntimeError("bad pairing id")
+    return create_token(db, pid, source)
 
 
 def confirm_pairing(db, code: str, tg_id: int):
@@ -290,7 +354,7 @@ def notifications_unread(db, tg_id: int) -> dict:
 
 def _handle_me(handler: BaseHTTPRequestHandler, db):
     try:
-        tg_id = _parse_tg_id(handler)
+        tg_id = _parse_tg_id(handler, db)
     except Exception:
         _respond(handler, 400, {"error": "Not available"})
         return
@@ -325,7 +389,7 @@ def _handle_stats(handler: BaseHTTPRequestHandler, db):
 
 def _handle_notifications(handler: BaseHTTPRequestHandler, db):
     try:
-        tg_id = _parse_tg_id(handler)
+        tg_id = _parse_tg_id(handler, db)
     except Exception:
         _respond(handler, 400, {"error": "Not available"})
         return
@@ -340,12 +404,14 @@ def _handle_notifications(handler: BaseHTTPRequestHandler, db):
     _respond(handler, 200, data)
 
 
-def _parse_tg_id(handler: BaseHTTPRequestHandler) -> int | None:
+def _parse_tg_id(handler: BaseHTTPRequestHandler, db=None) -> int | None:
     auth = handler.headers.get("Authorization", "")
     if auth.startswith("Bearer "):
         tok = auth.split(" ", 1)[1]
         try:
-            v = verify_token(handler.server._db, tok)
+            if db is None:
+                db = _db.DB()
+            v = verify_token(db, tok)
         except Exception:
             return None
         if v:
@@ -372,26 +438,99 @@ def _respond(handler: BaseHTTPRequestHandler, code: int, body: dict):
     handler.wfile.write(json.dumps(body, ensure_ascii=False).encode("utf-8"))
 
 
+def _read_json(handler: BaseHTTPRequestHandler) -> dict:
+    try:
+        length = int(handler.headers.get("Content-Length") or 0)
+    except ValueError:
+        length = 0
+    if length <= 0 or length > 4096:
+        return {}
+    try:
+        body = json.loads(handler.rfile.read(length).decode("utf-8"))
+        return body if isinstance(body, dict) else {}
+    except Exception:
+        return {}
+
+
 class AppAPIHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         return  # quiet
 
+    def _db_handle(self):
+        """Return (db, owned). The dev server opens one connection per request."""
+        d = getattr(self.server, "_db", None)
+        if d is not None:
+            return d, False
+        return _db.DB(), True
+
     def do_GET(self):
-        db = getattr(self.server, "_db", None)
         path = urlsplit(self.path).path.rstrip("/")
         if path == "/api/health":
             _handle_health(self)
-        elif path == "/api/me":
-            _handle_me(self, db)
-        elif path == "/api/stats":
-            _handle_stats(self, db)
-        elif path == "/api/notifications/unread":
-            _handle_notifications(self, db)
-        else:
+            return
+        if path not in ("/api/me", "/api/stats", "/api/notifications/unread"):
             _respond(self, 404, {"error": "Not available"})
+            return
+        db, owned = self._db_handle()
+        try:
+            if path == "/api/me":
+                _handle_me(self, db)
+            elif path == "/api/stats":
+                _handle_stats(self, db)
+            else:
+                _handle_notifications(self, db)
+        finally:
+            if owned:
+                try:
+                    db.close()
+                except Exception:
+                    pass
 
     def do_POST(self):
-        self.do_GET()
+        path = urlsplit(self.path).path.rstrip("/")
+        if path not in ("/api/pair/start", "/api/pair/claim", "/api/pair/revoke"):
+            _respond(self, 404, {"error": "Not available"})
+            return
+        db, owned = self._db_handle()
+        try:
+            if path == "/api/pair/start":
+                ip = self.client_address[0] if self.client_address else "?"
+                try:
+                    data = create_pairing_request(db, "ip:" + str(ip))
+                except RuntimeError as exc:
+                    if str(exc) == "rate limited":
+                        _respond(self, 429, {"error": "Too many codes. Wait a minute and try again."})
+                    else:
+                        _respond(self, 500, {"error": "Not available"})
+                    return
+                except Exception:
+                    _respond(self, 500, {"error": "Not available"})
+                    return
+                _respond(self, 200, data)
+            elif path == "/api/pair/claim":
+                body = _read_json(self)
+                try:
+                    token = claim_pairing(db, body.get("pairing_id", ""))
+                except Exception:
+                    _respond(self, 409, {"error": "Not available"})
+                    return
+                _respond(self, 200, {"token": token})
+            else:
+                auth = self.headers.get("Authorization", "")
+                if not auth.startswith("Bearer "):
+                    _respond(self, 401, {"error": "Not available"})
+                    return
+                try:
+                    ok = revoke_token(db, auth.split(" ", 1)[1])
+                except Exception:
+                    ok = False
+                _respond(self, 200, {"revoked": bool(ok)})
+        finally:
+            if owned:
+                try:
+                    db.close()
+                except Exception:
+                    pass
 
 
 @_db._migration(APP_API_MIGRATION_VERSION, "app API: pairings, tokens, last speed cache")
@@ -431,13 +570,12 @@ def _migration_fn(db):
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
     import stack.app_api  # ensure migration 15 registered
-    import stack.db as db
-    d = db.DB()
+    import stack.db as _dbfirst
+    _seed = _dbfirst.DB()  # ensure the schema exists; one connection per request after this
+    _seed.close()
     server = ThreadingHTTPServer((APP_API_HOST, APP_API_PORT), AppAPIHandler)
-    server._db = d
     print(f"app API dev server on http://{APP_API_HOST}:{APP_API_PORT} (pid {os.getpid()})")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         server.shutdown()
-        d.close()
