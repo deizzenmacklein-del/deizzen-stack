@@ -184,6 +184,33 @@ def ensure_schema(db):
             seen INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_app_notifications_acct ON app_notifications(app_account_id);
+        CREATE TABLE IF NOT EXISTS community_posts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            author_acct_id INTEGER,
+            author_tg_id INTEGER,
+            author_name TEXT NOT NULL DEFAULT '',
+            text TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            deleted_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_community_posts_id ON community_posts(id);
+        CREATE TABLE IF NOT EXISTS community_post_likes (
+            post_id INTEGER NOT NULL,
+            acct_id INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (post_id, acct_id)
+        );
+        CREATE TABLE IF NOT EXISTS community_comments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            post_id INTEGER NOT NULL,
+            author_acct_id INTEGER,
+            author_tg_id INTEGER,
+            author_name TEXT NOT NULL DEFAULT '',
+            text TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            deleted_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_community_comments_post ON community_comments(post_id, id);
         """
     )
     db.conn.commit()
@@ -737,6 +764,11 @@ def handle_get(handler, path: str, db):
             return _get_notifications(handler, db, who)
         if path == "/api/app/chat":
             return _get_chat(handler, db, who)
+        if path == "/api/app/community/feed":
+            return _get_community_feed(handler, db, who)
+        m_comm_comments = re.match(r"^/api/app/community/posts/(\d+)/comments$", path)
+        if m_comm_comments:
+            return _get_community_comments(handler, db, who, int(m_comm_comments.group(1)))
         if path == "/api/app/referrals":
             return _get_referrals(handler, db, who)
         if path.startswith("/api/admin/"):
@@ -1187,6 +1219,14 @@ def handle_post(handler, path: str, db):
             return _post_notifications_seen(handler, db, who, body)
         if path == "/api/app/chat":
             return _post_chat(handler, db, who, body)
+        if path == "/api/app/community/posts":
+            return _post_community_post(handler, db, who, body)
+        m_comm_like = re.match(r"^/api/app/community/posts/(\d+)/like$", path)
+        if m_comm_like:
+            return _post_community_like(handler, db, who, int(m_comm_like.group(1)))
+        m_comm_comment = re.match(r"^/api/app/community/posts/(\d+)/comments$", path)
+        if m_comm_comment:
+            return _post_community_comment(handler, db, who, int(m_comm_comment.group(1)), body)
         if path == "/api/app/chat/read":
             return _post_chat_read(handler, db, who, body)
         m_chat = re.match(r"^/api/app/chat/(\d+)/delete$", path)
@@ -2692,3 +2732,137 @@ def _decide_bot_request(handler, db, who, rid, kind, decision):
         return _err(handler, 404, "request_not_found")
     bs.decide_topup(db, rid, decision == "approve")
     return _respond(handler, 200, {"ok": True})
+
+# ---------------------------------------------------------------------------
+# Community foundation (posts, likes, comments). Real persistence, no mocks.
+# ---------------------------------------------------------------------------
+def _community_author(who) -> str:
+    acct = who.get("acct") or {}
+    name = str(acct.get("name") or "").strip()
+    if not name:
+        name = str(acct.get("username") or "").strip()
+    if not name:
+        name = "Member"
+    return name[:40]
+
+
+def _get_community_feed(handler, db, who):
+    try:
+        from urllib.parse import parse_qs, urlsplit
+        qs = parse_qs(urlsplit(handler.path).query)
+        before = (qs.get("before") or [None])[0]
+        limit = int((qs.get("limit") or ["30"])[0])
+    except Exception:
+        before = None
+        limit = 30
+    limit = max(1, min(50, limit))
+    acct_id = who.get("acct_id")
+    sql = "SELECT * FROM community_posts WHERE deleted_at IS NULL"
+    params = []
+    if before:
+        try:
+            sql += " AND id < ?"
+            params.append(int(before))
+        except Exception:
+            pass
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(limit)
+    rows = db.conn.execute(sql, params).fetchall()
+    posts = []
+    for r in reversed(rows):
+        pid = int(r["id"])
+        like_count = db.conn.execute(
+            "SELECT COUNT(*) FROM community_post_likes WHERE post_id=?", (pid,)).fetchone()[0]
+        comment_count = db.conn.execute(
+            "SELECT COUNT(*) FROM community_comments WHERE post_id=? AND deleted_at IS NULL", (pid,)).fetchone()[0]
+        liked = False
+        if acct_id:
+            liked = db.conn.execute(
+                "SELECT 1 FROM community_post_likes WHERE post_id=? AND acct_id=?", (pid, int(acct_id))).fetchone() is not None
+        posts.append({
+            "id": pid,
+            "author_name": r["author_name"],
+            "author_id": r["author_acct_id"],
+            "text": r["text"],
+            "created_at": r["created_at"],
+            "like_count": int(like_count or 0),
+            "comment_count": int(comment_count or 0),
+            "liked": bool(liked),
+        })
+    _respond(handler, 200, {"posts": posts})
+
+
+def _post_community_post(handler, db, who, body):
+    acct_id = who.get("acct_id")
+    if not acct_id:
+        return _err(handler, 400, "app_account_required", "Log in again.")
+    text = str(body.get("text") or "").strip()
+    if not text:
+        return _err(handler, 400, "empty_post", "Write something first.")
+    if len(text) > 2000:
+        return _err(handler, 400, "post_too_long", "Post is too long.")
+    author = _community_author(who)
+    cur = db.conn.execute(
+        "INSERT INTO community_posts(author_acct_id, author_tg_id, author_name, text, created_at) VALUES (?,?,?,?,?)",
+        (int(acct_id), who.get("tg_id"), author, text, _now()))
+    db.conn.commit()
+    _respond(handler, 200, {"ok": True, "id": int(cur.lastrowid)})
+
+
+def _post_community_like(handler, db, who, post_id):
+    acct_id = who.get("acct_id")
+    if not acct_id:
+        return _err(handler, 400, "app_account_required", "Log in again.")
+    row = db.conn.execute("SELECT id FROM community_posts WHERE id=? AND deleted_at IS NULL", (post_id,)).fetchone()
+    if not row:
+        return _err(handler, 404, "post_not_found", "Post not found.")
+    existing = db.conn.execute(
+        "SELECT 1 FROM community_post_likes WHERE post_id=? AND acct_id=?", (post_id, int(acct_id))).fetchone()
+    if existing:
+        db.conn.execute("DELETE FROM community_post_likes WHERE post_id=? AND acct_id=?", (post_id, int(acct_id)))
+        liked = False
+    else:
+        db.conn.execute("INSERT INTO community_post_likes(post_id, acct_id, created_at) VALUES (?,?,?)",
+                        (post_id, int(acct_id), _now()))
+        liked = True
+    db.conn.commit()
+    count = db.conn.execute("SELECT COUNT(*) FROM community_post_likes WHERE post_id=?", (post_id,)).fetchone()[0]
+    _respond(handler, 200, {"ok": True, "liked": liked, "like_count": int(count or 0)})
+
+
+def _get_community_comments(handler, db, who, post_id):
+    row = db.conn.execute("SELECT id FROM community_posts WHERE id=? AND deleted_at IS NULL", (post_id,)).fetchone()
+    if not row:
+        return _err(handler, 404, "post_not_found", "Post not found.")
+    rows = db.conn.execute(
+        "SELECT * FROM community_comments WHERE post_id=? AND deleted_at IS NULL ORDER BY id ASC", (post_id,)).fetchall()
+    out = []
+    for r in rows:
+        out.append({
+            "id": int(r["id"]),
+            "author_name": r["author_name"],
+            "author_id": r["author_acct_id"],
+            "text": r["text"],
+            "created_at": r["created_at"],
+        })
+    _respond(handler, 200, {"comments": out})
+
+
+def _post_community_comment(handler, db, who, post_id, body):
+    acct_id = who.get("acct_id")
+    if not acct_id:
+        return _err(handler, 400, "app_account_required", "Log in again.")
+    row = db.conn.execute("SELECT id FROM community_posts WHERE id=? AND deleted_at IS NULL", (post_id,)).fetchone()
+    if not row:
+        return _err(handler, 404, "post_not_found", "Post not found.")
+    text = str(body.get("text") or "").strip()
+    if not text:
+        return _err(handler, 400, "empty_comment", "Write a comment first.")
+    if len(text) > 1000:
+        return _err(handler, 400, "comment_too_long", "Comment is too long.")
+    author = _community_author(who)
+    cur = db.conn.execute(
+        "INSERT INTO community_comments(post_id, author_acct_id, author_tg_id, author_name, text, created_at) VALUES (?,?,?,?,?,?)",
+        (post_id, int(acct_id), who.get("tg_id"), author, text, _now()))
+    db.conn.commit()
+    _respond(handler, 200, {"ok": True, "id": int(cur.lastrowid)})
