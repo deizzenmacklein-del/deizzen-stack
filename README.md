@@ -70,7 +70,7 @@ The workflows read the token as `${{ secrets.EXPO_TOKEN }}`. No token, key or pa
 - The `preview` profile builds only the `arm64-v8a` CPU type (almost all Android phones since 2016). The `emulator` profile builds `x86_64`. The old 4-type APK was 75,267,361 bytes; the arm64-only APK is about 12 MB.
 - Native libraries are compressed in the APK (`expo.useLegacyPackaging=true`), unused resources are removed (`android.enableShrinkResourcesInReleaseBuilds=true`), GIF and WebP support are off, and 3 unused permissions are blocked (`android.blockedPermissions` in `app.json`).
 - Minimum Android version: 7.0 (API 24). Expo SDK 58 / React Native 0.88 do not run on Android 6 or older.
-- APKs are signed with v1 and v2 schemes. EAS Build keeps the keystore and signs every build with the same key, so an update installs over the old app.
+- APKs are signed with the v2 scheme (Android 7.0 and newer use it). EAS Build keeps the keystore and signs every build with the same key, so an update installs over the old app.
 - The workflow checks the certificate SHA-256 of each new APK (`EXPECTED_CERT_SHA256` in `build-apk.yml`, value `5dfa8847d9c47989cb0605c4fd8858fd1ffae86aa563da69143dde0b27780aa5`) and fails if a build ever uses another key. The value is public and is shown in the Release notes.
 - An installed app from a different key cannot be updated in place. Uninstall the old app first in that case.
 

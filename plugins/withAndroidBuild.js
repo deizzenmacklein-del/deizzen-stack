@@ -12,10 +12,6 @@ const ABIS = process.env.DEIZZEN_ABIS || 'arm64-v8a';
 const SETTINGS = {
   // Build only one CPU type. The other 3 types added about 51 MB to the APK.
   reactNativeArchitectures: ABIS,
-  // Sign with v1 + v2. The first APK had v2 only, so Android 6 and older
-  // could not read its signature. v2 is still used on Android 7 and newer.
-  'android.injected.signing.v1-enabled': 'true',
-  'android.injected.signing.v2-enabled': 'true',
   // The app does not show GIF or WebP images: do not add those libraries.
   'expo.gif.enabled': 'false',
   'expo.webp.enabled': 'false',

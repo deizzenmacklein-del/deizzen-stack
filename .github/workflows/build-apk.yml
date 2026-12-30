@@ -152,8 +152,13 @@ jobs:
             echo "::error::apksigner could not verify the APK."
             exit 1
           fi
-          grep -E "Verifies|Verified using|Signer #1 certificate SHA-256" apksigner.txt
-          SIGNER_SHA=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' apksigner.txt | head -n 1)
+          cat apksigner.txt
+          # Read the signer certificate SHA-256 from the apksigner output.
+          SIGNER_SHA=$(grep -i "certificate" apksigner.txt | grep -i "sha-256" | head -n 1 | sed 's/^.*: *//' | tr -d '\r' | tr 'A-F' 'a-f' || true)
+          if [ -z "$SIGNER_SHA" ]; then
+            echo "::error::Could not read the signer certificate SHA-256 from the apksigner output."
+            exit 1
+          fi
           ABI_LIST=$(unzip -l "$APK_NAME" | sed -n 's#.* lib/\([^/]*\)/.*#\1#p' | sort -u | paste -sd, -)
           {
             echo "SIGNER_SHA=$SIGNER_SHA"
@@ -168,9 +173,6 @@ jobs:
           if ! grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" apksigner.txt; then
             echo "::error::The APK is not signed with the v2 scheme."
             exit 1
-          fi
-          if ! grep -q "Verified using v1 scheme (JAR signing): true" apksigner.txt; then
-            echo "::warning::The APK has no v1 (JAR) signature. Android 6 and older cannot read it."
           fi
 
       - name: Upload test APK artifact
