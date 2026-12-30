@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import stack.db as _db
+import stack.app_accounts as _accounts
 import stack.health as _health
 import stack.online as _online
 import stack.state as _state
@@ -26,10 +27,14 @@ APP_API_PORT = int(os.environ.get("DEIZZEN_APP_API_PORT", "8443"))
 APP_API_HOST = os.environ.get("DEIZZEN_APP_API_HOST", "127.0.0.1")
 PAIRING_SECRET = os.environ.get("DEIZZEN_PAIRING_SECRET", "")
 TOKEN_SECRET = os.environ.get("DEIZZEN_TOKEN_SECRET", "")
-APP_API_MIGRATION_VERSION = 15
+APP_API_MIGRATION_VERSION = 16
 PAIRING_TTL_SECONDS = 300  # 5 minutes
 PAIRING_RATE_LIMIT = int(os.environ.get("DEIZZEN_PAIRING_RATE_LIMIT", "5"))
 PAIRING_RATE_WINDOW = int(os.environ.get("DEIZZEN_PAIRING_RATE_WINDOW", "60"))
+APP_LOGIN_RATE_LIMIT = int(os.environ.get("DEIZZEN_LOGIN_RATE_LIMIT", "10"))
+APP_LOGIN_RATE_WINDOW = int(os.environ.get("DEIZZEN_LOGIN_RATE_WINDOW", "600"))
+APP_IMPORT_RATE_LIMIT = int(os.environ.get("DEIZZEN_IMPORT_RATE_LIMIT", "10"))
+APP_IMPORT_RATE_WINDOW = int(os.environ.get("DEIZZEN_IMPORT_RATE_WINDOW", "600"))
 
 _last_speed_result_lock = False
 
@@ -87,6 +92,35 @@ def _rate_limited(key: str) -> bool:
     stamps.append(now)
     win[key] = stamps
     return False
+
+
+def _rate_hit(key: str, limit: int, window: int) -> bool:
+    """Record one attempt. Return True when the key is already over the limit."""
+    now = time.time()
+    win = getattr(_rate_hit, "_win", None)
+    if win is None:
+        win = {}
+        _rate_hit._win = win
+    stamps = [ts for ts in win.get(key, []) if ts > now - window]
+    if len(stamps) >= limit:
+        win[key] = stamps
+        return True
+    stamps.append(now)
+    win[key] = stamps
+    return False
+
+
+def _rate_peek(key: str, limit: int, window: int) -> bool:
+    now = time.time()
+    win = getattr(_rate_hit, "_win", None) or {}
+    stamps = [ts for ts in win.get(key, []) if ts > now - window]
+    return len(stamps) >= limit
+
+
+def _rate_clear(key: str) -> None:
+    win = getattr(_rate_hit, "_win", None)
+    if win is not None:
+        win.pop(key, None)
 
 
 def create_pairing(db, code: str, source: str):
@@ -243,6 +277,48 @@ def consume_pairing(db, code: str):
     return cur.rowcount > 0
 
 
+# ---------------------------------------------------------------------------
+# App accounts: helpers used by the Telegram bot (Admin Panel) and the app.
+# ---------------------------------------------------------------------------
+def create_import_id(db, tg_id: int) -> str:
+    """Make a new single-use App ID for this Telegram user (10 minutes)."""
+    return _accounts.create_import_id(db, tg_id, _pairing_secret())
+
+
+def list_app_accounts(db, limit=8, offset=0, pending_only=False):
+    return _accounts.list_accounts(db, limit, offset, pending_only)
+
+
+def count_app_accounts(db, pending_only=False) -> int:
+    return _accounts.count_accounts(db, pending_only)
+
+
+def get_app_account(db, account_id):
+    return _accounts.get_account(db, account_id)
+
+
+def approve_app_account(db, account_id):
+    acct = _accounts.approve_account(db, account_id)
+    if acct and acct.get("tg_id"):
+        try:
+            import stack.bot_store as bs
+            user = bs.get_user(db, acct["tg_id"])
+            if user and (user.get("status") or "") in ("new", "pending"):
+                bs.set_user_status(db, acct["tg_id"], "approved")
+        except Exception:
+            pass
+    return acct
+
+
+def set_app_account_password(db, account_id, password):
+    _accounts.set_account_password(db, account_id, password)
+    _accounts.revoke_account_sessions(db, account_id)
+
+
+def password_problem(password) -> str | None:
+    return _accounts.password_problem(password)
+
+
 def create_token(db, pairing_id: int, source: str) -> str:
     cur = db.conn.execute(
         "SELECT id, source, status, expires_at FROM app_pairings WHERE id=?",
@@ -301,6 +377,20 @@ def verify_token(db, token: str) -> dict | None:
     }
 
 
+def verify_auth(db, token: str) -> dict | None:
+    """Accept an app account session token or an old phone sign-in token."""
+    try:
+        v = verify_token(db, token)
+    except Exception:
+        v = None
+    if v:
+        return v
+    try:
+        return _accounts.verify_session(db, token, _token_secret())
+    except Exception:
+        return None
+
+
 def revoke_token(db, token: str) -> bool:
     if not _token_secret():
         raise RuntimeError("DEIZZEN_TOKEN_SECRET is not set")
@@ -312,7 +402,13 @@ def revoke_token(db, token: str) -> bool:
         (_now_iso(), token_hash),
     )
     db.conn.commit()
-    return cur.rowcount > 0
+    ok = cur.rowcount > 0
+    try:
+        if _accounts.revoke_session(db, token, _token_secret()):
+            ok = True
+    except Exception:
+        pass
+    return ok
 
 
 def me_data(db, tg_id: int) -> dict:
@@ -341,6 +437,43 @@ def me_data(db, tg_id: int) -> dict:
         "days_left": days,
         "subscription_active": bool(sub and sub.get("status") == "active"),
     }
+
+
+def me_data_account(db, acct) -> dict:
+    """Profile data for an app account. Linked accounts show bot plan and days."""
+    tg_id = acct.get("tg_id")
+    if tg_id:
+        data = me_data(db, int(tg_id))
+        if data.get("is_signed_in") is False:
+            data = {
+                "tg_id": int(tg_id),
+                "first_name": acct.get("name") or acct.get("username") or "\u2014",
+                "username": acct.get("username") or "",
+                "status": "approved" if acct.get("approved") else "pending",
+                "tier": "free",
+                "plan": "",
+                "days_left": 0,
+                "subscription_active": False,
+            }
+        elif acct.get("name"):
+            data["first_name"] = acct["name"]
+        if acct.get("approved") and (data.get("status") or "") in ("new", "pending"):
+            data["status"] = "approved"
+    else:
+        data = {
+            "tg_id": None,
+            "first_name": acct.get("name") or acct.get("username") or "\u2014",
+            "username": acct.get("username") or "",
+            "status": "approved" if acct.get("approved") else "pending",
+            "tier": "free",
+            "plan": "",
+            "days_left": 0,
+            "subscription_active": False,
+        }
+    data["app_username"] = acct.get("username") or ""
+    data["linked"] = bool(tg_id)
+    data["approved"] = bool(acct.get("approved") or (tg_id and data.get("status") == "approved"))
+    return data
 
 
 def health_data() -> dict:
@@ -437,18 +570,25 @@ def notifications_unread(db, tg_id: int) -> dict:
 
 
 def _handle_me(handler: BaseHTTPRequestHandler, db):
-    try:
-        tg_id = _parse_tg_id(handler, db)
-    except Exception:
-        _respond(handler, 400, {"error": "Not available"})
-        return
-    if not tg_id:
-        _respond(handler, 401, {"error": "Not available"})
+    ident = _authenticate(handler, db)
+    if not ident:
+        _respond(handler, 401, {"error": "not_signed_in"})
         return
     try:
-        data = me_data(db, tg_id)
+        if "username_lc" in ident:
+            acct = _accounts.get_account(db, ident["id"])
+            if not acct:
+                _respond(handler, 401, {"error": "not_signed_in"})
+                return
+            data = me_data_account(db, acct)
+        else:
+            tg_id = ident.get("tg_id")
+            if not tg_id:
+                _respond(handler, 401, {"error": "not_signed_in"})
+                return
+            data = me_data(db, tg_id)
     except Exception:
-        _respond(handler, 500, {"error": "Not available"})
+        _respond(handler, 500, {"error": "server_error"})
         return
     _respond(handler, 200, data)
 
@@ -472,35 +612,28 @@ def _handle_stats(handler: BaseHTTPRequestHandler, db):
 
 
 def _handle_notifications(handler: BaseHTTPRequestHandler, db):
-    try:
-        tg_id = _parse_tg_id(handler, db)
-    except Exception:
-        _respond(handler, 400, {"error": "Not available"})
+    ident = _authenticate(handler, db)
+    if not ident:
+        _respond(handler, 401, {"error": "not_signed_in"})
         return
+    tg_id = ident.get("tg_id")
     if not tg_id:
-        _respond(handler, 401, {"error": "Not available"})
+        # An app account that is not linked to Telegram has no notifications.
+        _respond(handler, 200, {"unread": 0})
         return
     try:
-        data = notifications_unread(db, tg_id)
+        data = notifications_unread(db, int(tg_id))
     except Exception:
-        _respond(handler, 500, {"error": "Not available"})
+        _respond(handler, 500, {"error": "server_error"})
         return
     _respond(handler, 200, data)
 
 
-def _parse_tg_id(handler: BaseHTTPRequestHandler, db=None) -> int | None:
+def _authenticate(handler: BaseHTTPRequestHandler, db):
+    """Return the signed-in identity: an app account row or an old token dict."""
     auth = handler.headers.get("Authorization", "")
     if auth.startswith("Bearer "):
-        tok = auth.split(" ", 1)[1]
-        try:
-            if db is None:
-                db = _db.DB()
-            v = verify_token(db, tok)
-        except Exception:
-            return None
-        if v:
-            return v["tg_id"]
-    # fallback: query param
+        return verify_auth(db, auth.split(" ", 1)[1])
     qs = urlsplit(handler.path).query
     params = {}
     for pair in qs.split("&"):
@@ -509,10 +642,170 @@ def _parse_tg_id(handler: BaseHTTPRequestHandler, db=None) -> int | None:
             params[k] = val
     if "tg_id" in params:
         try:
-            return int(params["tg_id"])
+            return {"tg_id": int(params["tg_id"])}
         except ValueError:
             return None
     return None
+
+
+def _parse_tg_id(handler: BaseHTTPRequestHandler, db=None) -> int | None:
+    if db is None:
+        db = _db.DB()
+    ident = _authenticate(handler, db)
+    if not ident:
+        return None
+    return ident.get("tg_id")
+
+
+def _client_ip(handler: BaseHTTPRequestHandler) -> str:
+    try:
+        return str(handler.client_address[0]) if handler.client_address else "?"
+    except Exception:
+        return "?"
+
+
+def _app_error(handler: BaseHTTPRequestHandler, status: int, code: str):
+    _respond(handler, status, {"error": code})
+
+
+def _handle_app_signup(handler: BaseHTTPRequestHandler, db):
+    body = _read_json(handler)
+    username = body.get("username")
+    password = body.get("password")
+    problem = _accounts.username_problem(username) or _accounts.password_problem(password)
+    if problem:
+        _app_error(handler, 400, problem)
+        return
+    if _rate_hit("signup:" + _client_ip(handler), 20, 600):
+        _app_error(handler, 429, "rate_limited")
+        return
+    if _accounts.get_account_by_username(db, username):
+        _app_error(handler, 409, "username_taken")
+        return
+    try:
+        acct = _accounts.create_account(db, username, password)
+    except Exception:
+        if _accounts.get_account_by_username(db, username):
+            _app_error(handler, 409, "username_taken")
+        else:
+            _app_error(handler, 500, "server_error")
+        return
+    try:
+        token = _accounts.create_session(db, acct["id"], _token_secret())
+    except Exception:
+        _app_error(handler, 500, "server_error")
+        return
+    _respond(handler, 200, {"token": token, "me": me_data_account(db, acct)})
+
+
+def _handle_app_login(handler: BaseHTTPRequestHandler, db):
+    body = _read_json(handler)
+    username = str(body.get("username") or "").strip().lower()
+    password = body.get("password")
+    if not username or not isinstance(password, str) or not password:
+        _app_error(handler, 400, "invalid_credentials")
+        return
+    ip = _client_ip(handler)
+    k_pair = "login:" + ip + ":" + username
+    k_user = "login:user:" + username
+    k_ip = "login:ip:" + ip
+    if (_rate_peek(k_pair, APP_LOGIN_RATE_LIMIT, APP_LOGIN_RATE_WINDOW)
+            or _rate_peek(k_user, 20, APP_LOGIN_RATE_WINDOW)
+            or _rate_peek(k_ip, 40, APP_LOGIN_RATE_WINDOW)):
+        _app_error(handler, 429, "rate_limited")
+        return
+    _rate_hit(k_pair, APP_LOGIN_RATE_LIMIT, APP_LOGIN_RATE_WINDOW)
+    _rate_hit(k_user, 20, APP_LOGIN_RATE_WINDOW)
+    _rate_hit(k_ip, 40, APP_LOGIN_RATE_WINDOW)
+    try:
+        acct = _accounts.authenticate(db, username, password)
+    except Exception:
+        _app_error(handler, 500, "server_error")
+        return
+    if not acct:
+        _app_error(handler, 401, "invalid_credentials")
+        return
+    _rate_clear(k_pair)
+    try:
+        token = _accounts.create_session(db, acct["id"], _token_secret())
+    except Exception:
+        _app_error(handler, 500, "server_error")
+        return
+    _respond(handler, 200, {"token": token, "me": me_data_account(db, acct)})
+
+
+def _handle_app_profile(handler: BaseHTTPRequestHandler, db):
+    ident = _authenticate(handler, db)
+    if not ident or "username_lc" not in ident:
+        _app_error(handler, 401, "not_signed_in")
+        return
+    acct = _accounts.get_account(db, ident["id"])
+    if not acct:
+        _app_error(handler, 401, "not_signed_in")
+        return
+    body = _read_json(handler)
+    name = str(body.get("name") or "").strip()
+    if not name or len(name) > 60 or any(ord(ch) < 32 for ch in name):
+        _app_error(handler, 400, "invalid_name")
+        return
+    try:
+        acct = _accounts.set_account_name(db, acct["id"], name)
+    except Exception:
+        _app_error(handler, 500, "server_error")
+        return
+    _respond(handler, 200, {"me": me_data_account(db, acct)})
+
+
+def _handle_app_import(handler: BaseHTTPRequestHandler, db):
+    ident = _authenticate(handler, db)
+    if not ident or "username_lc" not in ident:
+        _app_error(handler, 401, "not_signed_in")
+        return
+    acct = _accounts.get_account(db, ident["id"])
+    if not acct:
+        _app_error(handler, 401, "not_signed_in")
+        return
+    ip = _client_ip(handler)
+    k_acct = "import:acct:%d" % acct["id"]
+    k_ip = "import:ip:" + ip
+    if (_rate_peek(k_acct, APP_IMPORT_RATE_LIMIT, APP_IMPORT_RATE_WINDOW)
+            or _rate_peek(k_ip, 30, APP_IMPORT_RATE_WINDOW)):
+        _app_error(handler, 429, "rate_limited")
+        return
+    _rate_hit(k_acct, APP_IMPORT_RATE_LIMIT, APP_IMPORT_RATE_WINDOW)
+    _rate_hit(k_ip, 30, APP_IMPORT_RATE_WINDOW)
+    body = _read_json(handler)
+    try:
+        err, tg_id = _accounts.redeem_import_id(db, acct, body.get("app_id"), _pairing_secret())
+    except Exception:
+        _app_error(handler, 500, "server_error")
+        return
+    if err:
+        status = 409 if err in ("account_already_linked", "telegram_already_linked") else 400
+        _app_error(handler, status, err)
+        return
+    approved = 1 if acct.get("approved") else 0
+    try:
+        import stack.bot_store as bs
+        user = bs.get_user(db, tg_id)
+        if user and (user.get("status") or "") in ("approved", "owner"):
+            approved = 1
+        if approved and user and (user.get("status") or "") in ("new", "pending"):
+            bs.set_user_status(db, tg_id, "approved")
+    except Exception:
+        pass
+    now = _now_iso()
+    try:
+        db.conn.execute(
+            "UPDATE app_accounts SET tg_id=?, approved=?, updated_at=? WHERE id=?",
+            (int(tg_id), approved, now, int(acct["id"])),
+        )
+        db.conn.commit()
+    except Exception:
+        _app_error(handler, 409, "telegram_already_linked")
+        return
+    fresh = _accounts.get_account(db, acct["id"])
+    _respond(handler, 200, {"me": me_data_account(db, fresh)})
 
 
 def _respond(handler: BaseHTTPRequestHandler, code: int, body: dict):
@@ -572,15 +865,17 @@ class AppAPIHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlsplit(self.path).path.rstrip("/")
-        if path not in ("/api/pair/start", "/api/pair/claim", "/api/pair/revoke"):
+        allowed = ("/api/pair/start", "/api/pair/claim", "/api/pair/revoke",
+                   "/api/app/signup", "/api/app/login", "/api/app/logout",
+                   "/api/app/profile", "/api/app/import")
+        if path not in allowed:
             _respond(self, 404, {"error": "Not available"})
             return
         db, owned = self._db_handle()
         try:
             if path == "/api/pair/start":
-                ip = self.client_address[0] if self.client_address else "?"
                 try:
-                    data = create_pairing_request(db, "ip:" + str(ip))
+                    data = create_pairing_request(db, "ip:" + _client_ip(self))
                 except RuntimeError as exc:
                     if str(exc) == "rate limited":
                         _respond(self, 429, {"error": "Too many codes. Wait a minute and try again."})
@@ -599,16 +894,28 @@ class AppAPIHandler(BaseHTTPRequestHandler):
                     _respond(self, 409, {"error": "Not available"})
                     return
                 _respond(self, 200, {"token": token})
+            elif path == "/api/app/signup":
+                _handle_app_signup(self, db)
+            elif path == "/api/app/login":
+                _handle_app_login(self, db)
+            elif path == "/api/app/profile":
+                _handle_app_profile(self, db)
+            elif path == "/api/app/import":
+                _handle_app_import(self, db)
             else:
+                # /api/pair/revoke and /api/app/logout both revoke the bearer token.
                 auth = self.headers.get("Authorization", "")
                 if not auth.startswith("Bearer "):
-                    _respond(self, 401, {"error": "Not available"})
+                    _respond(self, 401, {"error": "not_signed_in"})
                     return
                 try:
                     ok = revoke_token(db, auth.split(" ", 1)[1])
                 except Exception:
                     ok = False
-                _respond(self, 200, {"revoked": bool(ok)})
+                if path == "/api/app/logout":
+                    _respond(self, 200, {"ok": bool(ok)})
+                else:
+                    _respond(self, 200, {"revoked": bool(ok)})
         finally:
             if owned:
                 try:
@@ -617,7 +924,7 @@ class AppAPIHandler(BaseHTTPRequestHandler):
                     pass
 
 
-@_db._migration(APP_API_MIGRATION_VERSION, "app API: pairings, tokens, last speed cache")
+@_db._migration(15, "app API: pairings, tokens, last speed cache")
 def _migration_fn(db):
     db.executescript("""
         CREATE TABLE IF NOT EXISTS app_pairings (
@@ -652,6 +959,45 @@ def _migration_fn(db):
 # served by the main stack process via the nginx /api proxy). Kept here so
 # the module can be run directly for local smoke tests.
 # ---------------------------------------------------------------------------
+@_db._migration(16, "app accounts: passwords, sessions, App ID import")
+def _migration_accounts(db):
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS app_accounts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL,
+            username_lc TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            name TEXT NOT NULL DEFAULT '',
+            tg_id INTEGER UNIQUE,
+            approved INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_app_accounts_tg ON app_accounts(tg_id);
+        CREATE TABLE IF NOT EXISTS app_sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id INTEGER NOT NULL,
+            token_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            revoked_at TEXT,
+            FOREIGN KEY(account_id) REFERENCES app_accounts(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_app_sessions_token_hash ON app_sessions(token_hash);
+        CREATE INDEX IF NOT EXISTS idx_app_sessions_account ON app_sessions(account_id);
+        CREATE TABLE IF NOT EXISTS app_import_ids (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id_hash TEXT NOT NULL UNIQUE,
+            tg_id INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            used_at TEXT,
+            cancelled_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_app_import_ids_tg ON app_import_ids(tg_id);
+    """)
+    db.commit()
+
+
 if __name__ == "__main__":
     import stack.app_api  # ensure migration 15 registered
     import stack.db as _dbfirst

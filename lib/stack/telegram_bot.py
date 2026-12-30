@@ -103,7 +103,7 @@ ADMIN_CALLBACK_PREFIXES = (
     "rq", "rs", "rc", "rn", "us:", "ud:", "ua:", "pl", "aa:", "ad:",
     "af:", "sv", "so", "sw", "aj:", "bc", "ba:", "bd:", "alrt", "lg:",
     "bk", "bu:", "br:", "bf:", "mt", "aq:", "rr:", "tp:", "sp:", "spl", "sb:", "pr:",
-    "vx", "sa", "sl", "tb", "rf", "mnt", "spl",
+    "vx", "sa", "sl", "tb", "rf", "mnt", "spl", "apu:", "apv:",
 )
 ADMIN_CALLBACKS = ("ap", "soon:admin", "spl")
 OWNER_FLOWS = (
@@ -113,7 +113,7 @@ OWNER_FLOWS = (
     "admin_request_decline", "admin_add", "admin_account_speed",
     "paid_reply", "backup_time", "backup_days", "backup_days_pending",
     "backup_found", "vps_date", "alert_disk", "sales_search", "sales_msg",
-    "ref_days", "maint_custom", "maint_time", "maint_notice",
+    "ref_days", "maint_custom", "maint_time", "maint_notice", "app_reset_pw",
 )
 
 
@@ -834,17 +834,20 @@ def welcome_markup(role="new"):
         rows = [
             [_btn("👤 User Panel", "up")],
             [_btn("🛡️ Admin Panel", "ap")],
+            [_btn("🆔 Get App ID", "gaid")],
             [_btn("💡 How It Works", "h")],
         ]
     elif role == "approved":
         rows = [
             [_btn("👤 User Panel", "up")],
+            [_btn("🆔 Get App ID", "gaid")],
             [_btn("💡 How It Works", "h")],
             [_contact_btn("💬 Contact DEIZZEN")],
         ]
     else:
         rows = [
             [_btn("🚀 Request Access", "ra")],
+            [_btn("🆔 Get App ID", "gaid")],
             [_btn("💡 How It Works", "h")],
             [_contact_btn("💬 Contact DEIZZEN")],
         ]
@@ -1450,6 +1453,7 @@ def main_text(user, is_owner):
 
 def main_markup(is_owner):
     rows = [[_btn("👤 User Panel", "up")]]
+    rows.append([_btn("🆔 Get App ID", "gaid")])
     if is_owner:
         rows.append([_btn("🛡️ Admin Panel", "ap")])
     return inline(rows)
@@ -2233,7 +2237,8 @@ def admin_panel_markup(pending_count, renewal_count=0, topup_count=0, paid_count
         [_btn("🛡️ Torrent", "tb"), _btn("🎁 Referrals", "rf")],
         [_btn("📜 Activity Log", "lg:0"), _btn("💾 Backup", "bk")],
         [_btn("⏸️ Maintenance", "mt"), _btn("📢 Notice", "mnt")],
-        [_btn("⚡ Speed Limits", "spl"), _btn("🏠 Main Menu", "m:main")],
+        [_btn("📱 App Users", "apu:0"), _btn("⚡ Speed Limits", "spl")],
+        [_btn("🏠 Main Menu", "m:main")],
     ])
 
 
@@ -2712,6 +2717,13 @@ class Bot:
                     self._save_state(db, chat_id, None)
                     self._route_home(db, chat_id, message_id, user, is_owner)
                 return
+            if flow == "app_reset_pw":
+                if is_owner:
+                    self._handle_app_reset_pw_text(db, chat_id, message_id, user, st, text)
+                else:
+                    self._save_state(db, chat_id, None)
+                    self._route_home(db, chat_id, message_id, user, is_owner)
+                return
             if flow == "admin_change_amount" and is_owner:
                 self._handle_admin_change_amount_text(db, chat_id, message_id, user, st, text)
                 return
@@ -2897,7 +2909,7 @@ class Bot:
                          "pay_review", "paid_reply", "backup_time", "backup_days",
                          "backup_days_pending", "backup_found", "vps_date",
                          "alert_disk", "sales_search", "sales_msg", "ref_days",
-                         "maint_custom", "maint_time", "maint_notice"):
+                         "maint_custom", "maint_time", "maint_notice", "app_reset_pw"):
                 _keep = ((_flow in ("renew", "topup") and data.startswith(("ren", "top")))
                          or (_flow == "timezone" and data.startswith("tz"))
                          or (_flow == "admin_add" and data.startswith("aa:add"))
@@ -2972,6 +2984,8 @@ class Bot:
                     self._route_home(db, chat_id, message_id, user, is_owner)
             elif data == "tz" or data.startswith("tz:"):
                 self._handle_timezone_callback(db, chat_id, message_id, user, data)
+            elif data == "gaid":
+                self._handle_get_app_id(db, chat_id, message_id, user, chat_type=chat.get("type") or "")
             elif data == "ap":
                 self._show_admin_panel(db, chat_id, message_id)
             elif data == "spl" or data.startswith("spl:"):
@@ -3061,6 +3075,8 @@ class Bot:
                 self._handle_subscription_callback(db, chat_id, message_id, user, data)
             elif data.startswith("us:") or data.startswith("ud:") or data.startswith("ua:"):
                 self._handle_admin_users(db, chat_id, message_id, user, data)
+            elif data.startswith("apu:") or data.startswith("apv:"):
+                self._handle_admin_app_users(db, chat_id, message_id, user, data)
             elif data.startswith(("aa:", "ad:", "af:")):
                 self._handle_admin_accounts(db, chat_id, message_id, user, data)
             elif data == "bc" or data.startswith(("ba:", "bd:")):
@@ -7377,6 +7393,190 @@ class Bot:
             bs.set_setting(db, f"admin_off:{aid}", "")
             bs.set_setting(db, f"user_off:{aid}", "")
         bs.set_setting(db, f"paused_accounts:{int(tg_id)}", "[]")
+
+    # -- app accounts: Get App ID + Admin Panel > App Users --------------
+    def _handle_get_app_id(self, db, chat_id, message_id, user, chat_type=""):
+        from . import app_api as _app_api
+        from . import bot_store as bs
+        if str(chat_type) != "private":
+            self._show(
+                chat_id, message_id,
+                "<b>🔒 Private chat only</b>\n\n"
+                "Get App ID works only in a private chat with the bot. "
+                "Open the bot chat and tap Get App ID there.",
+                markup=inline([[_btn("🏠 Main Menu", "m:main")]]),
+            )
+            return
+        tg_id = int(user["tg_id"])
+        try:
+            app_id = _app_api.create_import_id(db, tg_id)
+        except Exception as exc:
+            print(f"app id create error: {exc!r}", file=sys.stderr, flush=True)
+            self._show(
+                chat_id, message_id,
+                "<b>❌ Could not make an App ID</b>\n\nTry again in a minute.",
+                markup=inline([[_btn("🏠 Main Menu", "m:main")]]),
+            )
+            return
+        bs.log_activity(db, f"tg:{tg_id}", "app.app_id", str(tg_id))
+        text = (
+            "<b>🆔 Your App ID</b>\n\n"
+            f"<code>{esc(app_id)}</code>\n\n"
+            "Tap <b>📋 Copy App ID</b>, then paste it in the Deizzen Stack app.\n"
+            "It works one time and expires in 10 minutes.\n\n"
+            "⚠️ <b>Never share this App ID.</b> Anyone who has it can open your account. "
+            "A new App ID cancels the old one."
+        )
+        self._show(
+            chat_id, message_id, text,
+            markup=inline([
+                [_btn("📋 Copy App ID", copy_text=app_id)],
+                [_btn("🏠 Main Menu", "m:main")],
+            ]),
+        )
+
+    def _handle_admin_app_users(self, db, chat_id, message_id, admin, data):
+        from . import app_api as _app_api
+        from . import bot_store as bs
+        if data.startswith("apu:"):
+            try:
+                page = max(0, int(data.split(":", 1)[1]))
+            except ValueError:
+                page = 0
+            self._show_admin_app_users(db, chat_id, message_id, page)
+            return
+        if data.startswith("apv:a:"):
+            try:
+                account_id = int(data.split(":", 2)[2])
+            except (ValueError, IndexError):
+                self._show_admin_app_users(db, chat_id, message_id, 0)
+                return
+            acct = _app_api.get_app_account(db, account_id)
+            if acct:
+                _app_api.approve_app_account(db, account_id)
+                bs.log_activity(db, f"tg:{admin['tg_id']}", "app.approve",
+                                acct.get("username") or str(account_id))
+                if acct.get("tg_id"):
+                    note = "✅ Your Deizzen Stack app account is approved. You can create accounts now."
+                    bs.notify(db, acct["tg_id"], "app_approved", note)
+                    try:
+                        self._send(acct["tg_id"], note)
+                    except Exception:
+                        pass
+            self._show_admin_app_account(db, chat_id, message_id, account_id)
+            return
+        if data.startswith("apv:r:"):
+            try:
+                account_id = int(data.split(":", 2)[2])
+            except (ValueError, IndexError):
+                self._show_admin_app_users(db, chat_id, message_id, 0)
+                return
+            acct = _app_api.get_app_account(db, account_id)
+            if not acct:
+                self._show_admin_app_users(db, chat_id, message_id, 0)
+                return
+            self._save_state(db, chat_id, {"flow": "app_reset_pw", "account_id": account_id})
+            self._show(
+                chat_id, message_id,
+                f"<b>🔑 Reset app password</b>\n\nUser: <b>@{esc(acct['username'])}</b>\n\n"
+                "Send the new password as a text message.\n"
+                "Use at least 8 characters, with letters and numbers.",
+                markup=inline([[_btn("⬅️ Cancel", f"apv:{account_id}")]]),
+            )
+            return
+        if data.startswith("apv:"):
+            try:
+                account_id = int(data.split(":", 1)[1])
+            except ValueError:
+                self._show_admin_app_users(db, chat_id, message_id, 0)
+                return
+            self._show_admin_app_account(db, chat_id, message_id, account_id)
+            return
+        self._show_admin_app_users(db, chat_id, message_id, 0)
+
+    def _show_admin_app_users(self, db, chat_id, message_id, page=0):
+        from . import app_api as _app_api
+        pending_n = _app_api.count_app_accounts(db, pending_only=True)
+        total = _app_api.count_app_accounts(db)
+        page_size = 8
+        pages = max(1, (total + page_size - 1) // page_size)
+        page = min(max(0, page), pages - 1)
+        accounts = _app_api.list_app_accounts(db, page_size, page * page_size)
+        lines = ["<b>📱 App users</b>", "",
+                 f"Total: {total} · Waiting for approval: {pending_n}", ""]
+        rows = []
+        if not accounts:
+            lines.append("No app accounts yet.")
+        for a in accounts:
+            mark = "✅" if a.get("approved") else "⏳"
+            link = f"TG {a['tg_id']}" if a.get("tg_id") else "not linked"
+            label = a.get("name") or a.get("username")
+            lines.append(f"{mark} @{a['username']} · {esc(label)} · {link}")
+            rows.append([_btn(f"{mark} @{a['username']}", f"apv:{a['id']}")])
+        if pages > 1:
+            nav = []
+            if page > 0:
+                nav.append(_btn("⬅️ Prev", f"apu:{page - 1}"))
+            if page < pages - 1:
+                nav.append(_btn("Next ➡️", f"apu:{page + 1}"))
+            if nav:
+                rows.append(nav)
+        rows.append([_btn("⬅️ Back", "ap"), _btn("🏠 Main Menu", "m:main")])
+        self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
+
+    def _show_admin_app_account(self, db, chat_id, message_id, account_id):
+        from . import app_api as _app_api
+        acct = _app_api.get_app_account(db, account_id)
+        if not acct:
+            self._show_admin_app_users(db, chat_id, message_id, 0)
+            return
+        tg_text = f"linked (ID {acct['tg_id']})" if acct.get("tg_id") else "not linked"
+        lines = [
+            "<b>📱 App user</b>", "",
+            f"Username: <b>@{esc(acct['username'])}</b>",
+            f"Name: {esc(acct.get('name') or '—')}",
+            f"Telegram: {tg_text}",
+            f"Status: {'✅ Approved' if acct.get('approved') else '⏳ Waiting for approval'}",
+            f"Created: {esc(str(acct.get('created_at') or '')[:16])}",
+        ]
+        rows = []
+        if not acct.get("approved"):
+            rows.append([_btn("✅ Approve", f"apv:a:{account_id}")])
+        rows.append([_btn("🔑 Reset password", f"apv:r:{account_id}")])
+        rows.append([_btn("⬅️ Back", "apu:0"), _btn("🏠 Main Menu", "m:main")])
+        self._show(chat_id, message_id, "\n".join(lines), markup=inline(rows))
+
+    def _handle_app_reset_pw_text(self, db, chat_id, message_id, user, st, text):
+        from . import app_api as _app_api
+        from . import bot_store as bs
+        try:
+            account_id = int(st.get("account_id"))
+        except (TypeError, ValueError):
+            account_id = 0
+        acct = _app_api.get_app_account(db, account_id) if account_id else None
+        if not acct:
+            self._save_state(db, chat_id, None)
+            self._show_admin_panel(db, chat_id, message_id)
+            return
+        new_pw = (text or "").strip()
+        if _app_api.password_problem(new_pw):
+            self._show(
+                chat_id, message_id,
+                "<b>⚠️ Weak password</b>\n\nUse at least 8 characters, with letters and numbers. "
+                "Send the new password again.",
+                markup=inline([[_btn("⬅️ Cancel", f"apv:{account_id}")]]),
+            )
+            return
+        _app_api.set_app_account_password(db, account_id, new_pw)
+        bs.log_activity(db, f"tg:{user['tg_id']}", "app.reset_password",
+                        acct.get("username") or str(account_id))
+        self._save_state(db, chat_id, None)
+        self._show(
+            chat_id, message_id,
+            f"<b>✅ Password reset</b>\n\nUser: <b>@{esc(acct['username'])}</b>\n"
+            "Send the new password to the user yourself. All app sessions for this user were signed out.",
+            markup=inline([[_btn("⬅️ Back", f"apv:{account_id}"), _btn("🏠 Main Menu", "m:main")]]),
+        )
 
     def _handle_admin_users(self, db, chat_id, message_id, admin, data):
         from . import bot_store as bs
