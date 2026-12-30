@@ -34,6 +34,37 @@ PAIRING_RATE_WINDOW = int(os.environ.get("DEIZZEN_PAIRING_RATE_WINDOW", "60"))
 _last_speed_result_lock = False
 
 
+def _file_secret(name: str) -> str:
+    """Read a secret from os.environ, or from the app/bot env files as a fallback."""
+    val = os.environ.get(name, "")
+    if val:
+        return val
+    paths = (
+        os.environ.get("DEIZZEN_APP_ENV", "/etc/deizzen-stack/app-api.env"),
+        os.environ.get("DEIZZEN_BOT_ENV", "/etc/deizzen-stack/bot.env"),
+    )
+    for path in paths:
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    key, sep, raw = line.strip().partition("=")
+                    if sep and key.strip() == name:
+                        value = raw.strip().strip('"').strip("'")
+                        if value:
+                            return value
+        except Exception:
+            continue
+    return ""
+
+
+def _pairing_secret() -> str:
+    return PAIRING_SECRET or _file_secret("DEIZZEN_PAIRING_SECRET")
+
+
+def _token_secret() -> str:
+    return TOKEN_SECRET or _file_secret("DEIZZEN_TOKEN_SECRET")
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -59,10 +90,10 @@ def _rate_limited(key: str) -> bool:
 
 
 def create_pairing(db, code: str, source: str):
-    if not PAIRING_SECRET:
+    if not _pairing_secret():
         raise RuntimeError("DEIZZEN_PAIRING_SECRET is not set")
     raw_code = secrets.token_urlsafe(6)
-    hashed = _hash_pairing_code(raw_code, PAIRING_SECRET)
+    hashed = _hash_pairing_code(raw_code, _pairing_secret())
     expires_at_dt = datetime.now(timezone.utc) + timedelta(seconds=PAIRING_TTL_SECONDS)
     now_str = _now_iso()
     expires_at_str = expires_at_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -79,6 +110,7 @@ def _bot_url() -> str:
     uname = (
         os.environ.get("DEIZZEN_BOT_USERNAME")
         or os.environ.get("BOT_USERNAME")
+        or _file_secret("DEIZZEN_BOT_USERNAME")
         or ""
     ).strip().lstrip("@")
     return "https://t.me/" + uname if uname else ""
@@ -90,7 +122,7 @@ def create_pairing_request(db, key: str = "app"):
     Returns {"pairing_id", "code", "expires_in"}.
     Only the caller that holds pairing_id can claim the token later.
     """
-    if not PAIRING_SECRET:
+    if not _pairing_secret():
         raise RuntimeError("DEIZZEN_PAIRING_SECRET is not set")
     if _rate_limited(key):
         raise RuntimeError("rate limited")
@@ -101,7 +133,7 @@ def create_pairing_request(db, key: str = "app"):
     source = secrets.token_urlsafe(24)
     for _ in range(10):
         code = "%06d" % secrets.randbelow(1000000)
-        hashed = _hash_pairing_code(code, PAIRING_SECRET)
+        hashed = _hash_pairing_code(code, _pairing_secret())
         clash = db.conn.execute(
             "SELECT 1 FROM app_pairings WHERE code_hash=? AND status='pending' AND expires_at > ?",
             (hashed, now_str),
@@ -124,9 +156,9 @@ def create_pairing_request(db, key: str = "app"):
 
 
 def pairing_pending(db, code: str) -> bool:
-    if not PAIRING_SECRET:
+    if not _pairing_secret():
         return False
-    hashed = _hash_pairing_code(str(code), PAIRING_SECRET)
+    hashed = _hash_pairing_code(str(code), _pairing_secret())
     row = db.conn.execute(
         "SELECT 1 FROM app_pairings WHERE code_hash=? AND status='pending' AND expires_at > ?",
         (hashed, _now_iso()),
@@ -136,7 +168,7 @@ def pairing_pending(db, code: str) -> bool:
 
 def claim_pairing(db, pairing_id: str):
     """Exchange the phone-only pairing_id for a token after the bot confirmed."""
-    if not TOKEN_SECRET:
+    if not _token_secret():
         raise RuntimeError("DEIZZEN_TOKEN_SECRET is not set")
     raw = str(pairing_id or "")
     if "." not in raw:
@@ -150,9 +182,9 @@ def claim_pairing(db, pairing_id: str):
 
 
 def confirm_pairing(db, code: str, tg_id: int):
-    if not PAIRING_SECRET:
+    if not _pairing_secret():
         raise RuntimeError("DEIZZEN_PAIRING_SECRET is not set")
-    hashed = _hash_pairing_code(str(code), PAIRING_SECRET)
+    hashed = _hash_pairing_code(str(code), _pairing_secret())
     cur = db.conn.execute(
         """UPDATE app_pairings
            SET tg_id=?, status='confirmed', confirmed_at=?
@@ -165,9 +197,9 @@ def confirm_pairing(db, code: str, tg_id: int):
 
 
 def consume_pairing(db, code: str):
-    if not PAIRING_SECRET:
+    if not _pairing_secret():
         raise RuntimeError("DEIZZEN_PAIRING_SECRET is not set")
-    hashed = _hash_pairing_code(str(code), PAIRING_SECRET)
+    hashed = _hash_pairing_code(str(code), _pairing_secret())
     cur = db.conn.execute(
         """UPDATE app_pairings
            SET status='consumed'
@@ -193,7 +225,7 @@ def create_token(db, pairing_id: int, source: str) -> str:
     if not pairing["expires_at"] or pairing["expires_at"] <= _now_iso():
         raise RuntimeError("pairing expired")
     token = secrets.token_urlsafe(48)
-    token_hash = hashlib.sha256(f"{token}\x00{TOKEN_SECRET}".encode()).hexdigest()
+    token_hash = hashlib.sha256(f"{token}\x00{_token_secret()}".encode()).hexdigest()
     now_str = _now_iso()
     db.conn.execute(
         """INSERT INTO app_tokens (pairing_id, token_hash, source, created_at, revoked_at)
@@ -205,9 +237,9 @@ def create_token(db, pairing_id: int, source: str) -> str:
 
 
 def verify_token(db, token: str) -> dict | None:
-    if not TOKEN_SECRET:
+    if not _token_secret():
         raise RuntimeError("DEIZZEN_TOKEN_SECRET is not set")
-    token_hash = hashlib.sha256(f"{token}\x00{TOKEN_SECRET}".encode()).hexdigest()
+    token_hash = hashlib.sha256(f"{token}\x00{_token_secret()}".encode()).hexdigest()
     cur = db.conn.execute(
         """SELECT a.id, a.pairing_id, a.source, a.created_at, a.revoked_at, p.tg_id
            FROM app_tokens a JOIN app_pairings p ON p.id = a.pairing_id
@@ -228,9 +260,9 @@ def verify_token(db, token: str) -> dict | None:
 
 
 def revoke_token(db, token: str) -> bool:
-    if not TOKEN_SECRET:
+    if not _token_secret():
         raise RuntimeError("DEIZZEN_TOKEN_SECRET is not set")
-    token_hash = hashlib.sha256(f"{token}\x00{TOKEN_SECRET}".encode()).hexdigest()
+    token_hash = hashlib.sha256(f"{token}\x00{_token_secret()}".encode()).hexdigest()
     cur = db.conn.execute(
         """UPDATE app_tokens
            SET revoked_at=?
