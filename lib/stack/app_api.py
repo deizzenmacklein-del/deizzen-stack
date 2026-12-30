@@ -22,6 +22,7 @@ import stack.state as _state
 from stack.bot_emoji import EMOJI as _E
 from stack.bot_store import get_setting, set_setting
 from stack.paid_flow import get_subscription, days_left, plan as _plan
+import stack.app_features as _features
 
 APP_API_PORT = int(os.environ.get("DEIZZEN_APP_API_PORT", "8443"))
 APP_API_HOST = os.environ.get("DEIZZEN_APP_API_HOST", "127.0.0.1")
@@ -473,6 +474,23 @@ def me_data_account(db, acct) -> dict:
     data["app_username"] = acct.get("username") or ""
     data["linked"] = bool(tg_id)
     data["approved"] = bool(acct.get("approved") or (tg_id and data.get("status") == "approved"))
+    if not tg_id:
+        # App-only account: plan and days come from the app subscription columns.
+        exp = acct.get("plan_expires_at")
+        if exp and str(exp) > _now_iso():
+            try:
+                from datetime import datetime as _dt
+                exp_dt = _dt.strptime(str(exp), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                now_dt = _dt.now(timezone.utc)
+                secs = (exp_dt - now_dt).total_seconds()
+                data["days_left"] = max(0, int((secs + 86399) // 86400)) if secs > 0 else 0
+            except Exception:
+                data["days_left"] = 0
+            data["plan"] = "Standard"
+            data["tier"] = "premium"
+            data["subscription_active"] = True
+        elif acct.get("trial_granted") and not acct.get("trial_ended"):
+            data["plan"] = "Trial (free)"
     return data
 
 
@@ -691,6 +709,12 @@ def _handle_app_signup(handler: BaseHTTPRequestHandler, db):
             _app_error(handler, 500, "server_error")
         return
     try:
+        # App accounts have no join approval step. They get the one 2-day trial.
+        _features.after_signup(db, acct)
+        acct = _accounts.get_account(db, acct["id"])
+    except Exception:
+        pass
+    try:
         token = _accounts.create_session(db, acct["id"], _token_secret())
     except Exception:
         _app_error(handler, 500, "server_error")
@@ -845,6 +869,17 @@ class AppAPIHandler(BaseHTTPRequestHandler):
         if path == "/api/health":
             _handle_health(self)
             return
+        if path.startswith("/api/app/") or path.startswith("/api/admin/"):
+            db, owned = self._db_handle()
+            try:
+                _features.handle_get(self, path, db)
+            finally:
+                if owned:
+                    try:
+                        db.close()
+                    except Exception:
+                        pass
+            return
         if path not in ("/api/me", "/api/stats", "/api/notifications/unread"):
             _respond(self, 404, {"error": "Not available"})
             return
@@ -868,6 +903,17 @@ class AppAPIHandler(BaseHTTPRequestHandler):
         allowed = ("/api/pair/start", "/api/pair/claim", "/api/pair/revoke",
                    "/api/app/signup", "/api/app/login", "/api/app/logout",
                    "/api/app/profile", "/api/app/import")
+        if path not in allowed and (path.startswith("/api/app/") or path.startswith("/api/admin/")):
+            db, owned = self._db_handle()
+            try:
+                _features.handle_post(self, path, db)
+            finally:
+                if owned:
+                    try:
+                        db.close()
+                    except Exception:
+                        pass
+            return
         if path not in allowed:
             _respond(self, 404, {"error": "Not available"})
             return
