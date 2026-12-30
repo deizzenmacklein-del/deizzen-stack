@@ -3,6 +3,10 @@ name: Build APK
 # Builds one installable APK with Expo Build (EAS Build) and attaches it to a
 # GitHub Release. Runs on a push to `preview` that touches native files, or
 # manually from the Actions tab.
+#
+# Manual runs can pick the `emulator` profile: that builds an x86_64 test APK
+# for the Android emulator and uploads it as a workflow artifact. It does not
+# create a GitHub Release.
 
 on:
   push:
@@ -13,8 +17,17 @@ on:
       - 'package.json'
       - 'package-lock.json'
       - 'assets/**'
+      - 'plugins/**'
       - '.github/workflows/build-apk.yml'
   workflow_dispatch:
+    inputs:
+      build_profile:
+        description: 'EAS build profile (preview = release APK, emulator = x86_64 test APK)'
+        default: 'preview'
+        type: choice
+        options:
+          - preview
+          - emulator
 
 concurrency:
   group: build-apk-${{ github.ref }}
@@ -23,10 +36,18 @@ concurrency:
 permissions:
   contents: write
 
+env:
+  # Every APK must be signed with the same key, so an update installs over the
+  # old app. This is the SHA-256 of that certificate (public information).
+  # EAS Build keeps the keystore and uses it for every build.
+  EXPECTED_CERT_SHA256: 5dfa8847d9c47989cb0605c4fd8858fd1ffae86aa563da69143dde0b27780aa5
+
 jobs:
   build:
     name: Build APK and publish Release
     runs-on: ubuntu-latest
+    env:
+      BUILD_PROFILE: ${{ inputs.build_profile || 'preview' }}
     steps:
       - name: Check for EXPO_TOKEN
         run: |
@@ -79,7 +100,7 @@ jobs:
 
       - name: Build APK with EAS
         run: |
-          eas build --platform android --profile preview --non-interactive --wait --json > build.json 2> build.log || { tail -80 build.log; exit 1; }
+          eas build --platform android --profile "$BUILD_PROFILE" --non-interactive --wait --json > build.json 2> build.log || { tail -80 build.log; exit 1; }
           tail -20 build.log || true
 
       - name: Read build output
@@ -106,17 +127,62 @@ jobs:
             exit 1
           fi
           curl -fsSL --retry 3 -o "$NAME" "$URL"
-          sha256sum "$NAME"
           {
             echo "APK_NAME=$NAME"
             echo "VERSION=$VERSION"
             echo "RUNTIME=$RUNTIME"
             echo "APK_SHA=$(sha256sum "$NAME" | cut -d' ' -f1)"
+            echo "APK_BYTES=$(stat -c %s "$NAME")"
             echo "APK_SIZE=$(du -h "$NAME" | cut -f1)"
           } >> "$GITHUB_ENV"
           ls -lh "$NAME"
 
+      - name: Verify APK signature and contents
+        run: |
+          APKSIGNER="$(command -v apksigner || true)"
+          if [ -z "$APKSIGNER" ]; then
+            APKSIGNER="$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner was not found on this runner."
+            exit 1
+          fi
+          if ! "$APKSIGNER" verify --verbose --print-certs "$APK_NAME" > apksigner.txt 2>&1; then
+            cat apksigner.txt
+            echo "::error::apksigner could not verify the APK."
+            exit 1
+          fi
+          grep -E "Verifies|Verified using|Signer #1 certificate SHA-256" apksigner.txt
+          SIGNER_SHA=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' apksigner.txt | head -n 1)
+          ABI_LIST=$(unzip -l "$APK_NAME" | sed -n 's#.* lib/\([^/]*\)/.*#\1#p' | sort -u | paste -sd, -)
+          {
+            echo "SIGNER_SHA=$SIGNER_SHA"
+            echo "ABI_LIST=$ABI_LIST"
+          } >> "$GITHUB_ENV"
+          echo "Signer certificate SHA-256: $SIGNER_SHA"
+          echo "CPU types in APK: $ABI_LIST"
+          if [ "$SIGNER_SHA" != "$EXPECTED_CERT_SHA256" ]; then
+            echo "::error::The APK was signed with a different key ($SIGNER_SHA), not the expected key ($EXPECTED_CERT_SHA256). Do not install or publish it."
+            exit 1
+          fi
+          if ! grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" apksigner.txt; then
+            echo "::error::The APK is not signed with the v2 scheme."
+            exit 1
+          fi
+          if ! grep -q "Verified using v1 scheme (JAR signing): true" apksigner.txt; then
+            echo "::warning::The APK has no v1 (JAR) signature. Android 6 and older cannot read it."
+          fi
+
+      - name: Upload test APK artifact
+        if: ${{ env.BUILD_PROFILE != 'preview' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ env.BUILD_PROFILE }}-${{ github.run_number }}
+          path: ${{ env.APK_NAME }}
+          if-no-files-found: error
+
       - name: Publish GitHub Release
+        if: ${{ env.BUILD_PROFILE == 'preview' }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: apk-r${{ env.RUNTIME }}-${{ github.run_number }}
@@ -128,22 +194,29 @@ jobs:
             - Native runtime: `${{ env.RUNTIME }}`
             - Update channel: `preview`
             - Commit: `${{ github.sha }}`
-            - Size: ${{ env.APK_SIZE }}
+            - Size: ${{ env.APK_SIZE }} (${{ env.APK_BYTES }} bytes)
             - SHA-256: `${{ env.APK_SHA }}`
+            - CPU type: `${{ env.ABI_LIST }}`
+            - Minimum Android: 7.0 (API 24)
+            - Signing key (certificate SHA-256): `${{ env.SIGNER_SHA }}`
 
             Install this APK once. After that, updates arrive over the air (Profile > Check for updates) and a new APK is only needed when the native runtime changes.
+            Every APK is signed with the same key. Check the signing key above if you are not sure.
           files: ${{ env.APK_NAME }}
           make_latest: true
 
       - name: Write job summary
+        if: ${{ env.BUILD_PROFILE == 'preview' }}
         run: |
           {
             echo "## APK release published"
             echo ""
-            echo "- File: \`${{ env.APK_NAME }}\` (${{ env.APK_SIZE }})"
+            echo "- File: \`${{ env.APK_NAME }}\` (${{ env.APK_SIZE }}, ${{ env.APK_BYTES }} bytes)"
             echo "- App version: \`${{ env.VERSION }}\`"
             echo "- Native runtime: \`${{ env.RUNTIME }}\`"
             echo "- Tag: \`apk-r${{ env.RUNTIME }}-${{ github.run_number }}\`"
+            echo "- CPU type: \`${{ env.ABI_LIST }}\`"
+            echo "- Signing key (certificate SHA-256): \`${{ env.SIGNER_SHA }}\`"
             echo "- EAS build id: \`${{ steps.build.outputs.build_id }}\`"
             echo ""
             echo "This APK is needed because native files changed. JS-only changes go out as over-the-air updates and do not need a new APK."

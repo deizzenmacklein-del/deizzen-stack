@@ -44,3 +44,4 @@ yarn-error.*
 /builds/
 dist-web/
 shots/
+.vm-sdk/

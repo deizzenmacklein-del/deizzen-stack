@@ -58,10 +58,21 @@ The workflows read the token as `${{ secrets.EXPO_TOKEN }}`. No token, key or pa
 
 ### 1. `Build APK` (`.github/workflows/build-apk.yml`)
 
-- Runs on a push to `preview` that changes native files (`app.json`, `eas.json`, `package.json`, `package-lock.json`, `assets/**`) or manually from **Actions > Build APK > Run workflow**.
+- Runs on a push to `preview` that changes native files (`app.json`, `eas.json`, `package.json`, `package-lock.json`, `assets/**`, `plugins/**`) or manually from **Actions > Build APK > Run workflow**.
 - Builds one installable APK with Expo Build (EAS Build, profile `preview`, `buildType: apk`, internal distribution, channel `preview`).
-- Downloads the APK and attaches it to a GitHub Release tagged `apk-r<runtimeVersion>-<run number>`.
+- Downloads the APK, checks its signature, and attaches it to a GitHub Release tagged `apk-r<runtimeVersion>-<run number>`.
 - First run links the Expo project automatically (`eas init`, `eas update:configure`) and commits `projectId` / `updates.url` back to `app.json` (not a secret).
+- Manual runs can pick the `emulator` profile. That builds an x86_64 test APK for the Android emulator and uploads it as a workflow artifact. It does not create a Release.
+
+## APK size, CPU type and signing
+
+- `plugins/withAndroidBuild.js` sets the Android build options at prebuild time, so the `android` folder stays generated.
+- The `preview` profile builds only the `arm64-v8a` CPU type (almost all Android phones since 2016). The `emulator` profile builds `x86_64`. The old 4-type APK was 75,267,361 bytes; the arm64-only APK is about 12 MB.
+- Native libraries are compressed in the APK (`expo.useLegacyPackaging=true`), unused resources are removed (`android.enableShrinkResourcesInReleaseBuilds=true`), GIF and WebP support are off, and 3 unused permissions are blocked (`android.blockedPermissions` in `app.json`).
+- Minimum Android version: 7.0 (API 24). Expo SDK 58 / React Native 0.88 do not run on Android 6 or older.
+- APKs are signed with v1 and v2 schemes. EAS Build keeps the keystore and signs every build with the same key, so an update installs over the old app.
+- The workflow checks the certificate SHA-256 of each new APK (`EXPECTED_CERT_SHA256` in `build-apk.yml`, value `5dfa8847d9c47989cb0605c4fd8858fd1ffae86aa563da69143dde0b27780aa5`) and fails if a build ever uses another key. The value is public and is shown in the Release notes.
+- An installed app from a different key cannot be updated in place. Uninstall the old app first in that case.
 
 ### 2. `Publish OTA update` (`.github/workflows/update.yml`)
 
@@ -86,6 +97,7 @@ In Expo Go or a development session, updates are disabled, so the app shows that
 - The background, glow, chart and brand mark are vector code, not images. The only bitmap is the sample avatar (about 9 KB) plus the icon, adaptive icon and splash icon (a few KB each).
 - Only 4 Poppins font weights (400, 500, 600, 700) are bundled.
 - OTA updates contain only the Android JS bundle, the fonts and the icon font. No source maps, no iOS bundle.
+- The APK for arm64 phones is about 12 MB (the first APK with 4 CPU types was 72 MB).
 - `Runtime` is pinned in `app.json` so Expo Update never sends an incompatible update to an old APK.
 
 ## Reference
