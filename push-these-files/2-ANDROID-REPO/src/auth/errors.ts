@@ -3,7 +3,10 @@ import { ApiError } from '../api';
 /** Clear text for every auth and App ID error. Never says "Not available". */
 export function describeAuthError(err: unknown): string {
   if (err instanceof ApiError) {
-    if (err.status === 0) return 'No internet. Check your connection and try again.';
+    if (err.status === 0) {
+      if (err.message === 'timeout') return `The server did not answer in time. Try again. (${err.detail})`;
+      return `No internet. Check your connection and try again. (${err.detail})`;
+    }
     if (err.status >= 500) return 'The server had a problem. Try again in a moment.';
     if (err.status === 429) return 'Too many tries. Wait a few minutes and try again.';
     switch (err.message) {

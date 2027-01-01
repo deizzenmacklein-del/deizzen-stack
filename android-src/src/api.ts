@@ -29,7 +29,7 @@ async function request<T>(path: string, init: RequestInit = {}, token?: string, 
         } catch {
           // ignore
         }
-        reject(new ApiError(0, 'offline'));
+        reject(new ApiError(0, 'timeout', `No answer within ${timeoutMs / 1000}s`));
       }, timeoutMs);
     });
     const res = await Promise.race([
@@ -54,7 +54,10 @@ async function request<T>(path: string, init: RequestInit = {}, token?: string, 
     return data as T;
   } catch (err) {
     if (err instanceof ApiError) throw err;
-    throw new ApiError(0, 'offline');
+    // Keep the underlying reason (e.g. 'Network request failed') so the
+    // error screen can show why a request failed instead of a generic text.
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new ApiError(0, 'offline', reason);
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -62,7 +65,10 @@ async function request<T>(path: string, init: RequestInit = {}, token?: string, 
 
 export function describeApiError(err: unknown): string {
   if (err instanceof ApiError) {
-    if (err.status === 0) return 'No internet. Check your connection and try again.';
+    if (err.status === 0) {
+      if (err.message === 'timeout') return `The server did not answer in time. Check your connection and try again. (${err.detail})`;
+      return `No internet. Check your connection and try again. (${err.detail})`;
+    }
     if (err.status >= 500) return 'The server had a problem. Try again in a moment.';
     switch (err.message) {
       case 'no_active_plan':
