@@ -2,13 +2,13 @@
   "expo": {
     "name": "Deizzen Stack",
     "slug": "deizzen-stack-android",
-    "version": "1.0.4",
-    "runtimeVersion": "1.0.4",
+    "version": "1.1.0",
+    "runtimeVersion": "1.1.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "scheme": "deizzenstack",
     "userInterfaceStyle": "automatic",
-    "backgroundColor": "#030918",
+    "backgroundColor": "#120A18",
     "updates": {
       "checkAutomatically": "ON_LOAD",
       "fallbackToCacheTimeout": 0,
@@ -20,9 +20,9 @@
     },
     "android": {
       "package": "com.deizzen.stack",
-      "versionCode": 12,
+      "versionCode": 13,
       "adaptiveIcon": {
-        "backgroundColor": "#030918",
+        "backgroundColor": "#120A18",
         "foregroundImage": "./assets/android-icon-foreground.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
@@ -40,7 +40,7 @@
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#030918",
+          "backgroundColor": "#120A18",
           "image": "./assets/splash-icon.png",
           "imageWidth": 180
         }
