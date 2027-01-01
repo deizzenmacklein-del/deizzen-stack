@@ -4,7 +4,7 @@
 
 - Deizzen Stack: Android app (React Native + Expo, repo `deizzenmacklein-del/deizzen-stack-android`, branch `preview`) for managing VPN accounts (SSH, Trojan, VLESS, VMess) via a Python backend (`deizzenmacklein-del/deizzen-stack`, branch `main`), API at `panel.deizzen.net/api`.
 - Audience: existing users plus new users via a public download page (still missing, GitHub Pages 404). Test device: TECNO Camon 19 (Android 13, arm64). Deadline: Sat 2 Jan 2027.
-- Existing: signup/login, App ID import, OTA updates, releases through 1.0.4 (build 23) and 1.1.0 (build 13).
+- Existing: signup/login, App ID import, OTA updates, releases through 1.0.4 (build 23) and 1.1.0.
 
 ## Brand personality & voice
 
@@ -26,16 +26,18 @@
 - Same package name + signing key (verified against pinned cert in CI); raise version/build; one consolidated arm64 APK first, then OTA; old APKs get "Update available" button to a public download page (no GitHub login).
 - Auth solid (PBKDF2, hashed tokens); account CRUD, admin surface, DMs exist.
 - Pulse complete end-to-end: photo uploads (image types only, 5 MB cap, dangerous files blocked, storage off web root at `/var/lib/deizzen-stack/media`), photo posts, delete-own-post, report, admin queue, `/app/pulse` feed that never exposes one user's data to another. Full-screen PulseScreen with composer, likes, comments, delete w/ confirm, report w/ reason, infinite scroll.
-- **VPS deploy COMPLETE (1 Jan 2027):** stage2 script applied, code at `c69d568`, `ssh_http.py` untouched, services restarted, health checks OK; rollback at `/var/backups/deizzen-stage2/20270101-211227/rollback.sh`; all 29 tests pass; media dir exists (root:root, 750). ResourceWarnings from `sysinfo.py` are harmless.
-- **"No internet" login error diagnosis:** user got `100` (health check) in Chrome — phone→server connectivity is fine; server deploy was the likely cause and is now fixed. Current troubleshooting step: force-stop app and retry login; if it persists, test signup (different route) and check Servers-tab status; note whether failure is instant (request not leaving phone) vs slow (timeout). Fallback plan: improve the app's generic "No internet" error to surface the real cause (timeout/blocked/crashed request) in a small new build.
+- VPS deploy COMPLETE (1 Jan 2027): stage2 applied, code `c69d568`, `ssh_http.py` untouched, services healthy; rollback at `/var/backups/deizzen-stage2/20270101-211227/rollback.sh`; all 29 tests pass. ResourceWarnings from `sysinfo.py` are harmless.
+- **"No internet" login error: RESOLVED — not an app bug.** User's VPN is hosted on the same VPS as the panel; with the VPN on, the request loops back to the server's own public address and dies, so the app correctly reported no connection. Login/signup confirmed working on fresh mobile data (user-verified). Guidance: manage accounts with VPN off, enable VPN afterwards.
+- Error-message improvement (app shows real cause instead of bare "No internet") is finished, verified, and ready in the handoff folder for the user to push — valuable even though not needed for diagnosis.
+- Optional future decision: make the app work while the Deizzen VPN is on (server-side tweak handing clients an internal panel address) — sits near protected tunnelling, needs careful additive planning. Default posture: VPN-off management.
 - Remaining gaps: chat lacks photos/files/replies/typing/view-once/report/block/mute/ban; no public download page; no per-device trial enforcement (server decision needed).
 - Trial: one 2-day trial per phone/Telegram user; no access requests. Community must never show one user's account details to another; uploads need type/size limits, off-web-root storage, auto-delete, disk protection.
-- Handoff model works: user pastes prepared prompts into an external assistant with file access and GitHub write access; pushes and CI (Build APK, signing-key verify, auto-release) succeeded previously.
-- Workspace blockers remaining: no GitHub push access, no Android/Java toolchain here — device checklist still Untested until user-side testing completes.
+- Handoff model: user pastes prepared prompts into an external assistant with file/GitHub write access; pushes and CI (Build APK, signing-key verify, auto-release) succeeded previously.
+- Workspace blockers remaining: no GitHub push access, no Android/Java toolchain here — device checklist pending user-side testing.
 
 ## Open questions & assumptions
 
-- Did the release APK install and pass the device checklist on the TECNO Camon 19?
-- Does login work after force-stop now that the server deploy is done? If not: does signup work while login fails, what does the Servers tab show, and is failure instant or slow?
+- Is the device checklist done on the TECNO Camon 19 (Pulse posting, photos, keyboard, update check)? Next step once user says go.
+- Does the user want the optional server tweak so the app works with the Deizzen VPN on?
 - How to enforce per-device trial (server-side device fingerprint decision needed).
 - Public download page hosting still unresolved (GitHub Pages currently 404).
