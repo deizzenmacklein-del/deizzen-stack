@@ -21,22 +21,21 @@
 
 ## Decisions, constraints & rationale
 
-- Server at `/opt/deizzen-stack`; DB at `/var/lib/deizzen-stack/deizzen.db`; config `/etc/deizzen-stack/`; nginx → 127.0.0.1:8443; service `deizzen-app-api`. User has root SSH on the VPS (`vps-lbof`), so that workspace blocker is resolved.
+- Server at `/opt/deizzen-stack`; DB at `/var/lib/deizzen-stack/deizzen.db`; config `/etc/deizzen-stack/`; nginx → 127.0.0.1:8443; service `deizzen-app-api`. User has root SSH on the VPS (`vps-lbof`).
 - Hard constraints: never modify `ssh_http.py`, ports 80/443, tunnelling, `deizzen-hostintel`, `deizzen-ssh-http`, neverbandits site. Only additive DB changes with backup + rollback.
 - Same package name + signing key (verified against pinned cert in CI); raise version/build; one consolidated arm64 APK first, then OTA; old APKs get "Update available" button to a public download page (no GitHub login).
-- Auth solid (PBKDF2, hashed tokens); account CRUD, admin surface, DMs exist; update script has `--check`/backup/rollback and avoids protected components.
-- Pulse built end-to-end: server photo uploads (image types only, 5 MB cap, dangerous files blocked, storage off web root at `/var/lib/deizzen-stack/media`), photo posts, delete-own-post, report, admin queue, `/app/pulse` feed that never exposes one user's data to another; oversized uploads drain request body before erroring. App: full-screen PulseScreen with composer, likes, comments, delete w/ confirm, report w/ reason, infinite scroll. App type-checks clean; production bundle ~3 MB. Only `app_features.py` + one test file changed on the server.
-- Handoff executed: user pasted a prepared prompt into an external assistant ("Free Buff") with file access and GitHub write access; both pushes done; GitHub Actions Build APK ran green — APK built, signing key verified, Release published automatically.
-- VPS deploy status (first attempt failed): `vps-update-stage2.sh` not found on server (must be fetched, e.g. curl from raw.githubusercontent to `/tmp`); test run showed old code still deployed (`test_app_pulse` import error, 24 tests ran, 1 error); `deizzen-app-api` running since 30 Dec — restart required for new code. ResourceWarnings from `sysinfo.py` during tests are harmless. Corrected runbook given: fetch script → `--check` (verify `ssh_http.py` untouched) → apply → rerun tests expecting `Ran 29 tests ... OK` → confirm `/var/lib/deizzen-stack/media` exists.
-- Phone symptom under investigation: "No internet" on login; expected to resolve after deploy/restart; fallback checks are `/api/health` in Chrome, VPN off, automatic date/time.
+- Auth solid (PBKDF2, hashed tokens); account CRUD, admin surface, DMs exist.
+- Pulse built end-to-end: server photo uploads (image types only, 5 MB cap, dangerous files blocked, storage off web root at `/var/lib/deizzen-stack/media`), photo posts, delete-own-post, report, admin queue, `/app/pulse` feed that never exposes one user's data to another. App: full-screen PulseScreen with composer, likes, comments, delete w/ confirm, report w/ reason, infinite scroll. Only `app_features.py` + one test file changed on the server.
+- **VPS deploy COMPLETE (1 Jan 2027):** stage2 script fetched from raw GitHub to `/tmp`, `--check` verified, applied — code at `c69d568`, `ssh_http.py` untouched, services (`deizzen-app-api`, `deizzen-stack-bot`) restarted, both health checks OK. Backup/rollback at `/var/backups/deizzen-stage2/20270101-211227/rollback.sh`. All 29 tests pass on the live server; `/var/lib/deizzen-stack/media` exists (root:root, 750). ResourceWarnings from `sysinfo.py` are harmless.
+- Server deploy was likely cause of phone "No internet" on login; now resolved server-side — awaiting user retest. If it persists, phone-side checks: `/api/health` in Chrome, VPN off, automatic date/time, force-stop app.
 - Remaining gaps: chat lacks photos/files/replies/typing/view-once/report/block/mute/ban; no public download page; no per-device trial enforcement (server decision needed).
 - Trial: one 2-day trial per phone/Telegram user; no access requests. Community must never show one user's account details to another; uploads need type/size limits, off-web-root storage, auto-delete, disk protection.
+- Handoff model works: user pastes prepared prompts into an external assistant with file access and GitHub write access; pushes and CI (Build APK, signing-key verify, auto-release) succeeded previously.
 - Workspace blockers remaining: no GitHub push access, no Android/Java toolchain here — device checklist still Untested until user-side testing completes.
 
 ## Open questions & assumptions
 
 - Did the release APK install and pass the device checklist on the TECNO Camon 19?
-- Will the corrected VPS update flow succeed (fetch script, `--check`, apply, `deizzen-app-api` restart) and confirm 29 tests pass plus `/var/lib/deizzen-stack/media` exists before the APK is promoted to other users?
-- Will the "No internet" login error clear after the deploy/restart, or is a device-side issue (VPN, clock) also involved?
+- Does the "No internet" login error clear now that the server deploy is complete? If not, which phone-side check (health URL in Chrome, VPN, clock) fails?
 - How to enforce per-device trial (server-side device fingerprint decision needed).
 - Public download page hosting still unresolved (GitHub Pages currently 404).
