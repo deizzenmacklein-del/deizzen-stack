@@ -370,7 +370,7 @@ export function ProfileScreen({
         <Row label="Native runtime" value={RUNTIME_VERSION} />
         <Row label="Channel" value={CHANNEL} />
         <Pressable onPress={onCheck} disabled={busy} accessibilityRole="button" accessibilityLabel="Check for updates">
-          <LinearGradient colors={busy ? ['#5E2A3C', '#3C1626'] : [theme.magenta, theme.primary, '#B22D4A']} start={{ x: 0.1, y: 0 }} end={{ x: 0.9, y: 1 }} style={styles.updateBtn}>
+          <LinearGradient colors={busy ? ['#5A2A1E', '#3C1A12'] : [theme.primary, theme.electric]} start={{ x: 0.1, y: 0 }} end={{ x: 0.9, y: 1 }} style={styles.updateBtn}>
             <MaterialCommunityIcons name="cloud-refresh" size={20} color={theme.white} />
             <Text style={styles.updateBtnText}>
               {status.state === 'checking' ? 'Checking for updates…' : status.state === 'downloading' ? 'Downloading update…' : 'Check for updates'}
@@ -407,18 +407,18 @@ function makeStyles(theme: ReturnType<typeof useTheme>) {
   botText: { fontFamily: F.r, fontSize: 13, lineHeight: 19, color: theme.textDim, marginBottom: 6 },
   hint: { fontFamily: F.r, fontSize: 12.5, lineHeight: 18, color: theme.textMute, marginTop: 4, marginBottom: 8 },
   label: { fontFamily: F.m, fontSize: 12.5, color: theme.textDim, marginBottom: 5, marginTop: 6 },
-  planRow: { borderWidth: 1, borderColor: 'rgba(232,85,109,0.3)', borderRadius: 12, padding: 10, marginBottom: 7, backgroundColor: theme.isDark ? 'rgba(36,22,49,0.5)' : 'rgba(255,255,255,0.6)' },
-  planOn: { borderColor: theme.coral, backgroundColor: theme.isDark ? 'rgba(232,85,109,0.18)' : 'rgba(214,61,87,0.12)' },
+  planRow: { borderWidth: 1, borderColor: 'rgba(255,118,95,0.3)', borderRadius: 12, padding: 10, marginBottom: 7, backgroundColor: theme.isDark ? 'rgba(25,23,31,0.5)' : 'rgba(255,255,255,0.6)' },
+  planOn: { borderColor: theme.coral, backgroundColor: theme.isDark ? 'rgba(255,118,95,0.18)' : 'rgba(255,118,95,0.12)' },
   planLabel: { fontFamily: F.s, fontSize: 14, color: theme.white },
   planMeta: { fontFamily: F.r, fontSize: 12, color: theme.textDim, marginTop: 2 },
-  orderBox: { marginTop: 12, padding: 10, borderRadius: 12, borderWidth: 1, borderColor: 'rgba(232,85,109,0.35)', backgroundColor: theme.isDark ? 'rgba(27,16,34,0.6)' : 'rgba(255,255,255,0.6)' },
+  orderBox: { marginTop: 12, padding: 10, borderRadius: 12, borderWidth: 1, borderColor: 'rgba(255,118,95,0.35)', backgroundColor: theme.isDark ? 'rgba(17,16,22,0.6)' : 'rgba(255,255,255,0.6)' },
   orderTitle: { fontFamily: F.s, fontSize: 13.5, color: theme.white, marginBottom: 4 },
   orderStatus: { fontFamily: F.m, fontSize: 12.5, color: theme.cyan, marginBottom: 6 },
-  mono: { fontFamily: F.r, fontSize: 12, lineHeight: 17, color: theme.white, backgroundColor: theme.isDark ? 'rgba(18,10,24,0.7)' : 'rgba(243,231,239,0.7)', padding: 8, borderRadius: 8, marginBottom: 6 },
-  updateBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', height: 46, borderRadius: 14, marginTop: 12, borderWidth: 1.4, borderColor: 'rgba(255,177,142,0.7)' },
+  mono: { fontFamily: F.r, fontSize: 12, lineHeight: 17, color: theme.white, backgroundColor: theme.isDark ? 'rgba(17,16,22,0.7)' : 'rgba(250,246,242,0.7)', padding: 8, borderRadius: 8, marginBottom: 6 },
+  updateBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', height: 46, borderRadius: 14, marginTop: 12, borderWidth: 1.4, borderColor: 'rgba(255,173,114,0.7)' },
   updateBtnText: { fontFamily: F.s, fontSize: 14, color: theme.white, marginLeft: 8 },
   status: { fontFamily: F.r, fontSize: 13, lineHeight: 19, marginTop: 10 },
-  releaseBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', height: 42, borderRadius: 12, marginTop: 12, borderWidth: 1, borderColor: 'rgba(232,85,109,0.55)', backgroundColor: theme.isDark ? 'rgba(232,85,109,0.14)' : 'rgba(214,61,87,0.1)' },
+  releaseBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', height: 42, borderRadius: 12, marginTop: 12, borderWidth: 1, borderColor: 'rgba(255,118,95,0.55)', backgroundColor: theme.isDark ? 'rgba(255,118,95,0.14)' : 'rgba(255,118,95,0.1)' },
   releaseText: { fontFamily: F.s, fontSize: 13.5, color: theme.cyan, marginLeft: 6 },
   signOutBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', height: 48, borderRadius: 16, marginTop: 2, marginBottom: 12, borderWidth: 1.2, borderColor: 'rgba(255,59,78,0.55)', backgroundColor: 'rgba(255,59,78,0.12)' },
   signOutText: { fontFamily: F.s, fontSize: 14.5, color: theme.red, marginLeft: 8 },

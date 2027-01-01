@@ -336,7 +336,7 @@ function makeStyles(theme: ReturnType<typeof useTheme>) {
   preview: { width: 84, height: 84, borderRadius: 12 },
   removeImg: { position: 'absolute', left: 72, top: -6, width: 24, height: 24, borderRadius: 12, backgroundColor: theme.red, alignItems: 'center', justifyContent: 'center' },
   composerRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 10 },
-  iconBtn: { width: 42, height: 42, borderRadius: 12, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.isDark ? 'rgba(232,85,109,0.12)' : 'rgba(214,61,87,0.08)' },
+  iconBtn: { width: 42, height: 42, borderRadius: 12, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.isDark ? 'rgba(255,118,95,0.12)' : 'rgba(255,118,95,0.08)' },
   btn: { paddingHorizontal: 18, paddingVertical: 9, borderRadius: 12, backgroundColor: theme.primary },
   btnOff: { opacity: 0.5 },
   btnText: { color: theme.white, fontFamily: F.s, fontSize: 13 },

@@ -316,7 +316,7 @@ function makeStyles(theme: ReturnType<typeof useTheme>) {
   return StyleSheet.create({
   sub: { fontFamily: F.r, fontSize: 12.5, lineHeight: 18, color: theme.textDim, marginBottom: 5 },
   label: { fontFamily: F.m, fontSize: 12.5, color: theme.textDim, marginBottom: 5 },
-  mono: { fontFamily: F.r, fontSize: 12, lineHeight: 17, color: theme.white, backgroundColor: theme.isDark ? 'rgba(18,10,24,0.7)' : 'rgba(243,231,239,0.7)', padding: 8, borderRadius: 8, marginBottom: 6 },
+  mono: { fontFamily: F.r, fontSize: 12, lineHeight: 17, color: theme.white, backgroundColor: theme.isDark ? 'rgba(17,16,22,0.7)' : 'rgba(250,246,242,0.7)', padding: 8, borderRadius: 8, marginBottom: 6 },
   barLabel: { fontFamily: F.r, fontSize: 12.5, color: theme.textDim },
   });
 }

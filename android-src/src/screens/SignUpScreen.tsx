@@ -56,8 +56,8 @@ export function SignUpScreen({
 
   return (
     <AuthCard
-      title="Create your account"
-      subtitle="Pick a username and a password. Use them to log in on any phone."
+      title="Make it yours"
+      subtitle="Create one secure account for your stack. You can use it on any phone."
       onBack={onBack}
     >
       <Field ref={userRef} label="Username" value={username} onChangeText={setUsername} placeholder="e.g. deizzen_1" editable={!busy} autoCapitalize="none" autoComplete="username" textContentType="username" returnKeyType="next" onSubmitEditing={() => passRef.current?.focus()} />

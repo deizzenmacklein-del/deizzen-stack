@@ -20,7 +20,7 @@ function clock(ts: string): string {
 }
 
 const THEMES: Record<string, { bg: string; mine: string; theirs: string; border: string }> = {
-  default: { bg: 'transparent', mine: '#E8556D', theirs: 'rgba(36,22,49,0.92)', border: 'rgba(240,57,156,0.3)' },
+  default: { bg: 'transparent', mine: '#FF765F', theirs: 'rgba(25,23,31,0.92)', border: 'rgba(255,118,95,0.3)' },
   midnight: { bg: '#050B18', mine: '#1E3A8A', theirs: '#0F1F3A', border: '#1E3A5F' },
   ocean: { bg: '#041826', mine: '#0F766E', theirs: '#0B2A3A', border: '#155E75' },
   sunset: { bg: '#1A1020', mine: '#BE185D', theirs: '#2A1830', border: '#7C2D5A' },
@@ -313,7 +313,7 @@ export function ChatScreen({ topInset, token, onReadChange, onBack }: { topInset
           </ScrollView>
           <KeyboardAvoidingView behavior={kbBehavior} keyboardVerticalOffset={kbOffset}>
             <View style={[styles.inputRow, { paddingBottom: bottomPad }]}>
-              <TextInput style={styles.input} value={dmText} onChangeText={setDmText} placeholder="Write a message…" placeholderTextColor="#7C90B5" multiline maxLength={4000} editable={!sendingDm} />
+              <TextInput style={styles.input} value={dmText} onChangeText={setDmText} placeholder="Write a message…" placeholderTextColor="#8A8080" multiline maxLength={4000} editable={!sendingDm} />
               <Pressable style={[styles.sendBtn, (!dmText.trim() || sendingDm) && styles.sendOff]} onPress={sendDm} disabled={!dmText.trim() || sendingDm} accessibilityRole="button" accessibilityLabel="Send message">
                 <MaterialCommunityIcons name="send" size={20} color={theme.white} />
               </Pressable>
@@ -336,7 +336,7 @@ export function ChatScreen({ topInset, token, onReadChange, onBack }: { topInset
           </ScrollView>
           <KeyboardAvoidingView behavior={kbBehavior} keyboardVerticalOffset={kbOffset}>
             <View style={[styles.inputRow, { paddingBottom: bottomPad }]}>
-              <TextInput style={styles.input} value={roomText} onChangeText={setRoomText} placeholder="Write to community room…" placeholderTextColor="#7C90B5" multiline maxLength={1000} editable={!sendingRoom} />
+              <TextInput style={styles.input} value={roomText} onChangeText={setRoomText} placeholder="Write to community room…" placeholderTextColor="#8A8080" multiline maxLength={1000} editable={!sendingRoom} />
               <Pressable style={[styles.sendBtn, (!roomText.trim() || sendingRoom) && styles.sendOff]} onPress={sendRoom} disabled={!roomText.trim() || sendingRoom} accessibilityRole="button" accessibilityLabel="Send room message">
                 <MaterialCommunityIcons name="send" size={20} color={theme.white} />
               </Pressable>
@@ -355,36 +355,36 @@ function makeStyles(theme: ReturnType<typeof useTheme>) {
   title: { fontFamily: F.b, fontSize: 20, color: theme.white },
   sub: { fontFamily: F.r, fontSize: 11.5, color: theme.textDim, marginTop: 2, lineHeight: 16 },
   tabs: { flexDirection: 'row', paddingHorizontal: 16, gap: 8, marginBottom: 8 },
-  tab: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 999, backgroundColor: theme.isDark ? 'rgba(36,22,49,0.7)' : 'rgba(243,231,239,0.9)', borderWidth: 1, borderColor: 'rgba(232,85,109,0.22)' },
-  tabOn: { backgroundColor: theme.primary, borderColor: 'rgba(255,177,142,0.7)' },
+  tab: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 999, backgroundColor: theme.isDark ? 'rgba(25,23,31,0.7)' : 'rgba(250,246,242,0.9)', borderWidth: 1, borderColor: 'rgba(255,118,95,0.22)' },
+  tabOn: { backgroundColor: theme.primary, borderColor: 'rgba(255,173,114,0.7)' },
   tabText: { fontFamily: F.m, fontSize: 12.5, color: theme.textDim },
   tabTextOn: { color: theme.white },
   list: { paddingHorizontal: 14, paddingTop: 8, paddingBottom: 16 },
   empty: { fontFamily: F.r, fontSize: 13, color: theme.textDim, textAlign: 'center', marginTop: 40 },
-  search: { minHeight: 44, borderRadius: 14, borderWidth: 1, borderColor: 'rgba(232,85,109,0.35)', backgroundColor: theme.isDark ? 'rgba(27,16,34,0.95)' : 'rgba(255,255,255,0.95)', color: theme.white, fontFamily: F.r, fontSize: 14, paddingHorizontal: 14, marginBottom: 10 },
-  personRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: 'rgba(232,85,109,0.14)' },
+  search: { minHeight: 44, borderRadius: 14, borderWidth: 1, borderColor: 'rgba(255,118,95,0.35)', backgroundColor: theme.isDark ? 'rgba(17,16,22,0.95)' : 'rgba(255,255,255,0.95)', color: theme.white, fontFamily: F.r, fontSize: 14, paddingHorizontal: 14, marginBottom: 10 },
+  personRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: 'rgba(255,118,95,0.14)' },
   avatar: { width: 42, height: 42, borderRadius: 21, backgroundColor: theme.bgElevated, alignItems: 'center', justifyContent: 'center', marginRight: 12, borderWidth: 2, borderColor: 'transparent' },
   avatarOnline: { borderColor: '#2BE38A' },
   avatarText: { fontFamily: F.b, fontSize: 16, color: theme.white },
   personName: { fontFamily: F.s, fontSize: 14, color: theme.white },
   personMeta: { fontFamily: F.r, fontSize: 12, color: theme.textDim, marginTop: 2 },
-  unreadPill: { minWidth: 20, height: 20, borderRadius: 10, backgroundColor: theme.magenta, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 5 },
+  unreadPill: { minWidth: 20, height: 20, borderRadius: 10, backgroundColor: theme.primary, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 5 },
   unreadText: { fontFamily: F.b, fontSize: 10, color: theme.white },
   timeSmall: { fontFamily: F.r, fontSize: 10, color: theme.textMute },
-  bubble: { maxWidth: '84%', borderRadius: 16, paddingHorizontal: 12, paddingVertical: 8, marginBottom: 8, borderWidth: 1, borderColor: 'rgba(240,57,156,0.3)', backgroundColor: theme.isDark ? 'rgba(36,22,49,0.92)' : 'rgba(243,231,239,0.95)' },
-  mine: { alignSelf: 'flex-end', backgroundColor: theme.primary, borderColor: 'rgba(255,177,142,0.5)', borderBottomRightRadius: 5 },
+  bubble: { maxWidth: '84%', borderRadius: 16, paddingHorizontal: 12, paddingVertical: 8, marginBottom: 8, borderWidth: 1, borderColor: 'rgba(255,118,95,0.3)', backgroundColor: theme.isDark ? 'rgba(25,23,31,0.92)' : 'rgba(250,246,242,0.95)' },
+  mine: { alignSelf: 'flex-end', backgroundColor: theme.primary, borderColor: 'rgba(255,173,114,0.5)', borderBottomRightRadius: 5 },
   theirs: { alignSelf: 'flex-start', borderBottomLeftRadius: 5 },
-  deletedBubble: { backgroundColor: 'rgba(36,22,49,0.55)', borderStyle: 'dashed' },
+  deletedBubble: { backgroundColor: 'rgba(25,23,31,0.55)', borderStyle: 'dashed' },
   name: { fontFamily: F.s, fontSize: 11.5, color: theme.coral, marginBottom: 3 },
   msg: { fontFamily: F.r, fontSize: 14, color: theme.white, lineHeight: 20 },
   deletedMsg: { fontStyle: 'italic', color: theme.textDim },
-  time: { fontFamily: F.r, fontSize: 10, color: 'rgba(226,238,255,0.65)', marginTop: 4, textAlign: 'right' },
+  time: { fontFamily: F.r, fontSize: 10, color: 'rgba(251,247,243,0.6)', marginTop: 4, textAlign: 'right' },
   inputRow: { flexDirection: 'row', alignItems: 'flex-end', paddingHorizontal: 12, paddingTop: 8 },
-  input: { flex: 1, minHeight: 46, maxHeight: 110, borderRadius: 16, borderWidth: 1, borderColor: 'rgba(232,85,109,0.4)', backgroundColor: theme.isDark ? 'rgba(27,16,34,0.95)' : 'rgba(255,255,255,0.95)', color: theme.white, fontFamily: F.r, fontSize: 14, paddingHorizontal: 14, paddingTop: 11, paddingBottom: 11 },
-  sendBtn: { width: 46, height: 46, borderRadius: 23, marginLeft: 8, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.primary, borderWidth: 1.4, borderColor: 'rgba(255,177,142,0.65)' },
+  input: { flex: 1, minHeight: 46, maxHeight: 110, borderRadius: 16, borderWidth: 1, borderColor: 'rgba(255,118,95,0.4)', backgroundColor: theme.isDark ? 'rgba(17,16,22,0.95)' : 'rgba(255,255,255,0.95)', color: theme.white, fontFamily: F.r, fontSize: 14, paddingHorizontal: 14, paddingTop: 11, paddingBottom: 11 },
+  sendBtn: { width: 46, height: 46, borderRadius: 23, marginLeft: 8, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.primary, borderWidth: 1.4, borderColor: 'rgba(255,173,114,0.65)' },
   sendOff: { opacity: 0.45 },
   themeRow: { flexDirection: 'row', paddingHorizontal: 14, gap: 8, marginBottom: 6, flexWrap: 'wrap' },
-  themeChip: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 999, backgroundColor: theme.isDark ? 'rgba(36,22,49,0.7)' : 'rgba(243,231,239,0.9)', borderWidth: 1, borderColor: 'rgba(232,85,109,0.22)' },
+  themeChip: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 999, backgroundColor: theme.isDark ? 'rgba(25,23,31,0.7)' : 'rgba(250,246,242,0.9)', borderWidth: 1, borderColor: 'rgba(255,118,95,0.22)' },
   themeChipOn: { borderColor: theme.coral, backgroundColor: theme.bgElevated },
   themeChipText: { fontFamily: F.m, fontSize: 11, color: theme.white },
   });

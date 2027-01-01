@@ -39,7 +39,7 @@ function FocusGlow({ active, radius, children }: { active: boolean; radius: numb
           <LinearGradient colors={GLOW as any} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={glowStyles.gradient} />
         </Animated.View>
       ) : null}
-      <View style={[glowStyles.inner, { borderRadius: radius - 2, borderColor: active ? 'transparent' : 'rgba(232,85,109,0.4)', backgroundColor: active ? 'rgba(30,12,38,0.9)' : 'rgba(22,10,30,0.82)' }]}>
+      <View style={[glowStyles.inner, { borderRadius: radius - 2, borderColor: active ? 'transparent' : 'rgba(255,118,95,0.26)', backgroundColor: active ? 'rgba(25,21,27,0.96)' : 'rgba(17,16,22,0.92)'},{ }]}>
         {children}
       </View>
     </View>
@@ -48,10 +48,10 @@ function FocusGlow({ active, radius, children }: { active: boolean; radius: numb
 
 const glowStyles = StyleSheet.create({
   wrap: { padding: 2, overflow: 'hidden' },
-  wrapActive: { shadowColor: '#F0399C', shadowOpacity: 0.5, shadowRadius: 10, shadowOffset: { width: 0, height: 0 }, elevation: 8 },
+  wrapActive: { shadowColor: '#FF765F', shadowOpacity: 0.4, shadowRadius: 14, shadowOffset: { width: 0, height: 0 }, elevation: 8 },
   spin: { position: 'absolute', top: -60, left: -60, right: -60, bottom: -60 },
   gradient: { flex: 1 },
-  inner: { borderWidth: 1.4, overflow: 'hidden' },
+  inner: { borderWidth: 1, overflow: 'hidden' },
 });
 
 export type FieldProps = {
@@ -111,7 +111,7 @@ export const Field = forwardRef<React.ComponentRef<typeof TextInput>, FieldProps
             autoComplete={autoComplete}
             textContentType={textContentType}
             editable={editable}
-            selectionColor="#F0399C"
+            selectionColor="#FF765F"
             style={[styles.input, isPassword && styles.inputWithEye]}
             accessibilityLabel={label}
             returnKeyType={returnKeyType}
@@ -166,7 +166,7 @@ export function PrimaryButton({
       style={({ pressed }) => [styles.primaryPress, off && styles.off, pressed && !off && styles.pressed]}
     >
       <LinearGradient
-        colors={[theme.magenta, theme.primary, '#8B2FB8']}
+        colors={[theme.primary, theme.electric, theme.cyan]}
         start={{ x: 0.1, y: 0 }}
         end={{ x: 0.9, y: 1 }}
         style={styles.primary}
@@ -235,45 +235,45 @@ export function ErrorText({ message }: { message: string | null }) {
 
 function makeStyles(theme: ReturnType<typeof useTheme>) {
   return StyleSheet.create({
-  field: { alignSelf: 'stretch', marginTop: 14 },
-  label: { fontFamily: F.m, fontSize: 12.5, color: theme.textDim, marginBottom: 6 },
-  inputRow: { flexDirection: 'row', alignItems: 'center', minHeight: 46 },
+  field: { alignSelf: 'stretch', marginTop: 18 },
+  label: { fontFamily: F.m, fontSize: 13, color: theme.textDim, marginBottom: 8 },
+  inputRow: { flexDirection: 'row', alignItems: 'center', minHeight: 58 },
   input: {
     flex: 1,
-    minHeight: 46,
+    minHeight: 58,
     paddingHorizontal: 14,
     fontFamily: F.r,
     fontSize: 14.5,
     color: theme.white,
-    paddingVertical: Platform.OS === 'ios' ? 12 : 8,
+    paddingVertical: Platform.OS === 'ios' ? 16 : 12,
   },
   inputWithEye: { paddingRight: 8 },
-  eye: { width: 42, height: 46, alignItems: 'center', justifyContent: 'center' },
-  primaryPress: { alignSelf: 'stretch', marginTop: 18, borderRadius: 14 },
+  eye: { width: 50, height: 58, alignItems: 'center', justifyContent: 'center' },
+  primaryPress: { alignSelf: 'stretch', marginTop: 26, borderRadius: 18 },
   primary: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    height: 48,
+    height: 58,
     borderRadius: 14,
     borderWidth: 1.4,
-    borderColor: 'rgba(255,214,224,0.85)',
+    borderColor: 'rgba(255,224,184,0.85)',
   },
-  primaryText: { fontFamily: F.s, fontSize: 14.5, color: theme.white },
+  primaryText: { fontFamily: F.s, fontSize: 16, color: '#1A1110' },
   primaryTextBusy: { marginLeft: 8 },
   secondary: {
     alignSelf: 'stretch',
-    height: 46,
+    height: 54,
     borderRadius: 14,
     marginTop: 10,
     alignItems: 'center',
     justifyContent: 'center',
     borderWidth: 1.2,
-    borderColor: 'rgba(232,85,109,0.45)',
-    backgroundColor: 'rgba(240,57,156,0.12)',
+    borderColor: 'rgba(255,118,95,0.28)',
+    backgroundColor: 'rgba(255,118,95,0.06)',
   },
-  secondaryText: { fontFamily: F.s, fontSize: 14, color: theme.white },
-  link: { fontFamily: F.m, fontSize: 13.5, color: theme.electric, textAlign: 'center', marginTop: 16 },
+  secondaryText: { fontFamily: F.s, fontSize: 15, color: theme.white },
+  link: { fontFamily: F.m, fontSize: 14, color: theme.electric, textAlign: 'center', marginTop: 16 },
   error: { fontFamily: F.r, fontSize: 13, lineHeight: 19, color: '#FFB454', marginTop: 12, alignSelf: 'stretch' },
   off: { opacity: 0.45 },
   pressed: { transform: [{ scale: 0.985 }], opacity: 0.96 },

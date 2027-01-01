@@ -44,7 +44,7 @@ export function LoginScreen({
   }, [busy, username, password, onDone]);
 
   return (
-    <AuthCard title="Log in" subtitle="Use the username and password of your app account. It works on any phone." onBack={onBack}>
+    <AuthCard title="Welcome back" subtitle="Sign in to manage your secure access and stay connected to your stack." onBack={onBack}>
       <Field ref={userRef} label="Username" value={username} onChangeText={setUsername} placeholder="Your username" editable={!busy} autoCapitalize="none" autoComplete="username" textContentType="username" returnKeyType="next" onSubmitEditing={() => passRef.current?.focus()} />
       <Field ref={passRef} label="Password" value={password} onChangeText={setPassword} placeholder="Your password" secure editable={!busy} autoComplete="password" textContentType="password" returnKeyType="done" onSubmitEditing={submit} />
       <ErrorText message={error} />

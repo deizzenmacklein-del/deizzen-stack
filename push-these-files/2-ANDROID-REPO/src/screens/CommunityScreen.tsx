@@ -102,7 +102,7 @@ export function CommunityScreen({ topInset, token, onOpenChat, onOpenPulse }: { 
         <Text style={styles.sub}>Posts, people, and the members room.</Text>
         {onOpenChat ? (
           <Pressable onPress={onOpenChat} accessibilityRole="button" accessibilityLabel="Open messages" style={({ pressed }) => pressed && { opacity: 0.85 }}>
-            <LinearGradient colors={[theme.magenta, theme.primary]} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={styles.chatBtn}>
+            <LinearGradient colors={[theme.primary, theme.electric]} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={styles.chatBtn}>
               <MaterialCommunityIcons name="message-text" size={17} color="#fff" />
               <Text style={styles.chatBtnText}>Messages</Text>
             </LinearGradient>
@@ -194,7 +194,7 @@ function makeStyles(theme: ReturnType<typeof useTheme>) {
   chatBtnText: { color: '#fff', fontFamily: F.s, fontSize: 12.5 },
   scroll: { flex: 1 },
   content: { padding: SP.lg, paddingBottom: 120 },
-  pulseCard: { borderRadius: 16, padding: SP.md, marginBottom: SP.lg, borderWidth: 1, borderColor: 'rgba(255,177,61,0.35)', backgroundColor: theme.isDark ? 'rgba(255,177,61,0.08)' : 'rgba(255,177,61,0.12)' },
+  pulseCard: { borderRadius: 16, padding: SP.md, marginBottom: SP.lg, borderWidth: 1, borderColor: 'rgba(255,118,95,0.35)', backgroundColor: theme.isDark ? 'rgba(255,118,95,0.08)' : 'rgba(255,118,95,0.12)' },
   pulseRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   pulseTitle: { fontFamily: F.s, fontSize: 14, color: theme.white },
   pulseBody: { fontFamily: F.r, fontSize: 12, lineHeight: 17, color: theme.textDim, marginTop: 2 },

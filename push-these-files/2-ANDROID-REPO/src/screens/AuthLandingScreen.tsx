@@ -31,15 +31,16 @@ export function AuthLandingScreen({
     >
       <GlowCard radius={26} style={styles.card} contentStyle={styles.cardContent}>
         <CloudStackLogo width={96} height={64} />
-        <Text style={styles.title}>Deizzen Stack</Text>
+        <Text style={styles.kicker}>DEIZZEN NETWORK</Text>
+        <Text style={styles.title}>Your stack, in control.</Text>
         <Text style={styles.sub}>
-          Fast, simple VPN accounts. Create an account on this phone, or log in with your username and password.
+          A calmer way to manage secure access, servers and community — all from one place.
         </Text>
         <View style={styles.buttons}>
           <PrimaryButton label="Sign up" onPress={onSignUp} accessibilityLabel="Sign up" />
           <SecondaryButton label="Log in" onPress={onLogIn} accessibilityLabel="Log in" />
         </View>
-        <Text style={styles.hint}>Log in on any phone with the same username and password.</Text>
+        <Text style={styles.hint}>Your account follows you across devices.</Text>
         <TextLink
           label="Already use our Telegram bot? Log in, then connect it in Profile."
           onPress={onLogIn}
@@ -84,28 +85,29 @@ export function AuthLandingScreen({
 function makeStyles(theme: ReturnType<typeof useTheme>) {
   return StyleSheet.create({
   scroll: { flex: 1 },
-  screen: { flexGrow: 1, justifyContent: 'center', paddingHorizontal: 16, paddingVertical: 12 },
+  screen: { flexGrow: 1, justifyContent: 'center', paddingHorizontal: 20, paddingVertical: 24 },
   card: { width: '100%' },
-  cardContent: { alignItems: 'center', padding: 24 },
-  title: { fontFamily: F.s, fontSize: 23, color: theme.white, marginTop: 10 },
-  sub: { fontFamily: F.r, fontSize: 13.5, lineHeight: 20, color: theme.textDim, textAlign: 'center', marginTop: 8 },
-  buttons: { alignSelf: 'stretch', marginTop: 6 },
-  hint: { fontFamily: F.r, fontSize: 12.5, color: theme.textMute, textAlign: 'center', marginTop: 14 },
-  versionBox: { alignItems: 'center', marginTop: 16 },
+  cardContent: { alignItems: 'flex-start', paddingHorizontal: 28, paddingTop: 34, paddingBottom: 28 },
+  kicker: { fontFamily: F.s, fontSize: 11, letterSpacing: 2.2, color: theme.primary, marginTop: 16 },
+  title: { fontFamily: F.b, fontSize: 34, lineHeight: 40, letterSpacing: -0.9, color: theme.white, marginTop: 8 },
+  sub: { fontFamily: F.r, fontSize: 15, lineHeight: 23, color: theme.textDim, marginTop: 12 },
+  buttons: { alignSelf: 'stretch', marginTop: 22 },
+  hint: { fontFamily: F.r, fontSize: 13, color: theme.textMute, textAlign: 'left', marginTop: 18 },
+  versionBox: { alignItems: 'flex-start', marginTop: 22 },
   version: { fontFamily: F.r, fontSize: 11.5, color: theme.textMute },
   updateBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     alignSelf: 'stretch',
-    height: 40,
-    borderRadius: 12,
-    marginTop: 12,
+    height: 46,
+    borderRadius: 16,
+    marginTop: 16,
     borderWidth: 1,
-    borderColor: 'rgba(80,170,255,0.6)',
-    backgroundColor: 'rgba(31,107,255,0.18)',
+    borderColor: 'rgba(255,118,95,0.26)',
+    backgroundColor: 'rgba(255,118,95,0.06)',
   },
-  updateText: { fontFamily: F.m, fontSize: 13, color: theme.cyan, marginLeft: 6 },
+  updateText: { fontFamily: F.m, fontSize: 13, color: theme.textDim, marginLeft: 8 },
   status: { fontFamily: F.r, fontSize: 12, lineHeight: 17, textAlign: 'center', marginTop: 10 },
   off: { opacity: 0.65 },
   });

@@ -1,14 +1,11 @@
 import { useColorScheme } from 'react-native';
 
-// DEIZZEN "Ember" design tokens. Dark is the signature experience: deep
-// plum-black lit by coral, magenta, violet, amber and lime. Light is a
-// complete intentional design, not an afterthought.
-export const SP = { xs: 4, sm: 8, md: 12, lg: 16, xl: 24, xxl: 32 };
-export const R = { xs: 6, sm: 10, md: 14, lg: 18, xl: 24, pill: 999 };
+export const SP = { xs: 4, sm: 8, md: 16, lg: 24, xl: 32, xxl: 48 };
+export const R = { xs: 8, sm: 12, md: 16, lg: 20, xl: 28, pill: 999 };
 export const SH = {
-  sm: { shadowColor: '#000', shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.18, shadowRadius: 6, elevation: 3 },
-  md: { shadowColor: '#000', shadowOffset: { width: 0, height: 6 }, shadowOpacity: 0.28, shadowRadius: 14, elevation: 6 },
-  lg: { shadowColor: '#000', shadowOffset: { width: 0, height: 12 }, shadowOpacity: 0.36, shadowRadius: 24, elevation: 10 },
+  sm: { shadowColor: '#000', shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.16, shadowRadius: 8, elevation: 3 },
+  md: { shadowColor: '#000', shadowOffset: { width: 0, height: 8 }, shadowOpacity: 0.24, shadowRadius: 18, elevation: 6 },
+  lg: { shadowColor: '#000', shadowOffset: { width: 0, height: 16 }, shadowOpacity: 0.32, shadowRadius: 30, elevation: 10 },
 };
 
 export const F = {
@@ -18,8 +15,7 @@ export const F = {
   b: 'Poppins_700Bold',
 };
 
-// The five signature light hues, used for focus borders, the orb, and accents.
-export const AURORA = ['#FF6B5E', '#F0399C', '#8B5CF6', '#FFB13D', '#9BE83A'] as const;
+export const AURORA = ['#FF765F', '#FFAD72', '#FFE0B8'] as const;
 
 export type Palette = {
   bgDeep: string; bgSurface: string; bgElevated: string;
@@ -33,56 +29,55 @@ export type Palette = {
 };
 
 export const PaletteDark: Palette = {
-  bgDeep: '#120A18',
-  bgSurface: '#1B1022',
-  bgElevated: '#241631',
-  primary: '#E8556D',
-  electric: '#F0399C',
-  cyan: '#FF6B5E',
-  white: '#FDF6F9',
-  text: '#EEDCE8',
-  textDim: '#B99DB0',
-  textMute: '#8A6E86',
-  green: '#9BE83A',
-  gold: '#FFB13D',
-  red: '#FF4D5E',
-  blue: '#8B5CF6',
-  coral: '#FF6B5E',
-  magenta: '#F0399C',
-  violet: '#8B5CF6',
-  amber: '#FFB13D',
-  lime: '#9BE83A',
-  cardFill: ['#241631', '#1B1022', '#120A18'] as const,
-  cardBorder: ['#E8556D', '#4A2A5E', '#1B1022'] as const,
+  bgDeep: '#09080D',
+  bgSurface: '#111016',
+  bgElevated: '#19171F',
+  primary: '#FF765F',
+  electric: '#FF9070',
+  cyan: '#FFB36F',
+  white: '#FBF7F3',
+  text: '#EAE3DE',
+  textDim: '#AAA19C',
+  textMute: '#756D6C',
+  green: '#78D7A1',
+  gold: '#FFB36F',
+  red: '#FF6F68',
+  blue: '#9EAAA9',
+  coral: '#FF765F',
+  magenta: '#FF9070',
+  violet: '#C5A89B',
+  amber: '#FFB36F',
+  lime: '#B6C58B',
+  cardFill: ['#1C1921', '#15131A', '#111016'] as const,
+  cardBorder: ['#393239', '#28242C', '#1B181F'] as const,
   isDark: true,
 };
 
 export const PaletteLight: Palette = {
-  bgDeep: '#FBF3F6',
+  bgDeep: '#F6F3F0',
   bgSurface: '#FFFFFF',
-  bgElevated: '#F3E7EF',
-  primary: '#D63D57',
-  electric: '#E0278B',
-  cyan: '#E0453A',
-  white: '#2A0F22',
-  text: '#33142A',
-  textDim: '#6E4A63',
-  textMute: '#9C7B93',
-  green: '#4C9A1F',
-  gold: '#C07A10',
-  red: '#D42B3D',
-  blue: '#6B3FE0',
-  coral: '#E0453A',
-  magenta: '#D4227F',
-  violet: '#6B3FE0',
-  amber: '#C07A10',
-  lime: '#5C9A10',
-  cardFill: ['#FFFFFF', '#FBF3F6', '#F3E7EF'] as const,
-  cardBorder: ['#E8556D', '#EBCBD9', '#F3E7EF'] as const,
+  bgElevated: '#EEE9E4',
+  primary: '#D95848',
+  electric: '#C96550',
+  cyan: '#B9784A',
+  white: '#201B1A',
+  text: '#2C2522',
+  textDim: '#6E6560',
+  textMute: '#9A918B',
+  green: '#2E9761',
+  gold: '#B9784A',
+  red: '#C9413C',
+  blue: '#697D80',
+  coral: '#D95848',
+  magenta: '#C96550',
+  violet: '#8E756B',
+  amber: '#B9784A',
+  lime: '#66835A',
+  cardFill: ['#FFFFFF', '#FAF8F6', '#F1ECE8'] as const,
+  cardBorder: ['#E3DCD6', '#EEE8E2', '#F5F1EE'] as const,
   isDark: false,
 };
 
-// Backward-compatible default (dark) — existing screens keep using C.
 export const C = {
   bgDeep: PaletteDark.bgDeep,
   bgSurface: PaletteDark.bgSurface,
@@ -101,8 +96,7 @@ export const C = {
 };
 
 export function useTheme(): Palette {
-  const scheme = useColorScheme();
-  return scheme === 'light' ? PaletteLight : PaletteDark;
+  return useColorScheme() === 'light' ? PaletteLight : PaletteDark;
 }
 
 export function useIsDark(): boolean {

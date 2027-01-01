@@ -20,14 +20,14 @@ function CardEarth() {
           <RadialGradient id="cardEarthFill" cx="410" cy="-160" r="235" gradientUnits="userSpaceOnUse">
             <Stop offset="0" stopColor="#120A18" />
             <Stop offset="0.6" stopColor="#2A1230" />
-            <Stop offset="0.86" stopColor="#7C1D6E" />
-            <Stop offset="0.96" stopColor="#E8556D" />
-            <Stop offset="1" stopColor="#FFB4A6" />
+            <Stop offset="0.86" stopColor="#7C2A18" />
+            <Stop offset="0.96" stopColor="#FF765F" />
+            <Stop offset="1" stopColor="#FFE0B8" />
           </RadialGradient>
         </Defs>
         <Circle cx="410" cy="-160" r="235" fill="url(#cardEarthFill)" opacity={0.82} />
-        <Circle cx="410" cy="-160" r="235" stroke="#F0399C" strokeOpacity={0.28} strokeWidth={14} fill="none" />
-        <Circle cx="410" cy="-160" r="235" stroke="#FFB4A6" strokeOpacity={0.8} strokeWidth={1.6} fill="none" />
+        <Circle cx="410" cy="-160" r="235" stroke="#FF765F" strokeOpacity={0.28} strokeWidth={14} fill="none" />
+        <Circle cx="410" cy="-160" r="235" stroke="#FFE0B8" strokeOpacity={0.8} strokeWidth={1.6} fill="none" />
       </Svg>
     </View>
   );
@@ -77,7 +77,7 @@ export function ProfileCard({ me, photoUri, onPickPhoto, onOpenProfile }: Props)
           </View>
 
           <LinearGradient
-            colors={[theme.violet, theme.magenta]}
+            colors={[theme.primary, theme.electric]}
             start={{ x: 0, y: 0 }}
             end={{ x: 1, y: 1 }}
             style={styles.premium}
@@ -123,8 +123,8 @@ function makeStyles(theme: ReturnType<typeof useTheme>) {
     borderColor: theme.coral,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: 'rgba(232,85,109,0.28)',
-    shadowColor: theme.magenta,
+    backgroundColor: 'rgba(255,118,95,0.28)',
+    shadowColor: theme.primary,
     shadowOpacity: 0.8,
     shadowRadius: 10,
     shadowOffset: { width: 0, height: 0 },
@@ -135,7 +135,7 @@ function makeStyles(theme: ReturnType<typeof useTheme>) {
     height: 78,
     borderRadius: 39,
     borderWidth: 1.5,
-    borderColor: theme.magenta,
+    borderColor: theme.primary,
     alignItems: 'center',
     justifyContent: 'center',
     overflow: 'hidden',

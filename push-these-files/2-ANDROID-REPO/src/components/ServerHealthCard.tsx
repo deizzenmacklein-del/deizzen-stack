@@ -81,21 +81,21 @@ function Chart() {
     <Svg width="100%" height={CHART_H} viewBox={`0 0 ${CHART_W} ${CHART_H}`} preserveAspectRatio="none">
       <Defs>
         <LinearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">
-          <Stop offset="0" stopColor="#F0399C" stopOpacity="0.45" />
-          <Stop offset="1" stopColor="#FF6B5E" stopOpacity="0" />
+          <Stop offset="0" stopColor="#FF765F" stopOpacity="0.45" />
+          <Stop offset="1" stopColor="#FFAD72" stopOpacity="0" />
         </LinearGradient>
       </Defs>
       {[0, 1, 2, 3, 4, 5, 6, 7].map((i) => (
-        <Path key={`v${i}`} d={`M${10 + i * 32} 6 V${CHART_H}`} stroke="#F0399C" strokeOpacity={0.12} strokeWidth={1} />
+        <Path key={`v${i}`} d={`M${10 + i * 32} 6 V${CHART_H}`} stroke="#FF765F" strokeOpacity={0.12} strokeWidth={1} />
       ))}
       {[0, 1, 2, 3].map((i) => (
-        <Path key={`h${i}`} d={`M0 ${14 + i * 28} H${CHART_W}`} stroke="#F0399C" strokeOpacity={0.12} strokeWidth={1} />
+        <Path key={`h${i}`} d={`M0 ${14 + i * 28} H${CHART_W}`} stroke="#FF765F" strokeOpacity={0.12} strokeWidth={1} />
       ))}
       <Path d={area} fill="url(#areaGrad)" />
-      <Path d={line} stroke="#FF6B5E" strokeOpacity={0.3} strokeWidth={7} fill="none" strokeLinejoin="round" strokeLinecap="round" />
-      <Path d={line} stroke="#F0399C" strokeWidth={2.4} fill="none" strokeLinejoin="round" strokeLinecap="round" />
+      <Path d={line} stroke="#FFAD72" strokeOpacity={0.3} strokeWidth={7} fill="none" strokeLinejoin="round" strokeLinecap="round" />
+      <Path d={line} stroke="#FF765F" strokeWidth={2.4} fill="none" strokeLinejoin="round" strokeLinecap="round" />
       {POINTS.map(([x, y], i) => (
-        <Circle key={i} cx={x} cy={y} r={2.6} fill="#FFB4A6" />
+        <Circle key={i} cx={x} cy={y} r={2.6} fill="#FFE0B8" />
       ))}
     </Svg>
   );
@@ -183,6 +183,6 @@ function makeStyles(theme: ReturnType<typeof useTheme>) {
   metricText: { marginLeft: 6, flexShrink: 1 },
   metricLabel: { fontFamily: F.r, fontSize: 11.5, lineHeight: 15, color: theme.textMute },
   metricValue: { fontFamily: F.s, fontSize: 14.5, lineHeight: 20, color: theme.white },
-  divider: { width: 1, height: 32, backgroundColor: 'rgba(232,85,109,0.28)' },
+  divider: { width: 1, height: 32, backgroundColor: 'rgba(255,118,95,0.28)' },
   });
 }

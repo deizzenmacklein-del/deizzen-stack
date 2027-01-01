@@ -443,7 +443,7 @@ function makeStyles(theme: ReturnType<typeof useTheme>) {
   return StyleSheet.create({
   name: { fontFamily: F.s, fontSize: 13.5, color: theme.white },
   sub: { fontFamily: F.r, fontSize: 12, lineHeight: 17, color: theme.textDim, marginTop: 2, marginBottom: 4 },
-  mono: { fontFamily: F.r, fontSize: 12, lineHeight: 17, color: theme.white, backgroundColor: theme.isDark ? 'rgba(18,10,24,0.7)' : 'rgba(243,231,239,0.7)', padding: 8, borderRadius: 8, marginBottom: 4 },
+  mono: { fontFamily: F.r, fontSize: 12, lineHeight: 17, color: theme.white, backgroundColor: theme.isDark ? 'rgba(17,16,22,0.7)' : 'rgba(250,246,242,0.7)', padding: 8, borderRadius: 8, marginBottom: 4 },
   payItem: { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: 'rgba(120,170,255,0.22)', paddingVertical: 10 },
   });
 }

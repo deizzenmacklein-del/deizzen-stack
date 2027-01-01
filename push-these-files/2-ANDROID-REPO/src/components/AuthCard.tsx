@@ -59,13 +59,13 @@ function makeStyles(theme: ReturnType<typeof useTheme>) {
   return StyleSheet.create({
   kav: { flex: 1 },
   scroll: { flex: 1 },
-  wrap: { flexGrow: 1, justifyContent: 'flex-start', paddingHorizontal: 16, paddingTop: 24, paddingBottom: 120 },
+  wrap: { flexGrow: 1, justifyContent: 'center', paddingHorizontal: 20, paddingTop: 32, paddingBottom: 140 },
   card: { width: '100%' },
-  cardContent: { alignItems: 'center', padding: 24 },
-  back: { position: 'absolute', top: 14, left: 14, flexDirection: 'row', alignItems: 'center', zIndex: 2, padding: 4 },
-  backText: { fontFamily: F.m, fontSize: 13, color: theme.textDim, marginLeft: 3 },
-  title: { fontFamily: F.s, fontSize: 21, color: theme.white, textAlign: 'center', marginTop: 4 },
-  sub: { fontFamily: F.r, fontSize: 13.5, lineHeight: 20, color: theme.textDim, textAlign: 'center', marginTop: 8 },
-  body: { alignSelf: 'stretch', marginTop: 6 },
+  cardContent: { alignItems: 'center', paddingHorizontal: 24, paddingTop: 30, paddingBottom: 28 },
+  back: { position: 'absolute', top: 18, left: 18, flexDirection: 'row', alignItems: 'center', zIndex: 2, padding: 6 },
+  backText: { fontFamily: F.m, fontSize: 13, color: theme.textDim, marginLeft: 5 },
+  title: { fontFamily: F.b, fontSize: 30, lineHeight: 36, letterSpacing: -0.7, color: theme.white, textAlign: 'left', alignSelf: 'stretch', marginTop: 18 },
+  sub: { fontFamily: F.r, fontSize: 14, lineHeight: 22, color: theme.textDim, textAlign: 'left', alignSelf: 'stretch', marginTop: 8 },
+  body: { alignSelf: 'stretch', marginTop: 18 }
   });
 }

@@ -10,23 +10,22 @@ type Props = {
   radius?: number;
 };
 
-/** Glass panel with a bright gradient rim and a deep blue gradient fill. */
-export function GlowCard({ children, style, contentStyle, radius = 20 }: Props) {
+export function GlowCard({ children, style, contentStyle, radius = 24 }: Props) {
   const theme = useTheme();
   return (
     <LinearGradient
       colors={theme.cardBorder}
-      locations={[0, 0.55, 1]}
-      start={{ x: 0.1, y: 0 }}
-      end={{ x: 0.9, y: 1 }}
-      style={[{ borderRadius: radius, padding: 1.2 }, style]}
+      locations={[0, 0.5, 1]}
+      start={{ x: 0, y: 0 }}
+      end={{ x: 1, y: 1 }}
+      style={[{ borderRadius: radius, padding: 1 }, style]}
     >
       <LinearGradient
         colors={theme.cardFill}
-        locations={[0, 0.45, 1]}
-        start={{ x: 0.15, y: 0 }}
-        end={{ x: 0.85, y: 1 }}
-        style={[{ borderRadius: radius - 1.2, flexGrow: 1, overflow: 'hidden' }, contentStyle]}
+        locations={[0, 0.48, 1]}
+        start={{ x: 0.12, y: 0 }}
+        end={{ x: 0.88, y: 1 }}
+        style={[{ borderRadius: radius - 1, flexGrow: 1, overflow: 'hidden' }, contentStyle]}
       >
         {children}
       </LinearGradient>
