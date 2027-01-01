@@ -1,0 +1,59 @@
+{
+  "expo": {
+    "name": "Deizzen Stack",
+    "slug": "deizzen-stack-android",
+    "version": "1.1.0",
+    "runtimeVersion": "1.1.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "scheme": "deizzenstack",
+    "userInterfaceStyle": "automatic",
+    "backgroundColor": "#120A18",
+    "updates": {
+      "checkAutomatically": "ON_LOAD",
+      "fallbackToCacheTimeout": 0,
+      "url": "https://u.expo.dev/222e43bc-0f09-4c08-a96f-ce7c176270a4"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.deizzen.stack"
+    },
+    "android": {
+      "package": "com.deizzen.stack",
+      "versionCode": 13,
+      "adaptiveIcon": {
+        "backgroundColor": "#120A18",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "edgeToEdgeEnabled": true,
+      "softwareKeyboardLayoutMode": "resize",
+      "predictiveBackGestureEnabled": false,
+      "blockedPermissions": [
+        "android.permission.SYSTEM_ALERT_WINDOW",
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.WRITE_EXTERNAL_STORAGE"
+      ]
+    },
+    "plugins": [
+      "expo-font",
+      [
+        "expo-splash-screen",
+        {
+          "backgroundColor": "#120A18",
+          "image": "./assets/splash-icon.png",
+          "imageWidth": 180
+        }
+      ],
+      "expo-updates",
+      "./plugins/withAndroidBuild",
+      "expo-notifications"
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "222e43bc-0f09-4c08-a96f-ce7c176270a4"
+      }
+    },
+    "owner": "deizzen"
+  }
+}
