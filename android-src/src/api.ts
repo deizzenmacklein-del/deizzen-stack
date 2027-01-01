@@ -241,8 +241,8 @@ export function fetchCommunityFeed(token: string, before?: number): Promise<{ po
   return apiGet<{ posts: CommunityPost[] }>(`/app/community/feed${q}`, token);
 }
 
-export function createCommunityPost(token: string, text: string): Promise<{ ok: boolean; id: number }> {
-  return apiPost<{ ok: boolean; id: number }>('/app/community/posts', { text }, token);
+export function createCommunityPost(token: string, text: string, opts?: { media_id?: number }): Promise<{ ok: boolean; id: number }> {
+  return apiPost<{ ok: boolean; id: number }>('/app/community/posts', opts?.media_id ? { text, media_id: opts.media_id } : { text }, token);
 }
 
 export function toggleCommunityLike(token: string, postId: number): Promise<{ ok: boolean; liked: boolean; like_count: number }> {
@@ -255,6 +255,40 @@ export function fetchCommunityComments(token: string, postId: number): Promise<{
 
 export function createCommunityComment(token: string, postId: number, text: string): Promise<{ ok: boolean; id: number }> {
   return apiPost<{ ok: boolean; id: number }>(`/app/community/posts/${postId}/comments`, { text }, token);
+}
+
+// Pulse: posts with photos, delete, report, admin moderation.
+export type PulseMedia = { id: number; mime: string; bytes: number };
+
+export type PulsePost = CommunityPost & {
+  mine: boolean;
+  media: PulseMedia | null;
+};
+
+export function fetchPulseFeed(token: string, before?: number): Promise<{ posts: PulsePost[] }> {
+  const q = before ? `?before=${before}` : '';
+  return apiGet<{ posts: PulsePost[] }>(`/app/pulse${q}`, token);
+}
+
+export function deleteCommunityPost(token: string, postId: number): Promise<{ ok: boolean }> {
+  return apiPost<{ ok: boolean }>(`/app/community/posts/${postId}/delete`, {}, token);
+}
+
+export function reportCommunityPost(token: string, postId: number, reason: string): Promise<{ ok: boolean }> {
+  return apiPost<{ ok: boolean }>(`/app/community/posts/${postId}/report`, { reason }, token);
+}
+
+export async function uploadPulseMedia(token: string, uri: string, mime: string, fileName: string): Promise<{ media_id: number }> {
+  const res = await fetch(`${API_BASE}/app/media`, {
+    method: 'POST',
+    headers: { 'Content-Type': mime, 'X-File-Name': fileName, Authorization: `Bearer ${token}` },
+    body: await (await fetch(uri)).blob(),
+  });
+  if (!res.ok) {
+    const obj = await res.json().catch(() => ({}));
+    throw new ApiError(res.status, obj.error ? String(obj.error) : 'server_error', obj.detail ? String(obj.detail) : '');
+  }
+  return res.json();
 }
 
 // People / presence

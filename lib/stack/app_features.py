@@ -12,7 +12,9 @@ be linked to the Telegram ID in ADMIN_ID (same rule as the bot).
 """
 from __future__ import annotations
 
+import base64
 import json
+import os
 import re
 import secrets
 import string
@@ -206,6 +208,22 @@ def ensure_schema(db):
             created_at TEXT NOT NULL,
             PRIMARY KEY (post_id, acct_id)
         );
+        CREATE TABLE IF NOT EXISTS community_media (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner_acct_id INTEGER,
+            mime TEXT NOT NULL,
+            bytes INTEGER NOT NULL,
+            path TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS community_post_reports (
+            post_id INTEGER NOT NULL,
+            reporter_acct_id INTEGER NOT NULL,
+            reason TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open',
+            PRIMARY KEY (post_id, reporter_acct_id)
+        );
         CREATE TABLE IF NOT EXISTS community_comments (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             post_id INTEGER NOT NULL,
@@ -261,6 +279,17 @@ def ensure_schema(db):
         );
         """
     )
+    # Columns added after the tables above were first created (idempotent).
+    for table, col, ddl in (
+        ("community_posts", "media_id", "INTEGER NOT NULL DEFAULT 0"),
+        ("community_comments", "media_id", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        try:
+            tcols = {r[1] for r in db.conn.execute(f"PRAGMA table_info({table})")}
+            if tcols and col not in tcols:
+                db.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+        except Exception:
+            pass
     db.conn.commit()
     try:
         bs.ensure_bot_columns(db)
@@ -822,6 +851,11 @@ def handle_get(handler, path: str, db):
         m_comm_comments = re.match(r"^/api/app/community/posts/(\d+)/comments$", path)
         if m_comm_comments:
             return _get_community_comments(handler, db, who, int(m_comm_comments.group(1)))
+        m_media = re.match(r"^/api/app/media/(\d+)$", path)
+        if m_media:
+            return _get_media(handler, db, who, int(m_media.group(1)))
+        if path == "/api/app/pulse":
+            return _get_pulse(handler, db, who)
         if path == "/api/app/people":
             return _get_people(handler, db, who)
         m_user_profile = re.match(r"^/api/app/users/(\d+)/profile$", path)
@@ -1265,6 +1299,8 @@ def handle_post(handler, path: str, db):
     if who.get("blocked"):
         _err(handler, 403, "account_blocked", "This account is blocked. Contact @deizzen.")
         return
+    if path == "/api/app/media":
+        return _post_media(handler, db, who)  # raw body, not JSON
     body = _body(handler)
     try:
         if path == "/api/app/create":
@@ -1307,6 +1343,12 @@ def handle_post(handler, path: str, db):
         m_comm_comment = re.match(r"^/api/app/community/posts/(\d+)/comments$", path)
         if m_comm_comment:
             return _post_community_comment(handler, db, who, int(m_comm_comment.group(1)), body)
+        m_comm_delete = re.match(r"^/api/app/community/posts/(\d+)/delete$", path)
+        if m_comm_delete:
+            return _post_community_delete(handler, db, who, int(m_comm_delete.group(1)))
+        m_comm_report = re.match(r"^/api/app/community/posts/(\d+)/report$", path)
+        if m_comm_report:
+            return _post_community_report(handler, db, who, int(m_comm_report.group(1)), body)
         if path == "/api/app/conversations":
             return _post_conversation(handler, db, who, body)
         m_conv_send = re.match(r"^/api/app/conversations/(\d+)/messages$", path)
@@ -2006,6 +2048,8 @@ def _admin_get(handler, db, who, path):
         return _admin_activity(handler, db, who)
     if path == "/api/admin/server":
         return _admin_server(handler, db, who)
+    if path == "/api/admin/community/reports":
+        return _admin_reports(handler, db, who)
     return _err(handler, 404, "not_found")
 
 
@@ -2364,6 +2408,23 @@ def _admin_post(handler, db, who, path, body):
         return
     from stack import account_limits as al
     now = _now()
+    if path == "/api/admin/community/reports/decide":
+        rid = _int_field(body, "post_id")
+        action = str(body.get("action") or "").strip().lower()
+        if rid is None:
+            return _err(handler, 400, "invalid_post")
+        if action not in ("delete", "dismiss"):
+            return _err(handler, 400, "invalid_action")
+        row = db.conn.execute("SELECT id FROM community_posts WHERE id=?", (rid,)).fetchone()
+        if not row:
+            return _err(handler, 404, "post_not_found")
+        if action == "delete":
+            db.conn.execute("UPDATE community_posts SET deleted_at=? WHERE id=?", (now, rid))
+        db.conn.execute("UPDATE community_post_reports SET status=? WHERE post_id=?",
+                        ("deleted" if action == "delete" else "dismissed", rid))
+        db.conn.commit()
+        bs.log_activity(db, f"tg:{who.get('tg_id')}", f"admin.report_{action}", str(rid))
+        return _respond(handler, 200, {"ok": True})
     if path == "/api/admin/users/action":
         kind = str(body.get("kind") or "").strip()
         uid = _int_field(body, "id")
@@ -3296,10 +3357,15 @@ def _post_community_post(handler, db, who, body):
         return _err(handler, 400, "empty_post", "Write something first.")
     if len(text) > 2000:
         return _err(handler, 400, "post_too_long", "Post is too long.")
+    media_id = _int_field(body, "media_id", 0) or 0
+    if media_id:
+        mrow = db.conn.execute("SELECT owner_acct_id FROM community_media WHERE id=?", (media_id,)).fetchone()
+        if not mrow or mrow["owner_acct_id"] is None or int(mrow["owner_acct_id"]) != int(acct_id):
+            return _err(handler, 400, "media_not_found", "Upload the photo first.")
     author = _community_author(who)
     cur = db.conn.execute(
-        "INSERT INTO community_posts(author_acct_id, author_tg_id, author_name, text, created_at) VALUES (?,?,?,?,?)",
-        (int(acct_id), who.get("tg_id"), author, text, _now()))
+        "INSERT INTO community_posts(author_acct_id, author_tg_id, author_name, text, created_at, media_id) VALUES (?,?,?,?,?,?)",
+        (int(acct_id), who.get("tg_id"), author, text, _now(), media_id))
     db.conn.commit()
     _respond(handler, 200, {"ok": True, "id": int(cur.lastrowid)})
 
@@ -3361,3 +3427,217 @@ def _post_community_comment(handler, db, who, post_id, body):
         (post_id, int(acct_id), who.get("tg_id"), author, text, _now()))
     db.conn.commit()
     _respond(handler, 200, {"ok": True, "id": int(cur.lastrowid)})
+
+
+# --------------------------------------------------------------------------- pulse media
+MEDIA_MAX_BYTES = 5 * 1024 * 1024
+MEDIA_MIMES = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "application/pdf": ".pdf",
+    "text/plain": ".txt",
+}
+MEDIA_DANGEROUS_EXT = (".exe", ".bat", ".cmd", ".sh", ".com", ".scr", ".apk", ".jar",
+                       ".js", ".vbs", ".ps1", ".msi", ".dll", ".py", ".php")
+
+
+def _media_dir():
+    base = os.environ.get("DEIZZEN_MEDIA_DIR") or "/var/lib/deizzen-stack/media"
+    try:
+        os.makedirs(base, mode=0o750, exist_ok=True)
+    except Exception:
+        base = os.path.join(os.path.dirname(_db_default_dir()), "media")
+        os.makedirs(base, mode=0o750, exist_ok=True)
+    return base
+
+
+def _db_default_dir():
+    return os.path.dirname(_api_db_path())
+
+
+def _api_db_path():
+    try:
+        return _api()._db_path if hasattr(_api(), "_db_path") else _db.DB().path
+    except Exception:
+        return "/var/lib/deizzen-stack/deizzen.db"
+
+
+def _post_media(handler, db, who):
+    """Raw upload: Content-Type is the MIME, body is the bytes. Returns media id."""
+    acct_id = who.get("acct_id")
+    if not acct_id:
+        return _err(handler, 400, "app_account_required", "Log in again.")
+    mime = (handler.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+    if mime not in MEDIA_MIMES:
+        return _err(handler, 400, "media_type", "Only JPG, PNG, WebP, PDF or TXT files are allowed.")
+    try:
+        length = int(handler.headers.get("Content-Length") or 0)
+    except ValueError:
+        length = 0
+    if length <= 0:
+        return _err(handler, 400, "media_empty", "The file is empty.")
+    if length > MEDIA_MAX_BYTES:
+        # Drain the body first so the client does not get a broken pipe mid-upload.
+        try:
+            remaining = length
+            while remaining > 0:
+                chunk = handler.rfile.read(min(65536, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except Exception:
+            pass
+        return _err(handler, 400, "media_too_large", "Files can be at most 5 MB.")
+    name = str(handler.headers.get("X-File-Name") or "").strip()
+    if name:
+        lower = name.lower()
+        if lower.endswith(MEDIA_DANGEROUS_EXT):
+            return _err(handler, 400, "media_type", "This file type is not allowed.")
+        if any(c in lower for c in ("/", "\\", "..", "\x00")):
+            name = name.replace("/", "_").replace("\\", "_").replace("..", "_")
+    data = handler.rfile.read(min(length, MEDIA_MAX_BYTES))
+    if len(data) != length:
+        return _err(handler, 400, "media_read", "Upload was cut off. Try again.")
+    import uuid
+    media_id = 0
+    dirpath = _media_dir()
+    fname = f"{uuid.uuid4().hex}{MEDIA_MIMES[mime]}"
+    fpath = os.path.join(dirpath, fname)
+    with open(fpath, "wb") as f:
+        f.write(data)
+    try:
+        os.chmod(fpath, 0o640)
+    except Exception:
+        pass
+    cur = db.conn.execute(
+        "INSERT INTO community_media(owner_acct_id, mime, bytes, path, created_at) VALUES (?,?,?,?,?)",
+        (int(acct_id), mime, len(data), fpath, _now()))
+    media_id = int(cur.lastrowid)
+    db.conn.commit()
+    _respond(handler, 200, {"ok": True, "media_id": media_id, "mime": mime})
+
+
+def _get_media(handler, db, who, media_id):
+    row = db.conn.execute("SELECT * FROM community_media WHERE id=?", (media_id,)).fetchone()
+    if not row:
+        return _err(handler, 404, "media_not_found")
+    fpath = str(row["path"])
+    if not os.path.isfile(fpath):
+        return _err(handler, 404, "media_not_found")
+    try:
+        with open(fpath, "rb") as f:
+            data = f.read()
+    except Exception:
+        return _err(handler, 500, "media_read")
+    handler.send_response(200)
+    handler.send_header("Content-Type", str(row["mime"]))
+    handler.send_header("Content-Length", str(len(data)))
+    handler.send_header("Cache-Control", "private, max-age=86400")
+    handler.end_headers()
+    handler.wfile.write(data)
+
+
+def _pulse_post_public(db, r, acct_id):
+    pid = int(r["id"])
+    like_count = db.conn.execute(
+        "SELECT COUNT(*) FROM community_post_likes WHERE post_id=?", (pid,)).fetchone()[0]
+    comment_count = db.conn.execute(
+        "SELECT COUNT(*) FROM community_comments WHERE post_id=? AND deleted_at IS NULL", (pid,)).fetchone()[0]
+    liked = False
+    if acct_id:
+        liked = db.conn.execute(
+            "SELECT 1 FROM community_post_likes WHERE post_id=? AND acct_id=?", (pid, int(acct_id))).fetchone() is not None
+    author = r["author_acct_id"]
+    out = {
+        "id": pid,
+        "author_name": r["author_name"],
+        "author_id": author,
+        "text": r["text"],
+        "created_at": r["created_at"],
+        "like_count": int(like_count or 0),
+        "comment_count": int(comment_count or 0),
+        "liked": bool(liked),
+        "mine": bool(acct_id and author and int(author) == int(acct_id)),
+    }
+    media_id = int(r["media_id"] or 0) if r["media_id"] else 0
+    if media_id:
+        mrow = db.conn.execute("SELECT mime, bytes FROM community_media WHERE id=?", (media_id,)).fetchone()
+        if mrow:
+            out["media"] = {"id": media_id, "mime": mrow["mime"], "bytes": int(mrow["bytes"] or 0)}
+    return out
+
+
+def _get_pulse(handler, db, who):
+    """Pulse feed: same data as community feed but with media and ownership."""
+    try:
+        from urllib.parse import parse_qs, urlsplit
+        qs = parse_qs(urlsplit(handler.path).query)
+        before = (qs.get("before") or [None])[0]
+        limit = int((qs.get("limit") or ["30"])[0])
+    except Exception:
+        before = None
+        limit = 30
+    limit = max(1, min(50, limit))
+    acct_id = who.get("acct_id")
+    sql = "SELECT * FROM community_posts WHERE deleted_at IS NULL"
+    params = []
+    if before:
+        try:
+            sql += " AND id < ?"
+            params.append(int(before))
+        except Exception:
+            pass
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(limit)
+    rows = db.conn.execute(sql, params).fetchall()
+    posts = [_pulse_post_public(db, r, acct_id) for r in rows]
+    _respond(handler, 200, {"posts": posts})
+
+
+def _post_community_delete(handler, db, who, post_id):
+    acct_id = who.get("acct_id")
+    if not acct_id:
+        return _err(handler, 400, "app_account_required", "Log in again.")
+    row = db.conn.execute("SELECT * FROM community_posts WHERE id=? AND deleted_at IS NULL", (post_id,)).fetchone()
+    if not row:
+        return _err(handler, 404, "post_not_found", "Post not found.")
+    is_mine = row["author_acct_id"] is not None and int(row["author_acct_id"]) == int(acct_id)
+    if not is_mine and not who.get("admin"):
+        return _err(handler, 403, "not_your_post", "You can only delete your own posts.")
+    db.conn.execute("UPDATE community_posts SET deleted_at=? WHERE id=?", (_now(), post_id))
+    db.conn.commit()
+    _respond(handler, 200, {"ok": True})
+
+
+def _post_community_report(handler, db, who, post_id, body):
+    acct_id = who.get("acct_id")
+    if not acct_id:
+        return _err(handler, 400, "app_account_required", "Log in again.")
+    row = db.conn.execute("SELECT id FROM community_posts WHERE id=? AND deleted_at IS NULL", (post_id,)).fetchone()
+    if not row:
+        return _err(handler, 404, "post_not_found", "Post not found.")
+    reason = str(body.get("reason") or "").strip()[:300]
+    db.conn.execute(
+        "INSERT OR IGNORE INTO community_post_reports(post_id, reporter_acct_id, reason, created_at) VALUES (?,?,?,?)",
+        (post_id, int(acct_id), reason, _now()))
+    db.conn.commit()
+    _respond(handler, 200, {"ok": True})
+
+
+def _admin_reports(handler, db, who):
+    rows = db.conn.execute(
+        "SELECT r.post_id, COUNT(*) AS reports, MAX(r.reason) AS last_reason, MAX(r.created_at) AS reported_at, "
+        "p.author_name, p.text, p.media_id, p.created_at AS post_created_at, p.deleted_at "
+        "FROM community_post_reports r JOIN community_posts p ON p.id=r.post_id "
+        "WHERE r.status='open' GROUP BY r.post_id ORDER BY MAX(r.created_at) DESC LIMIT 100").fetchall()
+    out = []
+    for r in rows:
+        out.append({
+            "post_id": int(r["post_id"]), "reports": int(r["reports"]),
+            "reason": r["last_reason"] or "", "reported_at": r["reported_at"],
+            "author_name": r["author_name"], "text": r["text"],
+            "media_id": int(r["media_id"] or 0), "created_at": r["post_created_at"],
+            "deleted": r["deleted_at"] is not None,
+        })
+    _respond(handler, 200, {"reports": out})

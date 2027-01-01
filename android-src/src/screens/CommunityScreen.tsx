@@ -14,10 +14,9 @@ import {
   describeApiError,
 } from '../api';
 
-// Community: Pulse banner at the top, then the room feed. Chat (DMs + room)
-// opens from the header. Pulse is not implemented server-side yet, so its
-// card says so honestly and stays out of the way — never a dead button.
-export function CommunityScreen({ topInset, token, onOpenChat }: { topInset: number; token: string; onOpenChat?: () => void }) {
+// Community: Pulse feed at the top, then the room feed. Chat (DMs + room)
+// opens from the header.
+export function CommunityScreen({ topInset, token, onOpenChat, onOpenPulse }: { topInset: number; token: string; onOpenChat?: () => void; onOpenPulse?: () => void }) {
   const theme = useTheme();
   const styles = makeStyles(theme);
   const [posts, setPosts] = useState<CommunityPost[]>([]);
@@ -112,16 +111,17 @@ export function CommunityScreen({ topInset, token, onOpenChat }: { topInset: num
       </View>
       <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={{ flex: 1 }}>
       <ScrollView style={styles.scroll} contentContainerStyle={styles.content} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
-        {/* Pulse — top of Community. Honest state: video feed is not built yet. */}
-        <View style={styles.pulseCard}>
+        {/* Pulse — top of Community. Opens the photo feed. */}
+        <Pressable onPress={onOpenPulse} style={({ pressed }) => [styles.pulseCard, pressed && { opacity: 0.85 }]} accessibilityRole="button" accessibilityLabel="Open Pulse feed">
           <View style={styles.pulseRow}>
-            <MaterialCommunityIcons name="play-circle-outline" size={26} color={theme.amber} />
+            <MaterialCommunityIcons name="pulse" size={26} color={theme.amber} />
             <View style={{ flex: 1 }}>
               <Text style={styles.pulseTitle}>Pulse</Text>
-              <Text style={styles.pulseBody}>Vertical video is not available yet. It will live here when the server supports it.</Text>
+              <Text style={styles.pulseBody}>Photos and moments from the community. Tap to open.</Text>
             </View>
+            <MaterialCommunityIcons name="chevron-right" size={22} color={theme.textMute} />
           </View>
-        </View>
+        </Pressable>
 
         <View style={styles.composer}>
           <TextInput
