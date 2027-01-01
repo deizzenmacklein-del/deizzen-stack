@@ -4,8 +4,8 @@ import { ApiError } from '../api';
 export function describeAuthError(err: unknown): string {
   if (err instanceof ApiError) {
     if (err.status === 0) {
-      if (err.message === 'timeout') return `The server did not answer in time. Try again. (${err.detail})`;
-      return `No internet. Check your connection and try again. (${err.detail})`;
+      if (err.message === 'timeout') return `The server did not answer in time. Try again in a moment. (${err.detail})`;
+      return `Cannot reach the panel. If the Deizzen VPN is on, turn it off and try again — the panel cannot be reached through your own tunnel. (${err.detail})`;
     }
     if (err.status >= 500) return 'The server had a problem. Try again in a moment.';
     if (err.status === 429) return 'Too many tries. Wait a few minutes and try again.';
