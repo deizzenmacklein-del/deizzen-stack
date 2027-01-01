@@ -39,7 +39,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
       {message ? (
         <View pointerEvents="none" style={styles.wrap}>
           <View style={styles.toast} accessibilityLiveRegion="polite">
-            <MaterialCommunityIcons name="clock-outline" size={16} color={theme.isDark ? '#BFE9FF' : theme.primary} />
+            <MaterialCommunityIcons name="clock-outline" size={16} color={theme.coral} />
             <Text style={styles.text}>{message}</Text>
           </View>
         </View>
@@ -64,10 +64,10 @@ function makeStyles(theme: ReturnType<typeof useTheme>) {
     paddingVertical: 10,
     paddingHorizontal: 18,
     borderRadius: 22,
-    backgroundColor: theme.isDark ? 'rgba(6,18,46,0.96)' : 'rgba(255,255,255,0.96)',
+    backgroundColor: theme.isDark ? 'rgba(27,16,34,0.96)' : 'rgba(255,255,255,0.96)',
     borderWidth: 1.2,
-    borderColor: theme.isDark ? 'rgba(110,190,255,0.6)' : 'rgba(37,99,235,0.4)',
-    shadowColor: '#3EA8FF',
+    borderColor: theme.isDark ? 'rgba(232,85,109,0.6)' : 'rgba(214,61,87,0.4)',
+    shadowColor: theme.primary,
     shadowOpacity: 0.5,
     shadowRadius: 10,
     shadowOffset: { width: 0, height: 2 },

@@ -18,16 +18,16 @@ function CardEarth() {
       <Svg width="100%" height="100%" viewBox="0 0 358 124" preserveAspectRatio="xMaxYMin slice">
         <Defs>
           <RadialGradient id="cardEarthFill" cx="410" cy="-160" r="235" gradientUnits="userSpaceOnUse">
-            <Stop offset="0" stopColor="#061129" />
-            <Stop offset="0.6" stopColor="#081C46" />
-            <Stop offset="0.86" stopColor="#0F3686" />
-            <Stop offset="0.96" stopColor="#2A74EC" />
-            <Stop offset="1" stopColor="#9BE2FF" />
+            <Stop offset="0" stopColor="#120A18" />
+            <Stop offset="0.6" stopColor="#2A1230" />
+            <Stop offset="0.86" stopColor="#7C1D6E" />
+            <Stop offset="0.96" stopColor="#E8556D" />
+            <Stop offset="1" stopColor="#FFB4A6" />
           </RadialGradient>
         </Defs>
         <Circle cx="410" cy="-160" r="235" fill="url(#cardEarthFill)" opacity={0.82} />
-        <Circle cx="410" cy="-160" r="235" stroke="#5CB6FF" strokeOpacity={0.28} strokeWidth={14} fill="none" />
-        <Circle cx="410" cy="-160" r="235" stroke="#BFE9FF" strokeOpacity={0.8} strokeWidth={1.6} fill="none" />
+        <Circle cx="410" cy="-160" r="235" stroke="#F0399C" strokeOpacity={0.28} strokeWidth={14} fill="none" />
+        <Circle cx="410" cy="-160" r="235" stroke="#FFB4A6" strokeOpacity={0.8} strokeWidth={1.6} fill="none" />
       </Svg>
     </View>
   );
@@ -73,11 +73,11 @@ export function ProfileCard({ me, photoUri, onPickPhoto, onOpenProfile }: Props)
             <Text style={styles.name} numberOfLines={1}>
               {name}
             </Text>
-            <MaterialCommunityIcons name="check-decagram" size={17} color="#3AAEFF" style={styles.verified} />
+            <MaterialCommunityIcons name="check-decagram" size={17} color={theme.coral} style={styles.verified} />
           </View>
 
           <LinearGradient
-            colors={['#8D4BF2', '#6A30D4']}
+            colors={[theme.violet, theme.magenta]}
             start={{ x: 0, y: 0 }}
             end={{ x: 1, y: 1 }}
             style={styles.premium}
@@ -87,7 +87,7 @@ export function ProfileCard({ me, photoUri, onPickPhoto, onOpenProfile }: Props)
           </LinearGradient>
 
           <View style={styles.daysRow}>
-            <MaterialCommunityIcons name="calendar-month-outline" size={16} color="#9DC6FF" />
+            <MaterialCommunityIcons name="calendar-month-outline" size={16} color={theme.amber} />
             <Text style={styles.days}>
               Days Left: <Text style={styles.daysBold}>{days}</Text>
             </Text>
@@ -98,7 +98,7 @@ export function ProfileCard({ me, photoUri, onPickPhoto, onOpenProfile }: Props)
           ) : null}
         </View>
 
-        <MaterialCommunityIcons name="chevron-right" size={28} color="#E2EEFF" />
+        <MaterialCommunityIcons name="chevron-right" size={28} color={theme.textDim} />
       </GlowCard>
     </Pressable>
   );
@@ -120,11 +120,11 @@ function makeStyles(theme: ReturnType<typeof useTheme>) {
     height: 88,
     borderRadius: 44,
     borderWidth: 2,
-    borderColor: '#5CBCFF',
+    borderColor: theme.coral,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: 'rgba(28,96,220,0.35)',
-    shadowColor: '#3EA8FF',
+    backgroundColor: 'rgba(232,85,109,0.28)',
+    shadowColor: theme.magenta,
     shadowOpacity: 0.8,
     shadowRadius: 10,
     shadowOffset: { width: 0, height: 0 },
@@ -135,7 +135,7 @@ function makeStyles(theme: ReturnType<typeof useTheme>) {
     height: 78,
     borderRadius: 39,
     borderWidth: 1.5,
-    borderColor: '#2D8CFF',
+    borderColor: theme.magenta,
     alignItems: 'center',
     justifyContent: 'center',
     overflow: 'hidden',
@@ -147,9 +147,9 @@ function makeStyles(theme: ReturnType<typeof useTheme>) {
     width: 28,
     height: 28,
     borderRadius: 14,
-    backgroundColor: '#0C2150',
+    backgroundColor: theme.bgElevated,
     borderWidth: 1.6,
-    borderColor: '#5AA9FF',
+    borderColor: theme.coral,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -169,7 +169,7 @@ function makeStyles(theme: ReturnType<typeof useTheme>) {
   },
   premiumText: { fontFamily: F.s, fontSize: 12, color: theme.white, marginLeft: 5 },
   daysRow: { flexDirection: 'row', alignItems: 'center', marginTop: 8 },
-  days: { fontFamily: F.r, fontSize: 14, color: '#E6EFFF', marginLeft: 7 },
+  days: { fontFamily: F.r, fontSize: 14, color: theme.text, marginLeft: 7 },
   daysBold: { fontFamily: F.s, color: theme.white },
   pending: { fontFamily: F.m, fontSize: 11.5, color: theme.gold, marginTop: 3 },
   });

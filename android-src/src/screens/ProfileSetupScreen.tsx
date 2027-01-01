@@ -55,7 +55,7 @@ export function ProfileSetupScreen({
           <Avatar size={88} uri={photoUri} />
         </View>
         <Pressable onPress={pick} style={styles.photoBtn} accessibilityRole="button" accessibilityLabel="Choose photo">
-          <MaterialCommunityIcons name="camera" size={16} color="#BFE9FF" />
+          <MaterialCommunityIcons name="camera" size={16} color="#FF6B5E" />
           <Text style={styles.photoText}>Choose photo</Text>
         </Pressable>
       </View>
@@ -74,7 +74,7 @@ const styles = StyleSheet.create({
     height: 98,
     borderRadius: 49,
     borderWidth: 2,
-    borderColor: '#5CBCFF',
+    borderColor: '#FF6B5E',
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -86,8 +86,8 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     borderRadius: 16,
     borderWidth: 1,
-    borderColor: 'rgba(110,190,255,0.5)',
-    backgroundColor: 'rgba(31,107,255,0.18)',
+    borderColor: 'rgba(232,85,109,0.5)',
+    backgroundColor: 'rgba(232,85,109,0.14)',
   },
-  photoText: { fontFamily: F.m, fontSize: 13, color: '#BFE9FF', marginLeft: 6 },
+  photoText: { fontFamily: F.m, fontSize: 13, color: '#FF6B5E', marginLeft: 6 },
 });

@@ -520,8 +520,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     borderWidth: 1.4,
-    borderColor: '#A9E1FF',
-    backgroundColor: '#1F6BFF',
+    borderColor: 'rgba(255,177,142,0.7)',
+    backgroundColor: '#E8556D',
   },
   retryText: { fontFamily: F.s, fontSize: 14.5, color: C.white },
 });
