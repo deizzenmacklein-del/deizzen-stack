@@ -1,0 +1,251 @@
+name: Build APK
+
+# Builds one installable APK with Expo Build (EAS Build) and attaches it to a
+# GitHub Release. Runs on a push to `preview` that touches native files, or
+# manually from the Actions tab.
+#
+# Manual runs can pick the `armeabi-v7a` profile (32-bit APK) or the `emulator`
+# profile (x86_64 test APK for the Android emulator, uploaded as a workflow
+# artifact and not published as a Release).
+
+on:
+  push:
+    branches: [preview]
+    paths:
+      - 'app.json'
+      - 'eas.json'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'assets/**'
+      - 'plugins/**'
+      - '.github/workflows/build-apk.yml'
+  workflow_dispatch:
+    inputs:
+      build_profile:
+        description: 'EAS build profile (preview = arm64 APK, armeabi-v7a = 32-bit APK, emulator = x86_64 test APK)'
+        default: 'preview'
+        type: choice
+        options:
+          - preview
+          - armeabi-v7a
+          - emulator
+      api_base:
+        description: 'Optional API base URL for test builds (e.g. http://10.0.2.2:8443/api). Leave empty for the real server.'
+        default: ''
+        type: string
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  # Every APK must be signed with the same key, so an update installs over the
+  # old app. This is the SHA-256 of that certificate (public information).
+  # EAS Build keeps the keystore and uses it for every build.
+  EXPECTED_CERT_SHA256: 5dfa8847d9c47989cb0605c4fd8858fd1ffae86aa563da69143dde0b27780aa5
+
+jobs:
+  build:
+    name: Build APK and publish Release
+    runs-on: ubuntu-latest
+    env:
+      BUILD_PROFILE: ${{ inputs.build_profile || 'preview' }}
+    steps:
+      - name: Check for EXPO_TOKEN
+        run: |
+          if [ -z "${{ secrets.EXPO_TOKEN }}" ]; then
+            echo "::error::EXPO_TOKEN is missing. Add it in GitHub: Settings > Secrets and variables > Actions > New repository secret. See README.md."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Setup EAS CLI
+        uses: expo/expo-github-action@v9
+        with:
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript validation
+        run: npm run typecheck
+
+      - name: Android production bundle smoke test
+        run: npm run export
+
+      - name: Link Expo project (first run only)
+        run: |
+          if ! node -e 'const a=require("./app.json");process.exit(a.expo.extra?.eas?.projectId?0:1)'; then
+            eas init --non-interactive --force
+          fi
+          eas update:configure --non-interactive
+          if [ -n "$(git status --porcelain app.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add app.json
+            git commit -m "chore: link Expo project [skip ci]"
+            # Retry the push: another workflow may push to the same branch at the same time.
+            for i in 1 2 3 4 5; do
+              git fetch -q origin "${GITHUB_REF_NAME}"
+              git rebase -q -X theirs FETCH_HEAD || { git rebase --abort || true; sleep $((i * 3)); continue; }
+              git push -q origin "HEAD:refs/heads/${GITHUB_REF_NAME}" && break
+              sleep $((i * 3))
+              if [ "$i" = 5 ]; then echo "::error::Could not push app.json"; exit 1; fi
+            done
+          fi
+
+      - name: Apply optional test API base
+        if: ${{ inputs.api_base != '' }}
+        env:
+          API_BASE_INPUT: ${{ inputs.api_base }}
+        run: |
+          node - <<'NODE'
+          const fs = require('fs');
+          const eas = JSON.parse(fs.readFileSync('eas.json', 'utf8'));
+          const profile = process.env.BUILD_PROFILE || 'preview';
+          eas.build[profile] = eas.build[profile] || {};
+          eas.build[profile].env = { ...(eas.build[profile].env || {}), EXPO_PUBLIC_API_BASE: process.env.API_BASE_INPUT };
+          fs.writeFileSync('eas.json', JSON.stringify(eas, null, 2) + '\n');
+          NODE
+
+      - name: Build APK with EAS
+        run: |
+          eas build --platform android --profile "$BUILD_PROFILE" --non-interactive --wait --json > build.json 2> build.log || { tail -80 build.log; exit 1; }
+          tail -20 build.log || true
+
+      - name: Read build output
+        id: build
+        run: |
+          node - <<'NODE' >> "$GITHUB_OUTPUT"
+          const fs = require('fs');
+          const raw = JSON.parse(fs.readFileSync('build.json', 'utf8'));
+          const b = Array.isArray(raw) ? raw[raw.length - 1] : raw;
+          const url = b?.artifacts?.buildUrl || b?.artifacts?.applicationArchiveUrl || '';
+          console.log(`build_id=${b?.id ?? ''}`);
+          console.log(`apk_url=${url}`);
+          NODE
+          cat "$GITHUB_OUTPUT"
+
+      - name: Download APK
+        run: |
+          VERSION=$(node -p "require('./app.json').expo.version")
+          RUNTIME=$(node -p "require('./app.json').expo.runtimeVersion")
+          NAME="DeizzenStack-v${VERSION}-runtime${RUNTIME}-build${{ github.run_number }}.apk"
+          URL="${{ steps.build.outputs.apk_url }}"
+          if [ -z "$URL" ]; then
+            echo "::error::EAS did not return an APK download URL. Check the build log and the Expo dashboard."
+            exit 1
+          fi
+          curl -fsSL --retry 3 -o "$NAME" "$URL"
+          {
+            echo "APK_NAME=$NAME"
+            echo "VERSION=$VERSION"
+            echo "RUNTIME=$RUNTIME"
+            echo "APK_SHA=$(sha256sum "$NAME" | cut -d' ' -f1)"
+            echo "APK_BYTES=$(stat -c %s "$NAME")"
+            echo "APK_SIZE=$(du -h "$NAME" | cut -f1)"
+          } >> "$GITHUB_ENV"
+          ls -lh "$NAME"
+
+      - name: Verify APK signature and contents
+        run: |
+          APKSIGNER="$(command -v apksigner || true)"
+          if [ -z "$APKSIGNER" ]; then
+            APKSIGNER="$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner was not found on this runner."
+            exit 1
+          fi
+          if ! "$APKSIGNER" verify --verbose --print-certs "$APK_NAME" > apksigner.txt 2>&1; then
+            cat apksigner.txt
+            echo "::error::apksigner could not verify the APK."
+            exit 1
+          fi
+          cat apksigner.txt
+          # Read the signer certificate SHA-256 from the apksigner output.
+          SIGNER_SHA=$(grep -i "certificate" apksigner.txt | grep -i "sha-256" | head -n 1 | sed 's/^.*: *//' | tr -d '\r' | tr 'A-F' 'a-f' || true)
+          if [ -z "$SIGNER_SHA" ]; then
+            echo "::error::Could not read the signer certificate SHA-256 from the apksigner output."
+            exit 1
+          fi
+          ABI_LIST=$(unzip -l "$APK_NAME" | sed -n 's#.* lib/\([^/]*\)/.*#\1#p' | sort -u | paste -sd, -)
+          {
+            echo "SIGNER_SHA=$SIGNER_SHA"
+            echo "ABI_LIST=$ABI_LIST"
+          } >> "$GITHUB_ENV"
+          echo "Signer certificate SHA-256: $SIGNER_SHA"
+          echo "CPU types in APK: $ABI_LIST"
+          if [ "$SIGNER_SHA" != "$EXPECTED_CERT_SHA256" ]; then
+            echo "::error::The APK was signed with a different key ($SIGNER_SHA), not the expected key ($EXPECTED_CERT_SHA256). Do not install or publish it."
+            exit 1
+          fi
+          if ! grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" apksigner.txt; then
+            echo "::error::The APK is not signed with the v2 scheme."
+            exit 1
+          fi
+
+      - name: Upload test APK artifact
+        if: ${{ env.BUILD_PROFILE == 'emulator' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ env.BUILD_PROFILE }}-${{ github.run_number }}
+          path: ${{ env.APK_NAME }}
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: ${{ env.BUILD_PROFILE != 'emulator' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-r${{ env.RUNTIME }}-${{ github.run_number }}
+          name: Deizzen Stack ${{ env.VERSION }} (runtime ${{ env.RUNTIME }}) build ${{ github.run_number }}
+          body: |
+            Installable Android APK for **Deizzen Stack**.
+
+            - App version: `${{ env.VERSION }}`
+            - Build number: `${{ github.run_number }}`
+            - Native runtime: `${{ env.RUNTIME }}`
+            - Update channel: `preview`
+            - Commit: `${{ github.sha }}`
+            - Size: ${{ env.APK_SIZE }} (${{ env.APK_BYTES }} bytes)
+            - SHA-256: `${{ env.APK_SHA }}`
+            - CPU type: `${{ env.ABI_LIST }}`
+            - Minimum Android: 7.0 (API 24)
+            - Signing key (certificate SHA-256): `${{ env.SIGNER_SHA }}`
+
+            Install this APK once. After that, updates arrive over the air (Profile > Check for updates) and a new APK is only needed when the native runtime changes.
+            Every APK is signed with the same key. Check the signing key above if you are not sure.
+          files: ${{ env.APK_NAME }}
+          make_latest: true
+
+      - name: Write job summary
+        if: ${{ env.BUILD_PROFILE != 'emulator' }}
+        run: |
+          {
+            echo "## APK release published"
+            echo ""
+            echo "- File: \`${{ env.APK_NAME }}\` (${{ env.APK_SIZE }}, ${{ env.APK_BYTES }} bytes)"
+            echo "- App version: \`${{ env.VERSION }}\`"
+            echo "- Native runtime: \`${{ env.RUNTIME }}\`"
+            echo "- Tag: \`apk-r${{ env.RUNTIME }}-${{ github.run_number }}\`"
+            echo "- CPU type: \`${{ env.ABI_LIST }}\`"
+            echo "- Signing key (certificate SHA-256): \`${{ env.SIGNER_SHA }}\`"
+            echo "- EAS build id: \`${{ steps.build.outputs.build_id }}\`"
+            echo ""
+            echo "This APK is needed because native files changed. JS-only changes go out as over-the-air updates and do not need a new APK."
+          } >> "$GITHUB_STEP_SUMMARY"
