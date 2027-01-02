@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Deizzen Stack",
+  "version": "1.1.0",
+  "description": "Manage your Deizzen VPN accounts from your laptop: sign in, view accounts, copy connection details.",
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Deizzen Stack"
+  },
+  "permissions": ["storage", "clipboardWrite"],
+  "host_permissions": ["https://panel.deizzen.net/*"],
+  "icons": {
+    "128": "icon128.png"
+  }
+}

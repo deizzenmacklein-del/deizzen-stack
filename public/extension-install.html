@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Deizzen Stack — Install the laptop extension</title>
+<style>
+:root {
+  --bg:#09080d; --surface:#111016; --elevated:#19171f;
+  --primary:#ff765f; --electric:#ffad72; --amber:#ffb36f; --cream:#ffe0b8;
+  --white:#fbf7f3; --dim:#aaa19c; --mute:#756d6c;
+  --border:rgba(255,255,255,.08); --ember:rgba(255,118,95,.26);
+  --green:#2bd67b; --warn:#ffb454;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{min-height:100vh;background:var(--bg);color:var(--white);
+  font-family:'Segoe UI',system-ui,-apple-system,sans-serif;font-size:15px;line-height:1.55;
+  padding:48px 20px 80px;position:relative;overflow-x:hidden}
+.glow{position:fixed;border-radius:50%;filter:blur(90px);pointer-events:none}
+.glow-a{top:-140px;left:-100px;width:380px;height:380px;background:var(--primary);opacity:.16}
+.glow-b{bottom:-160px;right:-120px;width:420px;height:420px;background:var(--amber);opacity:.12}
+.wrap{max-width:760px;margin:0 auto;position:relative}
+.kicker{font-size:11px;font-weight:600;letter-spacing:2.4px;text-transform:uppercase;color:var(--primary)}
+h1{margin-top:12px;font-size:34px;letter-spacing:-.9px;line-height:1.15}
+.sub{margin-top:12px;color:var(--dim);max-width:52ch}
+.card{margin-top:28px;border:1px solid var(--border);border-radius:22px;background:var(--surface);padding:26px}
+.step{display:flex;gap:16px;margin-top:18px}
+.step:first-of-type{margin-top:0}
+.num{flex-shrink:0;width:30px;height:30px;border-radius:15px;display:flex;align-items:center;justify-content:center;
+  background:rgba(255,118,95,.14);border:1px solid var(--ember);color:var(--cream);font-weight:700;font-size:14px}
+.step p{color:var(--dim)}
+.step code,.inline-code{padding:2px 8px;border-radius:7px;background:rgba(17,16,22,.9);border:1px solid var(--border);
+  color:var(--cream);font-family:Consolas,Menlo,monospace;font-size:13px}
+.dl{display:inline-flex;align-items:center;gap:10px;margin-top:6px;min-height:50px;padding:12px 22px;border:none;border-radius:15px;
+  background:linear-gradient(135deg,var(--primary),var(--electric),var(--amber));color:#1a1110;
+  font-size:15px;font-weight:700;cursor:pointer;text-decoration:none;transition:filter .15s,transform .1s}
+.dl:hover{filter:brightness(1.06)}
+.dl:active{transform:scale(.985)}
+h2{font-size:19px;letter-spacing:-.3px;margin-bottom:4px}
+.note{margin-top:14px;padding:12px 16px;border-radius:14px;border:1px solid rgba(255,180,84,.3);
+  background:rgba(255,180,84,.07);color:var(--warn);font-size:13.5px}
+details{margin-top:12px;border:1px solid var(--border);border-radius:14px;background:rgba(17,16,22,.7);overflow:hidden}
+summary{cursor:pointer;padding:14px 18px;font-weight:600;color:var(--cream);font-size:14px;list-style:none;user-select:none}
+summary::-webkit-details-marker{display:none}
+summary:hover{background:rgba(255,118,95,.06)}
+.filebody{border-top:1px solid var(--border);padding:14px 18px;position:relative}
+.filebody pre{font-family:Consolas,Menlo,monospace;font-size:12px;line-height:1.5;color:var(--dim);
+  white-space:pre-wrap;word-break:break-word;max-height:320px;overflow-y:auto}
+.copyall{position:absolute;top:10px;right:10px;min-height:34px;padding:6px 14px;border-radius:10px;cursor:pointer;
+  border:1px solid var(--ember);background:rgba(255,118,95,.1);color:var(--cream);font-weight:600;font-size:12.5px}
+.copyall:hover{background:rgba(255,118,95,.2)}
+.filename{font-family:Consolas,Menlo,monospace;font-size:12.5px;color:var(--primary);margin-bottom:8px}
+footer{margin-top:34px;color:var(--mute);font-size:12.5px;text-align:center}
+.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);padding:10px 20px;border-radius:999px;
+  border:1px solid rgba(255,118,95,.5);background:rgba(17,16,22,.97);font-size:13.5px;font-weight:500;
+  box-shadow:0 6px 24px rgba(255,118,95,.25);opacity:0;pointer-events:none;transition:opacity .2s}
+.toast.on{opacity:1}
+</style>
+</head>
+<body>
+<div class="glow glow-a"></div><div class="glow glow-b"></div>
+<div class="wrap">
+  <span class="kicker">Deizzen Network</span>
+  <h1>Deizzen Stack for your laptop.</h1>
+  <p class="sub">A small browser extension for Chrome and Edge. Sign in with your usual Deizzen account, see every VPN account with live status and data usage, and copy connection details with one click.</p>
+
+  <div class="card">
+    <h2>Install in four steps</h2>
+    <div class="step"><span class="num">1</span>
+      <p>Download the extension zip and extract it (right-click → Extract All). You get a folder called <code>deizzen-stack-extension</code>.</p>
+    </div>
+    <div class="step"><span class="num">2</span>
+      <p>Open your browser's extensions page: type <code>chrome://extensions</code> (Chrome) or <code>edge://extensions</code> (Edge) in the address bar.</p>
+    </div>
+    <div class="step"><span class="num">3</span>
+      <p>Turn on <strong style="color:var(--white)">Developer mode</strong> — the toggle at the top right of that page.</p>
+    </div>
+    <div class="step"><span class="num">4</span>
+      <p>Click <strong style="color:var(--white)">Load unpacked</strong> and select the extracted <code>deizzen-stack-extension</code> folder — the one directly showing <code>manifest.json</code>. Pin "Deizzen Stack" from the puzzle-piece menu and click the icon to sign in.</p>
+    </div>
+    <a class="dl" href="deizzen-stack-extension.zip" download>Download deizzen-stack-extension.zip</a>
+    <p class="note">If the download or extract fails, open each file below, copy its contents, and create the files by hand in a folder named <span class="inline-code">deizzen-stack-extension</span> — Notepad on Windows or any text editor works. Save each with the exact name shown.</p>
+  </div>
+
+  <div class="card">
+    <h2>Files (manual fallback)</h2>
+    <div id="files"></div>
+  </div>
+
+  <footer>Deizzen Stack · panel.deizzen.net · The extension talks directly to your panel — no server changes needed.</footer>
+</div>
+<div class="toast" id="toast">Copied</div>
+<script>
+const FILES = ['manifest.json','popup.html','popup.css','popup.js','README.md'];
+const wrap = document.getElementById('files');
+const toast = (msg) => {
+  const t = document.getElementById('toast');
+  t.textContent = msg; t.classList.add('on');
+  clearTimeout(t._t); t._t = setTimeout(() => t.classList.remove('on'), 1800);
+};
+for (const name of FILES) {
+  fetch('extension-src/' + name).then(r => r.text()).then(body => {
+    const d = document.createElement('details');
+    const s = document.createElement('summary');
+    s.textContent = name;
+    const fb = document.createElement('div');
+    fb.className = 'filebody';
+    const btn = document.createElement('button');
+    btn.className = 'copyall'; btn.type = 'button'; btn.textContent = 'Copy all';
+    btn.onclick = () => {
+      navigator.clipboard.writeText(body).then(
+        () => toast('Copied ' + name),
+        () => toast('Copy failed — select the text manually')
+      );
+    };
+    const fn = document.createElement('div');
+    fn.className = 'filename'; fn.textContent = 'Save as: ' + name;
+    const pre = document.createElement('pre');
+    pre.textContent = body;
+    fb.appendChild(btn); fb.appendChild(fn); fb.appendChild(pre);
+    d.appendChild(s); d.appendChild(fb);
+    wrap.appendChild(d);
+  }).catch(() => {
+    const p = document.createElement('p');
+    p.style.color = 'var(--warn)';
+    p.textContent = 'Could not load ' + name + '. Use the zip download instead.';
+    wrap.appendChild(p);
+  });
+}
+</script>
+</body>
+</html>
